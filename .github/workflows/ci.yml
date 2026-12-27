@@ -79,7 +79,9 @@ jobs:
 
       - name: Validate Docker Compose config
         run: |
-          docker compose -f collector/docker-compose.yml --env-file collector/.env.example config > /dev/null
+          cp collector/.env.example collector/.env
+          trap 'rm -f collector/.env' EXIT
+          docker compose -f collector/docker-compose.yml --env-file collector/.env config > /dev/null
           echo "docker compose config OK"
 
       - name: Trainer wm_config smoke test
