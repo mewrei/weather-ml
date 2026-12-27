@@ -1,0 +1,78 @@
+# ---- secrets and local configuration
+.env
+.env.*
+!.env.example
+!**/.env.example
+*.pem
+*.key
+secrets/
+credentials*.json
+
+# ---- datasets and collected data
+data/
+live/
+historical/
+*.npz
+*.npy
+*.grib
+*.grib2
+*.grib2.gz
+*.nc
+*.h5
+*.hdf5
+*.csv
+*.jsonl
+*.parquet
+*.feather
+*.zarr/
+*.mdv
+*.ar2v
+
+# ---- trained models and checkpoints
+checkpoints/
+cache/
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.pickle
+*.joblib
+*.onnx
+*.safetensors
+trainer/checkpoints/
+# LightGBM text models live under checkpoints/, which is ignored above
+
+# ---- logs and run output
+logs/
+*.log
+runs/
+wandb/
+lightning_logs/
+
+# ---- Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.uv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# ---- editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- locks / temp
+*.lock
+!requirements.lock.txt
+*.tmp

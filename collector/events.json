@@ -1,0 +1,6 @@
+[
+  {"name": "YYYY-MM-DD_severe_event_1",  "sat": 16, "start": "YYYY-MM-DDTHH:MM", "hours": 12,  "label": "severe"},
+  {"name": "YYYY-MM-DD_winter_event_1",  "sat": 16, "start": "YYYY-MM-DDTHH:MM", "hours": 72,  "label": "winter_ice"},
+  {"name": "YYYY-MM-DD_severe_event_2",  "sat": 19, "start": "YYYY-MM-DDTHH:MM", "hours": 24,  "label": "severe"},
+  {"name": "YYYY-MM-DD_spring_control",  "sat": 19, "start": "YYYY-MM-DDTHH:MM", "hours": 18,  "label": "control"}
+]

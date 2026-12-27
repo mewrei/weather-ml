@@ -1,0 +1,59 @@
+# weather-ml collector stack (Docker Compose).
+# Copy .env.example to .env and fill in your site, domain, stations and MQTT settings.
+# The data directory is a host path (e.g. an NFS mount from your NAS) mounted at /data.
+services:
+  weather-live:
+    build: .
+    image: weather-ml-collector:latest
+    container_name: weather-live
+    restart: unless-stopped
+    mem_limit: 1536m
+    command: ["python", "/app/collector.py", "live"]
+    volumes:
+      - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # One-shot historical backfill: GOES ABI crops + IEM ASOS surface for each event in events.json.
+  weather-backfill:
+    build: .
+    image: weather-ml-collector:latest
+    container_name: weather-backfill
+    restart: on-failure
+    mem_limit: 1536m
+    command: ["python", "/app/collector.py", "backfill"]
+    volumes:
+      - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # One-shot radar-label backfill: MRMS crops, or raw NEXRAD Level II volumes for
+  # events that predate the MRMS archive (2020-10-14).
+  weather-mrms-backfill:
+    build: .
+    image: weather-ml-collector:latest
+    container_name: weather-mrms-backfill
+    restart: on-failure
+    mem_limit: 1024m
+    command: ["python", "/app/collector.py", "mrms-backfill"]
+    volumes:
+      - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
