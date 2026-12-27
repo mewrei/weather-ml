@@ -57,6 +57,73 @@ partial failure never duplicates a line.
 - The SDR stack configuration is not part of this repository and is not a git
   repository; the logger does not modify it.
 
+### Exact SDR feed configuration
+
+The SDR stack directory (`sdr-stack`) is not a git repository, so its compose
+file is recorded here. The logger did not change that file. The ACARS compose
+project lives in `sdr-stack/acars/docker-compose.yml` and runs three containers:
+
+| Container | Image | Role |
+|-----------|-------|------|
+| `acarshub` | `ghcr.io/sdr-enthusiasts/docker-acarshub:latest` | Web UI on host port 8088. Data volume `./acars_data` mounted at `/run/acars`, which holds `messages.db`. |
+| `acarsdec` | `ghcr.io/sdr-enthusiasts/docker-acarsdec:latest` | VHF ACARS decoder on the indoor RTL-SDR, serial `31337`. |
+| `dumpvdl2` | `ghcr.io/sdr-enthusiasts/docker-dumpvdl2:latest` | VDL Mode 2 decoder on the NESDR SMArt, serial `DISCONE1`, outdoor discone. |
+
+Hub environment in that compose file:
+
+```text
+ENABLE_ACARS=true
+ENABLE_VDLM=external
+VDLM_CONNECTIONS=udp
+ACARS_CONNECTIONS=udp
+```
+
+`DB_SAVEALL=true` is set in the running hub container. It is not written in the
+compose file, so it is the image default. Every stored frame is kept in the
+`messages` table.
+
+`acarsdec` environment:
+
+```text
+RTL_SERIAL=31337
+FREQUENCIES=130.025;130.450;131.125;131.550;131.725
+GAIN=-10
+PPM=0
+OUTPUT_SERVER=acarshub
+OUTPUT_SERVER_PORT=5550
+OUTPUT_SERVER_MODE=udp
+MODE=J
+```
+
+`dumpvdl2` environment:
+
+```text
+RTL_SERIAL=DISCONE1
+FREQUENCIES=136.650 136.725 136.775 136.800 136.975
+GAIN=29.7
+PPM=0
+AB_DESTINATION=acarshub
+AB_DESTINATION_PORT=5555
+AB_DESTINATION_PROTOCOL=udp
+```
+
+The hub database path used by the logger is
+`sdr-stack/acars/acars_data/messages.db` on the SDR host. The installed service
+reads `/etc/default/acars-wx-logger` and runs
+`collector/acars_wx_logger.py` from the SDR host checkout of this repository.
+
+### Why this is not a collector compose service
+
+`collector/docker-compose.yml` only runs `weather-live` (plus optional backfill
+profiles). The hub database is on the SDR host, and the collector host cannot
+open an SSH session back to the SDR host, so a container on the collector host
+could not read new frames. The pull-based collector deploy also resets that
+checkout and starts only `weather-live`. The logger is therefore a systemd
+service on the SDR host. It is versioned in this repository, and the SDR host
+checkout is fast-forwarded by the same deploy. The deploy does not restart
+`acars-wx-logger`, so a logger code change takes effect after
+`systemctl restart acars-wx-logger`.
+
 The collector deployment (pull-based, resets the collector checkout to
 `origin/main`) does not touch the logger service. Because the logger runs from
 the SDR host's checkout of this repository, that checkout should be kept
