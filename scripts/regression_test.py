@@ -244,6 +244,12 @@ def test_collector() -> None:
         skip("collector events catalog helper", "helper lands with the pending training fixes")
 
 
+def test_acars_wx_logger() -> None:
+    """ACARS/VDL2 weather logger: format parsers, schema, daily UTC files, idempotency."""
+    proc = run_py([str(REPO / "scripts" / "test_acars_wx_logger.py")], apply_synth_env())
+    check("acars wx logger tests", proc.returncode == 0, (proc.stdout + proc.stderr)[-800:])
+
+
 # ---------------------------------------------------------------- trainer
 def _import_trainer():
     for k, v in SYNTH.items():
@@ -435,6 +441,7 @@ def main() -> int:
         suites.append(("wm_config", test_wm_config))
     if not args.trainer_only:
         suites.append(("collector", test_collector))
+        suites.append(("acars_wx_logger", test_acars_wx_logger))
     if not args.collector_only:
         suites.append(("trainer", test_trainer))
 

@@ -96,6 +96,14 @@ A Python container with three modes:
 missing GOES and MRMS slots and recreates missing ASOS snapshots for a window
 given on the command line, without overwriting existing files.
 
+`acars_wx_logger.py` logs weather observations decoded from aircraft datalink
+messages (ACARS and VDL Mode 2: AMDAR profiles, position reports with
+temperature and wind, airline weather reports, METAR/TAF/PIREP text) to
+`live/YYYY/MM/DD/acars_wx.jsonl`. It runs as a systemd service on the SDR host,
+reads the ACARS hub's SQLite database read-only, and appends locally or through
+SSH. It only records the data; the models do not use it yet. See
+[docs/acars-wx-logger.md](docs/acars-wx-logger.md).
+
 Data layout written under the data root:
 
 ```text
@@ -112,6 +120,7 @@ Data layout written under the data root:
     librewxr/*.json
     surface_asos_HHMM.csv, surface_asos_daily.csv
     local_station.jsonl
+    acars_wx.jsonl             # ACARS/VDL2 weather observations (optional logger)
 ```
 
 There is no database: everything is flat files (compressed NumPy archives,
@@ -197,10 +206,15 @@ Feature extraction and the U-Net architecture are imported from
 |-- .gitignore
 |-- .githooks/
 |   `-- pre-commit               # runs scripts/privacy_check.py --staged
+|-- docs/
+|   `-- acars-wx-logger.md       # ACARS/VDL2 weather logger design, schema, setup
 |-- scripts/
+|   |-- test_acars_wx_logger.py  # synthetic tests for the ACARS/VDL2 weather logger
 |   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
 |   |-- collector.py             # live | backfill | mrms-backfill
+|   |-- acars_wx_logger.py       # ACARS/VDL2 weather observations -> live/YYYY/MM/DD/acars_wx.jsonl
+|   |-- systemd/                 # unit template for the ACARS/VDL2 weather logger
 |   |-- gap_backfill.py          # repair live-data gaps for a time window
 |   |-- Dockerfile
 |   |-- docker-compose.yml

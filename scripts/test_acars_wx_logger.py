@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+# Copyright 2026 weather-ml contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Synthetic tests for collector/acars_wx_logger.py (standard library only).
+
+Run directly:  python3 scripts/test_acars_wx_logger.py
+Also invoked by scripts/regression_test.py (collector suite).
+All frames below are synthetic look-alikes of real airline formats.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("acars_wx_logger", REPO / "collector" / "acars_wx_logger.py")
+L = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(L)
+
+
+def row(id_, mtype, label, text, t=1798300000.0, **kw):
+    d = {
+        "id": id_, "message_type": mtype, "msg_time": t, "station_id": "TEST", "toaddr": "",
+        "fromaddr": "", "depa": "", "dsta": "", "lat": "", "lon": "", "alt": "", "msg_text": text,
+        "tail": "N000XX", "flight": "XX0001", "icao": "", "freq": "131.550", "mode": "2",
+        "label": label, "block_id": "1", "msgno": "M01A", "error": "0", "libacars": "", "level": "-30",
+    }
+    d.update(kw)
+    return d
+
+
+def close(a, b, tol=0.01):
+    return a is not None and abs(a - b) <= tol
+
+
+CASES = [
+    # (label, text, wx_type, checks on parsed)
+    ("21", "POSN 35.884W 96.729, 151,030348,35990,25961,  65,-51,042124,KXXX", "pos_wx",
+     dict(lat=35.884, lon=-96.729, alt_ft=35990, temp_c=-51.0, wind_dir_deg=259.61, wind_kt=65)),
+    ("22", "N 355302W 964344,-------,030348,35990, ,      , ,M 51,25961  65, 151,", "pos_wx",
+     dict(lat=35.8839, lon=-96.7289, alt_ft=35990, temp_c=-51.0, wind_dir_deg=259.61, wind_kt=65)),
+    ("15", "(2N36054W 97149274111389-49(Z", "pos_wx",
+     dict(lat=36.09, lon=-97.2483, flight_level=389, temp_c=-49.0, wind_dir_deg=274, wind_kt=111)),
+    ("15", "(2N36104W 97057--- 92400-46(Z", "pos_wx",
+     dict(lat=36.1733, lon=-97.095, flight_level=400, temp_c=-46.0, wind_dir_deg=None, wind_kt=92)),
+    ("32", "P,R,2026-12-27 19:40:01,6516,64300,N35.756 W097.081,8520,301,25,+03,274,288,446,,", "pos_wx",
+     dict(lat=35.756, lon=-97.081, alt_ft=8520, temp_c=3.0, wind_dir_deg=301.0, wind_kt=25.0)),
+    ("16", "260849/AUTPOS/LLD N352235 W0963830\r\n/ALT 35274/SAT -046\r\n/WND 260084/TAT ****/TAS 468/CRZ 079", "pos_wx",
+     dict(lat=35.3764, lon=-96.6417, alt_ft=35274, temp_c=-46.0, wind_dir_deg=260, wind_kt=84)),
+    ("H1", "POSN35214W097367,IRW,015019,300,CRUSR,015919,PNH,M46,25361,401,803E3F9", "pos_wx",
+     dict(lat=35.3567, lon=-97.6117, flight_level=300, alt_ft=30000, temp_c=-46.0, wind_dir_deg=253, wind_kt=61)),
+    ("H1", "POSN35478W097186,DODBE,041810,260,HALEN,045839,KOORN,M38,344098,1742872", "pos_wx",
+     dict(lat=35.7967, lon=-97.31, flight_level=260, temp_c=-38.0, wind_dir_deg=344, wind_kt=98)),
+    ("H1", "A320,112305,1,1,TB000000/REP281,00,00,4//WX02EN26KXXXKXXX\r\nN35395W09649616353397M4502620630XXXX2400B0/9W\r\n", "wx_report",
+     dict(lat=35.395, lon=-96.496, alt_ft=33970, temp_c=-45.0, wind_dir_deg=262, wind_kt=63)),
+    ("H1", "A319,102840,1,1,TB000000/REP239,00,00,4/239N361NB0611122626170345781N34947W 96001340-17-45261 85T 0512 240", "wx_report",
+     dict(lat=34.947, lon=-96.001, flight_level=340, temp_c=-45.0, wind_dir_deg=261, wind_kt=85)),
+    ("H1", "WEATHER/POSITION REPORT\r\n\r\nAID:N000XX DA:26/12    GMT:21:58\r\nTAT: -12.8 SAT:-42.3   ALT: 36003   MACH:0.799\r\n\r\nLAT N 34:58.5  LONG W 97:53.3\r\nWIND DIR TRUE (FMC)  271   WIND SPEED (FMC)   76\r\n", "wx_report",
+     dict(lat=34.975, lon=-97.8883, alt_ft=36003, temp_c=-42.3, wind_dir_deg=271, wind_kt=76)),
+    ("H1", "ABS001DA_N000XX  KXXXKXXX245\r\n 35872 -972622018035004-53-283105XA0YY,0190240000--\r\n", "amdar",
+     dict(lat=35.872, lon=-97.262, alt_ft=35004, temp_c=-53.0, wind_dir_deg=283, wind_kt=105)),
+    ("H1", "++86501,N000XX,B738,261227,XX0001,KXXX,KXXX,0865,SMX34\r\n2\r\nN3614.9,W09645.7,270505,22606,-30.0,348,096,DC,00000,0,\r\nN3612.3,W09653.2,270506,20423,-24.3,345,093,DC,00000,0,\r\n", "amdar",
+     dict(lat=36.2483, lon=-96.7617, alt_ft=22606, temp_c=-30.0, wind_dir_deg=348, wind_kt=96)),
+    ("RA", "METAR KXXX 271853Z 18012G20KT 10SM FEW050 07/M01 A3012", "metar",
+     dict(station_icao="KXXX", temp_c=7, dewpoint_c=-1, wind_dir_deg=180, wind_kt=12)),
+    ("80", "UA /OV KXXX180020/TM 1854/FL310/TP M42/WV 270080/TB MOD/IC LGT", "pirep",
+     dict(flight_level=310, temp_c=-42.0, wind_dir_deg=270, wind_kt=80, turbulence="MOD", icing="LGT")),
+]
+
+NON_WEATHER = [
+    ("H1", "USADCXA.AT1.N000XX630D0DC700DB4D"),
+    ("Q0", ""),
+    ("_d", ""),
+    ("16", "010200,33930,0303, 232,N 35.543,W 98.069"),   # position only, no temp/wind
+    ("83", "001PR26165348N3536.2W09809.63895650119"),    # position + altitude only
+    ("5U", "KXXX-SA"),                                   # weather request
+    ("32", "250032 KXXX KXXX7\r\n         26R    060005      05"),
+    ("", ""),
+]
+
+
+def run_tests():
+    results = []
+
+    def check(name, cond, detail=""):
+        if not cond:
+            raise AssertionError(name + (": " + detail if detail else ""))
+        results.append(name)
+
+    for i, (label, text, wx_type, expect) in enumerate(CASES):
+        text = text.encode().decode("unicode_escape") if "\\" in text else text
+        rec = L.classify(row(i + 1, "ACARS", label, text))
+        check("parse " + label + " " + wx_type + " #" + str(i), rec is not None, repr(text[:60]))
+        check("wx_type " + label + " #" + str(i), rec["wx_type"] == wx_type, rec["wx_type"])
+        for k, v in expect.items():
+            got = rec["parsed"][k]
+            ok = close(got, v) if isinstance(v, float) else got == v
+            check("field " + k + " " + label + " #" + str(i), ok, "got " + repr(got) + " want " + repr(v))
+        for key in ("ts_utc", "source", "freq_mhz", "flight", "tail", "icao_hex", "label", "block_id",
+                    "msgno", "wx_type", "parsed", "observations", "raw"):
+            check("schema " + key + " #" + str(i), key in rec)
+        check("raw preserved #" + str(i), rec["raw"]["msg_text"] == text)
+        check("ts utc Z #" + str(i), rec["ts_utc"].endswith("Z"))
+
+    multi = L.classify(row(99, "VDL-M2", "H1", CASES[12][1]))
+    check("vdl2 source name", multi["source"] == "vdl2")
+    check("amdar profile keeps every point", len(multi["observations"]) == 2, str(len(multi["observations"])))
+
+    for j, (label, text) in enumerate(NON_WEATHER):
+        check("non-weather rejected #" + str(j), L.classify(row(200 + j, "ACARS", label, text)) is None, repr(text))
+
+    # End to end: SQLite hub DB -> daily JSONL in UTC day directories, idempotent re-runs.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        db = td / "messages.db"
+        con = sqlite3.connect(db)
+        cols = list(row(1, "ACARS", "Q0", "").keys())
+        con.execute("CREATE TABLE messages (" + ", ".join(cols) + ")")
+        rows = [
+            row(1, "ACARS", "21", CASES[0][1], t=1798246768.0),            # 2025-12-25? computed below
+            row(2, "ACARS", "Q0", "", t=1798246800.0),
+            row(3, "VDL-M2", "H1", CASES[12][1], t=1798333200.0),
+        ]
+        con.executemany("INSERT INTO messages VALUES (" + ",".join("?" * len(cols)) + ")",
+                        [[r[c] for c in cols] for r in rows])
+        con.commit()
+        con.close()
+        data = td / "data"
+        state = td / "state.json"
+        argv = ["--db", str(db), "--data-root", str(data), "--state", str(state), "--once"]
+        L.main(argv)
+        files = sorted(data.glob("live/*/*/*/acars_wx.jsonl"))
+        lines = [json.loads(x) for f in files for x in f.read_text().splitlines()]
+        check("e2e writes only weather frames", len(lines) == 2, str(len(lines)))
+        import datetime as dt
+        for ln in lines:
+            d = dt.datetime.fromisoformat(ln["ts_utc"].replace("Z", "+00:00"))
+            rel = [f for f in files if ln in [json.loads(x) for x in f.read_text().splitlines()]][0]
+            check("e2e UTC day directory", rel.parent.name == d.strftime("%d") and rel.parent.parent.name == d.strftime("%m"))
+        check("e2e state advances", json.loads(state.read_text())["last_id"] == 3)
+        L.main(argv)
+        lines2 = [x for f in files for x in f.read_text().splitlines()]
+        check("e2e re-run adds nothing", len(lines2) == 2, str(len(lines2)))
+        # crash recovery: state lost, output already written -> de-duplicated by hub_row_id
+        state.unlink()
+        L.main(argv)
+        lines3 = [x for f in files for x in f.read_text().splitlines()]
+        check("e2e lost state does not duplicate", len(lines3) == 2, str(len(lines3)))
+    return results
+
+
+def main():
+    try:
+        res = run_tests()
+    except AssertionError as exc:
+        print("acars_wx_logger tests FAILED:", exc, file=sys.stderr)
+        return 1
+    print("acars_wx_logger tests OK (" + str(len(res)) + " checks)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

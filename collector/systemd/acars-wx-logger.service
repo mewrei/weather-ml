@@ -1,0 +1,18 @@
+# systemd unit template for collector/acars_wx_logger.py (see docs/acars-wx-logger.md).
+# Replace SDR_USER and REPO_DIR, and put deployment paths in /etc/default/acars-wx-logger.
+[Unit]
+Description=ACARS/VDL2 weather observation logger (weather-ml)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=SDR_USER
+EnvironmentFile=-/etc/default/acars-wx-logger
+ExecStart=/usr/bin/python3 REPO_DIR/collector/acars_wx_logger.py
+Restart=always
+RestartSec=15
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
