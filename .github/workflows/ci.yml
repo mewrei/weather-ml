@@ -105,3 +105,8 @@ jobs:
           assert cfg.NLAT > 0 and cfg.NLON > 0
           print(f"wm_config OK: grid={cfg.NLAT}x{cfg.NLON}, site=({cfg.SITE_LAT},{cfg.SITE_LON})")
           PY
+
+      - name: Regression tests
+        run: |
+          python3 -m pip install --quiet numpy pandas
+          python3 scripts/regression_test.py
