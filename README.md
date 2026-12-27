@@ -195,13 +195,16 @@ Feature extraction and the U-Net architecture are imported from
 |-- AGENTS.md
 |-- .env.example                 # pointer to the component .env.example files
 |-- .gitignore
+|-- .githooks/
+|   `-- pre-commit               # runs scripts/privacy_check.py --staged
+|-- scripts/
+|   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
 |   |-- collector.py             # live | backfill | mrms-backfill
 |   |-- gap_backfill.py          # repair live-data gaps for a time window
 |   |-- Dockerfile
 |   |-- docker-compose.yml
-|   |-- events.json              # placeholder historical event catalog
-|   |-- events.example.json
+|   |-- events.example.json      # template copied to git-ignored events.json
 |   `-- .env.example
 `-- trainer/
     |-- requirements.lock.txt    # exact package versions from the training host
@@ -227,13 +230,22 @@ fill them in:
 - `collector/.env.example` -> `collector/.env`: domain bounds, site
   coordinates, ASOS station list, NEXRAD site, LibreWXR URL, MQTT broker and
   credentials, host data directory.
+- `collector/events.example.json` -> `collector/events.json`: historical event
+  catalog for `backfill` and `mrms-backfill` (bind-mounted read-only into the
+  backfill containers).
 - `trainer/.env.example` -> `trainer/.env` (or `.env` at the repo root):
   working directory, data root and fallback, site coordinates and box size,
   domain bounds, optional grid overrides, NEXRAD site, Python path, LM Studio
   fallback model.
 
-`.env` files are git-ignored. Never commit credentials, coordinates, internal
-addresses or hostnames.
+`.env` files and `collector/events.json` are git-ignored. Never commit
+credentials, coordinates, local storm catalogs, internal addresses or hostnames.
+Enable the pre-commit privacy hook locally with:
+
+```bash
+git config core.hooksPath .githooks
+python scripts/privacy_check.py
+```
 
 ## Quick start
 
@@ -241,15 +253,15 @@ addresses or hostnames.
 
 ```bash
 cd collector
-cp .env.example .env        # fill in domain, stations, MQTT, etc.
-# edit events.json with your historical events (it ships as a placeholder catalog)
+cp .env.example .env                 # fill in domain, stations, MQTT, etc.
+cp events.example.json events.json   # fill in your historical event windows
 docker compose build
 docker compose up -d weather-live
-# one-shot historical backfills
+# one-shot historical backfills (gated behind the 'backfill' Compose profile)
 docker compose run --rm weather-backfill
 docker compose run --rm weather-mrms-backfill
-# repair a gap in live data (UTC); gap_backfill.py is mounted into the container
-docker compose run --rm -v "$PWD/gap_backfill.py:/app/gap_backfill.py" weather-live \
+# repair a gap in live data (UTC)
+docker compose run --rm weather-live \
   python /app/gap_backfill.py --start 2026-01-01T08:00 --end 2026-01-01T15:00
 ```
 

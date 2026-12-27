@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -158,9 +159,29 @@ def _resize(a: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
     return out[0].numpy()
 
 
+_GOES_CFG_HASH = hashlib.sha1(
+    f"{OUT_H}x{OUT_W}|{cfg.LAT_MIN:.4f},{cfg.LAT_MAX:.4f},{cfg.LON_MIN:.4f},{cfg.LON_MAX:.4f}".encode()
+).hexdigest()[:8]
+_RADAR_CFG_HASH = hashlib.sha1(
+    f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{SITE_LAT:.4f},{SITE_LON:.4f},{BOX_KM:.3f}".encode()
+).hexdigest()[:8]
+
+
+def normalize_goes_stack(frames: dict[int, np.ndarray], g_mean: np.ndarray, g_std: np.ndarray) -> np.ndarray:
+    """Standardize 4x7 satellite bands before zero-filling NaNs so missing pixels map to the band mean (0 z-score)."""
+    xs = []
+    mean = g_mean[:, None, None]
+    std = g_std[:, None, None]
+    for o in HIST_OFFSETS:
+        a = frames[o].astype(np.float32)
+        z = (a - mean) / std
+        xs.append(np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0))
+    return np.concatenate(xs, axis=0)
+
+
 def cached_goes(path: Path) -> np.ndarray:
-    tag = "_".join(path.parts[-4:-1])
-    key = FRAME_CACHE / "goes" / f"{tag}_{path.stem}.npy"
+    tag = "_".join(path.parts[-5:-1])
+    key = FRAME_CACHE / "goes" / f"v2_{_GOES_CFG_HASH}_{tag}_{path.stem}.npy"
     if key.exists():
         try:
             return np.load(key)
@@ -177,8 +198,8 @@ def cached_goes(path: Path) -> np.ndarray:
 
 
 def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
-    tag = "_".join(path.parts[-4:-1])
-    key = FRAME_CACHE / "radar" / f"v2_{src}_{tag}_{path.stem}.npz"
+    tag = "_".join(path.parts[-5:-1])
+    key = FRAME_CACHE / "radar" / f"v3_{_RADAR_CFG_HASH}_{src}_{tag}_{path.stem}.npz"
     if key.exists():
         try:
             with np.load(key) as z:
@@ -191,7 +212,6 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
         missing = set(str(x) for x in z["missing"]) if "missing" in z.files else set()
         pr = z["precip_rate"].astype(np.float32) if ("precip_rate" in z.files and "precip_rate" not in missing) else None
         mesh = z["mesh"].astype(np.float32) if ("mesh" in z.files and "mesh" not in missing) else None
-    out["refl"] = _resize(refl, (OUT_H, OUT_W)).astype(np.float16)  # NaNs bleed; fix below
     # preserve NaN mask through resize: resize validity and mark cells with <50% valid coverage as NaN
     valid = np.isfinite(refl).astype(np.float32)
     vf = _resize(valid, (OUT_H, OUT_W))[0]
@@ -293,21 +313,41 @@ def surface_features(surf, local, t: dt.datetime) -> dict[str, float]:
         win = surf[(surf["valid"] <= t + dt.timedelta(minutes=5)) & (surf["valid"] >= t - dt.timedelta(minutes=90))]
         recent = win[win["valid"] >= t - dt.timedelta(minutes=20)]
         past = win[win["valid"] <= t - dt.timedelta(minutes=50)]
-        for c in SURF_VARS:
-            feats[f"sfc_{c}"] = float(recent[c].mean()) if len(recent) else np.nan
-        for c in ["tmpf", "dwpf", "alti", "sknt"]:
-            now = float(recent[c].mean()) if len(recent) else np.nan
-            before = float(past[c].mean()) if len(past) else np.nan
-            feats[f"sfc_{c}_trend1h"] = now - before
+        if "station" in win.columns:
+            rec_stn = recent.groupby("station")[SURF_VARS].mean() if len(recent) else None
+            past_stn = past.groupby("station")[["tmpf", "dwpf", "alti", "sknt"]].mean() if len(past) else None
+            for c in SURF_VARS:
+                v = rec_stn[c].dropna() if rec_stn is not None else ()
+                feats[f"sfc_{c}"] = float(v.mean()) if len(v) else np.nan
+            for c in ["tmpf", "dwpf", "alti", "sknt"]:
+                if rec_stn is not None and past_stn is not None:
+                    delta = (rec_stn[c] - past_stn[c]).dropna()
+                    feats[f"sfc_{c}_trend1h"] = float(delta.mean()) if len(delta) else np.nan
+                else:
+                    feats[f"sfc_{c}_trend1h"] = np.nan
+        else:
+            for c in SURF_VARS:
+                feats[f"sfc_{c}"] = float(recent[c].mean()) if len(recent) else np.nan
+            for c in ["tmpf", "dwpf", "alti", "sknt"]:
+                now = float(recent[c].mean()) if len(recent) else np.nan
+                before = float(past[c].mean()) if len(past) else np.nan
+                feats[f"sfc_{c}_trend1h"] = now - before
     if local is not None:
         win = local[(local["valid"] <= t + dt.timedelta(minutes=2)) & (local["valid"] >= t - dt.timedelta(minutes=70))]
         for c, nm in [("temperatureOutdoor", "temp"), ("dewpoint", "dew"), ("humidityOutdoor", "rh"), ("barometricPressureRelative", "pres"),
                       ("windSpeed", "wind"), ("windGust", "gust"), ("rainHourly", "rain1h"), ("solarRadiation", "solar")]:
             if c in win.columns and len(win):
                 v = pd.to_numeric(win[c], errors="coerce")
-                feats[f"local_{nm}"] = float(v.iloc[-1]) if v.notna().any() else np.nan
+                ok = v.notna()
+                vals = v[ok]
+                feats[f"local_{nm}"] = float(vals.iloc[-1]) if len(vals) else np.nan
                 if c in ("temperatureOutdoor", "barometricPressureRelative"):
-                    feats[f"local_{nm}_trend1h"] = float(v.iloc[-1] - v.iloc[0]) if v.notna().sum() >= 2 else np.nan
+                    if len(vals) >= 2:
+                        ts = win.loc[ok, "valid"]
+                        dt_h = (ts.iloc[-1] - ts.iloc[0]).total_seconds() / 3600.0
+                        feats[f"local_{nm}_trend1h"] = float((vals.iloc[-1] - vals.iloc[0]) / dt_h) if dt_h >= 0.5 else np.nan
+                    else:
+                        feats[f"local_{nm}_trend1h"] = np.nan
     return feats
 
 
@@ -351,7 +391,7 @@ def goes_features(frames: dict[int, np.ndarray]) -> dict[str, float]:
                 if bname == "c13":
                     feats[f"goes_c13_{bname2}_min_t{tag}"] = float(np.nanmin(patch))
                     feats[f"goes_c13_{bname2}_p10_t{tag}"] = float(np.nanpercentile(patch, 10))
-        # split-window / water vapour differences over Site
+        # split-window / water vapour differences over Site (index 3 is CMI_C09; column name kept for saved Stage 1 compatibility)
         r0, r1, c0, c1 = boxes["site"]
         feats[f"goes_c13_minus_c15_site_t{tag}"] = float(np.nanmean(f[4, r0:r1, c0:c1] - f[6, r0:r1, c0:c1]))
         feats[f"goes_c08_minus_c10_site_t{tag}"] = float(np.nanmean(f[2, r0:r1, c0:c1] - f[3, r0:r1, c0:c1]))
@@ -533,6 +573,7 @@ def main() -> int:
             f["doy_sin"] = math.sin(2 * math.pi * doy / 365.25); f["doy_cos"] = math.cos(2 * math.pi * doy / 365.25)
             r0 = radar_of(s, 0)
             f["radar_site_max_t0"] = float(r0["site_refl_max"]) if r0 is not None else np.nan
+            f["_persist_prate_t0"] = float(r0["site_prate_max"]) if (r0 is not None and "site_prate_max" in r0) else np.nan
             for lead in (30, 60):
                 r = radar_of(s, lead)
                 f[f"y_refl_{lead}"] = float(r["site_refl_max"]) if r is not None else np.nan
@@ -545,7 +586,7 @@ def main() -> int:
     df_tr = featurize(train_s)
     df_va = featurize(val_s) if val_s else df_tr.iloc[0:0]
     ycols = [c for c in df_tr.columns if c.startswith("y_")]
-    feat_cols = [c for c in df_tr.columns if c not in ycols and c != "group"]
+    feat_cols = [c for c in df_tr.columns if c not in ycols and not c.startswith("_") and c != "group"]
     s1_dir = CKPT / "stage1_lgbm"
     s1_dir.mkdir(parents=True, exist_ok=True)
     stage1 = {"features": len(feat_cols), "targets": {}}
@@ -574,9 +615,14 @@ def main() -> int:
             if "refl" in tgt:
                 res["csi35"] = csi(y, pred, 35.0)
                 res["csi20"] = csi(y, pred, 20.0)
-            pers = va["radar_site_max_t0"].to_numpy(dtype=float) if "refl" in tgt else None
-            if pers is not None:
-                res["persistence_baseline"] = reg_metrics(y, pers)
+            pers_col = "radar_site_max_t0" if "refl" in tgt else "_persist_prate_t0"
+            pers = va[pers_col].to_numpy(dtype=float) if pers_col in va.columns else None
+            if pers is not None and np.isfinite(pers).any():
+                pb = reg_metrics(y, pers)
+                if "refl" in tgt:
+                    pb["csi35"] = csi(y, pers, 35.0)
+                    pb["csi20"] = csi(y, pers, 20.0)
+                res["persistence_baseline"] = pb
             clim = np.full_like(y, float(tr[tgt].mean()))
             res["train_mean_baseline"] = reg_metrics(y, clim)
         stage1["targets"][tgt] = res
@@ -596,9 +642,12 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"stage2 device: {device} {torch.cuda.get_device_name(0) if device.type == 'cuda' else ''}")
 
-    # normalisation stats from training GOES frames
-    tr_goes = list({p for s in train_s for p in s["goes"].values()})
-    stack = np.stack([goes_arr[p].astype(np.float32) for p in tr_goes[:400]])
+    # deterministic normalisation stats sampled evenly across training GOES frames
+    tr_goes = sorted({p for s in train_s for p in s["goes"].values()})
+    if len(tr_goes) > 400:
+        idx = np.linspace(0, len(tr_goes) - 1, 400, dtype=int)
+        tr_goes = [tr_goes[i] for i in idx]
+    stack = np.stack([goes_arr[p].astype(np.float32) for p in tr_goes])
     g_mean = np.nanmean(stack, axis=(0, 2, 3)).astype(np.float32)
     g_std = (np.nanstd(stack, axis=(0, 2, 3)) + 1e-3).astype(np.float32)
     del stack
@@ -615,12 +664,8 @@ def main() -> int:
 
         def __getitem__(self, i):
             s = self.lst[i]
-            xs = []
-            for o in HIST_OFFSETS:
-                a = goes_arr[s["goes"][o]].astype(np.float32)
-                a = np.nan_to_num(a, nan=0.0)
-                xs.append((a - g_mean[:, None, None]) / g_std[:, None, None])
-            x = np.concatenate(xs, axis=0)
+            frames = {o: goes_arr[s["goes"][o]] for o in HIST_OFFSETS}
+            x = normalize_goes_stack(frames, g_mean, g_std)
             y = np.zeros((3, OUT_H, OUT_W), np.float32)
             m = np.zeros((3, OUT_H, OUT_W), np.float32)
             for ci, (lead, key) in enumerate([(30, "refl"), (60, "refl"), (30, "prate")]):
@@ -725,24 +770,54 @@ def main() -> int:
         if score < best_score:
             best_score = score
             torch.save(ck, best_path)
+    best_epoch = epochs
+    if best_path.exists():
+        best_ck = torch.load(best_path, map_location=device, weights_only=False)
+        model.load_state_dict(best_ck["model"])
+        best_epoch = int(best_ck.get("epoch", epochs))
     val_metrics, sample_imgs = evaluate() if dl_va else ({}, None)
     peak_vram = torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None
-    stage2 = {"device": str(device), "params": n_params, "epochs": epochs, "train_samples": len(train_s), "val_samples": len(val_s),
+    stage2 = {"device": str(device), "params": n_params, "epochs": epochs, "best_epoch": best_epoch,
+              "train_samples": len(train_s), "val_samples": len(val_s),
               "history": history, "val_metrics": val_metrics, "best_checkpoint": str(best_path), "peak_vram_mib": peak_vram,
               "elapsed_s": round(time.time() - t0, 1), "amp": "bfloat16" if use_amp else "off"}
 
-    # persistence baseline for the +30 reflectivity map (target+30 vs radar at t0) on validation
+    # persistence baselines for +30/+60 reflectivity and +30 precip maps on validation (matching valid pixel masks)
     if val_s:
-        ys, ps = [], []
+        for lead, bkey in ((30, "persistence_baseline_refl_p30"), (60, "persistence_baseline_refl_p60")):
+            ys, ps = [], []
+            for s in val_s:
+                rt, r0 = radar_of(s, lead), radar_of(s, 0)
+                if rt is None or r0 is None:
+                    continue
+                at, a0 = rt["refl"].astype(np.float32), r0["refl"].astype(np.float32)
+                if s["radar_src"] == "nexrad_gridded":
+                    ok = np.isfinite(at) & np.isfinite(a0)
+                    if not ok.any():
+                        continue
+                    ys.append(np.clip(at[ok], 0, None))
+                    ps.append(np.clip(a0[ok], 0, None))
+                else:
+                    ys.append(np.clip(np.nan_to_num(at, nan=0.0), 0, None).ravel())
+                    ps.append(np.clip(np.nan_to_num(a0, nan=0.0), 0, None).ravel())
+            if ys:
+                yy, pp = np.concatenate(ys), np.concatenate(ps)
+                pb = reg_metrics(yy, pp)
+                pb["csi35"] = csi(yy, pp, 35.0)
+                pb["csi20"] = csi(yy, pp, 20.0)
+                stage2[bkey] = pb
+        ys_pr, ps_pr = [], []
         for s in val_s:
-            r30, r0 = radar_of(s, 30), radar_of(s, 0)
-            if r30 is None or r0 is None:
+            rt, r0 = radar_of(s, 30), radar_of(s, 0)
+            if rt is None or r0 is None or "prate" not in rt or "prate" not in r0:
                 continue
-            a = np.clip(np.nan_to_num(r30["refl"].astype(np.float32)), 0, None)
-            b = np.clip(np.nan_to_num(r0["refl"].astype(np.float32)), 0, None)
-            ys.append(a.ravel()); ps.append(b.ravel())
-        if ys:
-            stage2["persistence_baseline_refl_p30"] = reg_metrics(np.concatenate(ys), np.concatenate(ps))
+            at, a0 = rt["prate"].astype(np.float32), r0["prate"].astype(np.float32)
+            ok = np.isfinite(at) & np.isfinite(a0)
+            if ok.any():
+                ys_pr.append(at[ok])
+                ps_pr.append(a0[ok])
+        if ys_pr:
+            stage2["persistence_baseline_prate_p30"] = reg_metrics(np.concatenate(ys_pr), np.concatenate(ps_pr))
 
     if sample_imgs is not None:
         try:

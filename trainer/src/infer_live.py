@@ -126,14 +126,20 @@ def write_json_atomic(p: Path, obj) -> None:
 
 
 # ------------------------------------------------------------------ anomalies
+_EXISTING_ANOMALIES: set[str] | None = None
+
+
 def anomaly(kind: str, severity: str, details: dict, t0: dt.datetime | None = None, horizon: int | None = None) -> None:
+    global _EXISTING_ANOMALIES
     key = f"{kind}|{iso(t0) or '-'}|{horizon if horizon is not None else '-'}"
-    existing = {a.get("key") for a in read_jsonl(ANOMALIES)}
-    if key in existing:
+    if _EXISTING_ANOMALIES is None:
+        _EXISTING_ANOMALIES = {k for a in read_jsonl(ANOMALIES) if (k := a.get("key"))}
+    if key in _EXISTING_ANOMALIES:
         return
     rec = {"timestamp_utc": iso(utcnow()), "t0_utc": iso(t0), "horizon_min": horizon, "severity": severity,
            "kind": kind, "details": clean(details), "key": key}
     append_jsonl(ANOMALIES, rec)
+    _EXISTING_ANOMALIES.add(key)
     _RUN_ANOMALIES.append(rec)
     log(f"ANOMALY [{severity}] {kind}: {json.dumps(clean(details), default=str)[:300]}")
 
@@ -336,11 +342,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
     if models.s2 is not None:
         try:
             import torch
-            xs = []
-            for o in HIST_OFFSETS:
-                a = np.nan_to_num(frames[o].astype(np.float32), nan=0.0)
-                xs.append((a - models.g_mean[:, None, None]) / models.g_std[:, None, None])
-            x = torch.from_numpy(np.concatenate(xs, axis=0)[None])
+            x = torch.from_numpy(tw.normalize_goes_stack(frames, models.g_mean, models.g_std)[None])
             tstart = time.time()
             with torch.no_grad():
                 p = models.s2(x).float().numpy()[0]
@@ -461,11 +463,10 @@ def score_pending(mrms) -> list[dict]:
             srec["stage1_refl"] = err_block(s1.get(f"y_refl_{h}"), actual, persist)
             if "site_prate_max" in rt:
                 pa = float(rt["site_prate_max"])
-                pp = float(r0["site_prate_max"]) if (r0 is not None and "site_prate_max" in r0) else None
-                pr = err_block(s1.get(f"y_prate_{h}"), pa, None)
-                pr["t0_actual"] = pp
-                srec["stage1_prate"] = pr
+                pp = float(r0["site_prate_max"]) if (r0 is not None and "site_prate_max" in r0) else (fc.get("persistence") or {}).get("site_prate_max_t0")
+                srec["stage1_prate"] = err_block(s1.get(f"y_prate_{h}"), pa, pp)
                 srec["actual_site_prate_max"] = pa
+                srec["persistence_site_prate_max_t0"] = pp
 
             # Stage 2 maps (both horizons are produced; +30 is the primary one)
             s2 = fc.get("stage2") or {}
@@ -496,9 +497,9 @@ def score_pending(mrms) -> list[dict]:
             scored.add((fc["t0_utc"], h))
             new_scores.append(srec)
 
-            # ---- error anomalies (site max dBZ; Stage 1 primary, Stage 2 too)
+            # ---- error anomalies (site max dBZ; Stage 1 primary, Stage 2 at +30 and +60)
             checks = [("stage1", srec["stage1_refl"].get("pred"))]
-            if "stage2_refl" in srec and h == 30:
+            if "stage2_refl" in srec:
                 checks.append(("stage2", srec["stage2_refl"].get("pred")))
             for name, pred in checks:
                 if pred is None:
@@ -551,7 +552,7 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
             res[f"h{h}"] = {
                 "n": len(rh),
                 "stage1_site_refl": _agg(rh, lambda r: (r.get("stage1_refl") or {}).get("abs_err"), lambda r: (r.get("stage1_refl") or {}).get("persist_abs_err")),
-                "stage1_site_prate": _agg(rh, lambda r: (r.get("stage1_prate") or {}).get("abs_err"), lambda r: None),
+                "stage1_site_prate": _agg(rh, lambda r: (r.get("stage1_prate") or {}).get("abs_err"), lambda r: (r.get("stage1_prate") or {}).get("persist_abs_err")),
                 "stage2_site_refl": _agg(rh, lambda r: (r.get("stage2_refl") or {}).get("abs_err"), lambda r: (r.get("stage2_refl") or {}).get("persist_abs_err")),
                 "stage2_full_grid_refl": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("mae"),
                                              lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("mae")),

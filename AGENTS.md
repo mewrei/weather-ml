@@ -36,18 +36,20 @@ the relevant `.env.example`. Use generic names in code and docs: `site`, `data r
 Before finishing, audit the tree:
 
 ```bash
+python scripts/privacy_check.py
 git grep -n -I -E '172\.20\.|192\.168\.|\b10\.[0-9]+\.[0-9]+\.[0-9]+' -- .
 git grep -n -I -E '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' -- .
 git grep -n -I -i -E 'password|token|secret|api_key|bearer ' -- .
 ```
 
 Review every hit; placeholders such as `YOUR_MQTT_PASSWORD` in `.env.example` are fine.
+Enable the pre-commit hook with `git config core.hooksPath .githooks`.
 
 ## Checks
 
 ```bash
 # syntax
-python -m py_compile collector/collector.py collector/gap_backfill.py trainer/src/*.py
+python -m py_compile scripts/privacy_check.py collector/collector.py collector/gap_backfill.py trainer/src/*.py
 
 # collector config: import fails clearly if required settings are missing
 cd collector && cp .env.example .env   # fill placeholders with numeric test values first

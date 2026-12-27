@@ -34,15 +34,26 @@ def _req_float(name):
     v = os.environ.get(name, "").strip()
     if not v:
         raise SystemExit(f"missing required setting {name}; see .env.example")
-    return float(v)
+    try:
+        return float(v)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number, got {v!r}; see .env.example")
 
 
 # Regional box around the local site (e.g. ~400 miles across, biased west toward incoming storms).
 # WEATHER_ML_SITE_LAT / WEATHER_ML_SITE_LON document the site itself; crops use the box below.
-SITE_LAT = os.environ.get("WEATHER_ML_SITE_LAT", "")
-SITE_LON = os.environ.get("WEATHER_ML_SITE_LON", "")
+SITE_LAT = os.environ.get("WEATHER_ML_SITE_LAT", "").strip()
+SITE_LON = os.environ.get("WEATHER_ML_SITE_LON", "").strip()
 LAT_MIN, LAT_MAX = _req_float("WEATHER_ML_LAT_MIN"), _req_float("WEATHER_ML_LAT_MAX")
 LON_MIN, LON_MAX = _req_float("WEATHER_ML_LON_MIN"), _req_float("WEATHER_ML_LON_MAX")
+if not (-90.0 <= LAT_MIN < LAT_MAX <= 90.0):
+    raise SystemExit(f"invalid latitude bounds: WEATHER_ML_LAT_MIN={LAT_MIN} WEATHER_ML_LAT_MAX={LAT_MAX}")
+if not (-180.0 <= LON_MIN < LON_MAX <= 180.0):
+    raise SystemExit(f"invalid longitude bounds: WEATHER_ML_LON_MIN={LON_MIN} WEATHER_ML_LON_MAX={LON_MAX}")
+if SITE_LAT and not (LAT_MIN <= float(SITE_LAT) <= LAT_MAX):
+    raise SystemExit(f"WEATHER_ML_SITE_LAT={SITE_LAT} lies outside [{LAT_MIN}, {LAT_MAX}]")
+if SITE_LON and not (LON_MIN <= float(SITE_LON) <= LON_MAX):
+    raise SystemExit(f"WEATHER_ML_SITE_LON={SITE_LON} lies outside [{LON_MIN}, {LON_MAX}]")
 BBOX = f"{LON_MIN},{LAT_MIN},{LON_MAX},{LAT_MAX}"
 
 # Bands matching what GOES-19 HRIT delivers offline via SatDump
@@ -68,6 +79,20 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
+def load_events_catalog():
+    if not EVENTS.is_file():
+        raise SystemExit(
+            f"events catalog not found at {EVENTS}; copy collector/events.example.json to collector/events.json and edit it"
+        )
+    events = json.loads(EVENTS.read_text(encoding="utf-8"))
+    for ev in events:
+        if "YYYY" in str(ev.get("start", "")):
+            raise SystemExit(
+                f"events catalog {EVENTS} still contains placeholder timestamps ({ev.get('name')!r}); replace with real UTC event windows"
+            )
+    return events
+
+
 # ---------------------------------------------------------------- GOES
 _fs = None
 
@@ -76,7 +101,7 @@ def fs():
     global _fs
     if _fs is None:
         import s3fs
-        _fs = s3fs.S3FileSystem(anon=True)
+        _fs = s3fs.S3FileSystem(anon=True, config_kwargs={"connect_timeout": 15, "read_timeout": 60})
     return _fs
 
 
@@ -766,7 +791,7 @@ def mrms_backfill_event(ev):
 
 def run_mrms_backfill():
     log("weather-mrms-backfill starting")
-    events = json.loads(EVENTS.read_text())
+    events = load_events_catalog()
     results = {}
     for ev in events:
         start = datetime.fromisoformat(ev["start"]).replace(tzinfo=timezone.utc)
@@ -905,7 +930,7 @@ def backfill_event(ev):
 
 def run_backfill():
     log("weather-backfill starting")
-    events = json.loads(EVENTS.read_text())
+    events = load_events_catalog()
     DATA.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(EVENTS, DATA / "events.json")
     results = {}

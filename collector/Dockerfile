@@ -3,7 +3,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends libeccodes0 && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir s3fs xarray h5netcdf h5py numpy paho-mqtt cfgrib eccodes
-COPY collector.py events.json /app/
+COPY collector.py gap_backfill.py /app/
 RUN useradd -u 1000 -m -s /usr/sbin/nologin collector
 USER 1000:1000
 CMD ["python", "/app/collector.py", "live"]
