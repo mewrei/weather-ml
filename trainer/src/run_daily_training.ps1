@@ -13,7 +13,7 @@ Import-WeatherMlEnv | Out-Null
 $Root      = Get-WeatherMlRoot
 if ($env:WEATHER_ML_PYTHON) { $Python = $env:WEATHER_ML_PYTHON }
 else { $Python = Join-Path $Root '.venv\Scripts\python.exe' }
-$Src       = Join-Path $Root 'src'
+$Src       = $PSScriptRoot
 $LogDir    = Join-Path $Root 'logs'
 $LockFile  = Join-Path $Root 'cache\train.lock'
 $Lms       = Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe'

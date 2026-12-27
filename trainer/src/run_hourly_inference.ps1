@@ -9,7 +9,7 @@ Import-WeatherMlEnv | Out-Null
 $Root     = Get-WeatherMlRoot
 if ($env:WEATHER_ML_PYTHON) { $Python = $env:WEATHER_ML_PYTHON }
 else { $Python = Join-Path $Root '.venv\Scripts\python.exe' }
-$Script   = Join-Path $Root 'src\infer_live.py'
+$Script   = Join-Path $PSScriptRoot 'infer_live.py'
 $LogDir   = Join-Path $Root 'logs'
 $LogFile  = Join-Path $LogDir 'hourly_infer.log'
 $LockFile = Join-Path $Root 'cache\train.lock'
