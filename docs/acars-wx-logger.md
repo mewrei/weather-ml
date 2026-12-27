@@ -120,14 +120,21 @@ open an SSH session back to the SDR host, so a container on the collector host
 could not read new frames. The pull-based collector deploy also resets that
 checkout and starts only `weather-live`. The logger is therefore a systemd
 service on the SDR host. It is versioned in this repository, and the SDR host
-checkout is fast-forwarded by the same deploy. The deploy does not restart
-`acars-wx-logger`, so a logger code change takes effect after
-`systemctl restart acars-wx-logger`.
+checkout is fast-forwarded by the same deploy.
 
-The collector deployment (pull-based, resets the collector checkout to
-`origin/main`) does not touch the logger service. Because the logger runs from
-the SDR host's checkout of this repository, that checkout should be kept
-fast-forwarded to `origin/main`.
+The collector deployment script on the SDR host is not checked into this
+repository. After it fast-forwards the SDR host checkout, it compares the
+content hashes of `collector/acars_wx_logger.py` and
+`collector/systemd/acars-wx-logger.service` with the hashes recorded the last
+time the logger was applied. If the logger script changed, it runs
+`sudo -n systemctl restart acars-wx-logger.service`. If the unit template
+changed, it renders `SDR_USER` and `REPO_DIR`, installs the unit when the
+installed unit differs, runs `systemctl daemon-reload`, and restarts the
+service. The comparison is by file content, so a checkout that was
+fast-forwarded on an earlier run is still applied later. A dirty checkout is
+skipped. The first observation only records the hashes and does not restart.
+A failed restart is logged and retried on the next deploy; it does not fail
+the collector deploy.
 
 ## Running
 
