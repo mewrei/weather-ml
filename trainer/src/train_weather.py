@@ -179,9 +179,38 @@ def normalize_goes_stack(frames: dict[int, np.ndarray], g_mean: np.ndarray, g_st
     return np.concatenate(xs, axis=0)
 
 
+_CACHE_TAG_BAD = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_cache_component(text: str) -> str:
+    """Replace characters that are illegal in Windows filenames."""
+    cleaned = _CACHE_TAG_BAD.sub("_", str(text)).strip(" .")
+    return cleaned or "x"
+
+
+def cache_path_tag(path) -> str:
+    """Directory tag for frame-cache filenames.
+
+    Keeps the parent components previously joined from parts[-5:-1], but drops
+    the filesystem anchor (Windows drive root, UNC share root, or POSIX /) and
+    replaces characters that cannot appear in a Windows filename. Live paths
+    are deep enough that the anchor is not in that slice, so their tags stay
+    unchanged.
+    """
+    anchor = getattr(path, "anchor", "") or ""
+    pieces: list[str] = []
+    for part in path.parts[-5:-1]:
+        if anchor and part == anchor:
+            continue
+        cleaned = _safe_cache_component(part)
+        if cleaned:
+            pieces.append(cleaned)
+    return "_".join(pieces) or "frame"
+
+
 def cached_goes(path: Path) -> np.ndarray:
-    tag = "_".join(path.parts[-5:-1])
-    key = FRAME_CACHE / "goes" / f"v2_{_GOES_CFG_HASH}_{tag}_{path.stem}.npy"
+    tag = cache_path_tag(path)
+    key = FRAME_CACHE / "goes" / f"v2_{_GOES_CFG_HASH}_{tag}_{_safe_cache_component(path.stem)}.npy"
     if key.exists():
         try:
             return np.load(key)
@@ -198,8 +227,8 @@ def cached_goes(path: Path) -> np.ndarray:
 
 
 def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
-    tag = "_".join(path.parts[-5:-1])
-    key = FRAME_CACHE / "radar" / f"v3_{_RADAR_CFG_HASH}_{src}_{tag}_{path.stem}.npz"
+    tag = cache_path_tag(path)
+    key = FRAME_CACHE / "radar" / f"v3_{_RADAR_CFG_HASH}_{_safe_cache_component(src)}_{tag}_{_safe_cache_component(path.stem)}.npz"
     if key.exists():
         try:
             with np.load(key) as z:

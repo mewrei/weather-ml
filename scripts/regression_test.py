@@ -365,6 +365,41 @@ def test_trainer() -> None:
     else:
         check("stage2 anomaly checks include +60", 'if "stage2_refl" in srec:' in infer_src)
 
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    shallow = PureWindowsPath(r"W:\historical\20250501\goes\sample.nc")
+    shallow_tag = tw.cache_path_tag(shallow)
+    illegal = set('<>:"/\\|?*')
+    check(
+        "windows drive root excluded from cache tag",
+        ":" not in shallow_tag and not (set(shallow_tag) & illegal),
+        shallow_tag,
+    )
+    check(
+        "windows shallow cache tag keeps event directories",
+        shallow_tag == "historical_20250501_goes",
+        shallow_tag,
+    )
+    live = PureWindowsPath(r"W:\live\2026\12\27\goes\sample.nc")
+    live_tag = tw.cache_path_tag(live)
+    check("windows live cache tag stays year-month-day", live_tag == "2026_12_27_goes", live_tag)
+    unc = PureWindowsPath(r"\\fileserver\share\historical\20250501\goes\sample.nc")
+    unc_tag = tw.cache_path_tag(unc)
+    check(
+        "unc share root excluded from cache tag",
+        unc_tag == "historical_20250501_goes" and not (set(unc_tag) & illegal),
+        unc_tag,
+    )
+    posix = PurePosixPath("/historical/20250501/goes/sample.nc")
+    posix_tag = tw.cache_path_tag(posix)
+    check("posix root excluded from cache tag", posix_tag == "historical_20250501_goes", posix_tag)
+    goes_name = f"v2_{tw._GOES_CFG_HASH}_{shallow_tag}_{tw._safe_cache_component(shallow.stem)}.npy"
+    check(
+        "windows shallow goes cache filename is legal",
+        goes_name.endswith("_historical_20250501_goes_sample.npy") and not (set(goes_name) & illegal),
+        goes_name,
+    )
+
     try:
         import torch
     except ImportError:
