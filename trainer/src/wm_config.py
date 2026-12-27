@@ -104,6 +104,14 @@ LAT_MIN = require_float("WEATHER_ML_LAT_MIN")
 LAT_MAX = require_float("WEATHER_ML_LAT_MAX")
 LON_MIN = require_float("WEATHER_ML_LON_MIN")
 LON_MAX = require_float("WEATHER_ML_LON_MAX")
+if not (-90.0 <= LAT_MIN < LAT_MAX <= 90.0):
+    raise SystemExit(f"invalid latitude bounds: WEATHER_ML_LAT_MIN={LAT_MIN} WEATHER_ML_LAT_MAX={LAT_MAX}")
+if not (-180.0 <= LON_MIN < LON_MAX <= 180.0):
+    raise SystemExit(f"invalid longitude bounds: WEATHER_ML_LON_MIN={LON_MIN} WEATHER_ML_LON_MAX={LON_MAX}")
+if not (LAT_MIN <= SITE_LAT <= LAT_MAX):
+    raise SystemExit(f"WEATHER_ML_SITE_LAT={SITE_LAT} lies outside [{LAT_MIN}, {LAT_MAX}]")
+if not (LON_MIN <= SITE_LON <= LON_MAX):
+    raise SystemExit(f"WEATHER_ML_SITE_LON={SITE_LON} lies outside [{LON_MIN}, {LON_MAX}]")
 
 # Radar label grid: the MRMS 0.01-degree grid cropped to the domain. MRMS grid
 # points sit at x.xx5 degrees, hence the 0.005 offsets. Override if your crops differ.

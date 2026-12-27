@@ -26,11 +26,13 @@ services:
     build: .
     image: weather-ml-collector:latest
     container_name: weather-backfill
+    profiles: ["backfill"]
     restart: on-failure
     mem_limit: 1536m
     command: ["python", "/app/collector.py", "backfill"]
     volumes:
       - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
+      - ${EVENTS_FILE:-./events.json}:/app/events.json:ro
     env_file:
       - .env
     environment:
@@ -45,11 +47,13 @@ services:
     build: .
     image: weather-ml-collector:latest
     container_name: weather-mrms-backfill
+    profiles: ["backfill"]
     restart: on-failure
     mem_limit: 1024m
     command: ["python", "/app/collector.py", "mrms-backfill"]
     volumes:
       - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
+      - ${EVENTS_FILE:-./events.json}:/app/events.json:ro
     env_file:
       - .env
     environment:

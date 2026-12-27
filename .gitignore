@@ -7,6 +7,7 @@
 *.key
 secrets/
 credentials*.json
+collector/events.json
 
 # ---- datasets and collected data
 data/
@@ -27,6 +28,8 @@ historical/
 *.zarr/
 *.mdv
 *.ar2v
+*_V0[0-9]
+*_V0[0-9].gz
 
 # ---- trained models and checkpoints
 checkpoints/
