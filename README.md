@@ -49,6 +49,7 @@ Design principles visible in the code:
               +--------------------------------------+
               | collector/  (Docker Compose)         |
               |  weather-live: 10-min cycle          |
+              |  weather-storm-discover: MRMS scan   |
               |  weather-backfill: historical events |
               |  weather-mrms-backfill: radar labels |
               +--------------------------------------+
@@ -84,17 +85,19 @@ Design principles visible in the code:
 
 ### 1. Collector (`collector/`)
 
-A Python container with three collection modes plus a container healthcheck mode:
+A Python container with four collection/discovery modes plus a container healthcheck mode:
 
 | Mode | Service | What it collects |
 |------|---------|------------------|
 | `live` | `weather-live` | Every 10 minutes (`LIVE_INTERVAL_SEC`, default 600): GOES-19 ABI CONUS scans at 10-minute cadence (processed newest-first with per-object error isolation and capped retries on bad S3 objects), cropped to the configured domain and saved atomically as 7-band `.npz` (C02, C07, C08, C09, C13, C14, C15, the bands a GOES HRIT downlink carries); MRMS composite reflectivity, precipitation rate, precipitation flag and MESH for each 10-minute slot (catching up to 3 hours back and automatically repairing partial MRMS slots whose products arrived late); IEM ASOS/AWOS observations for the configured stations (with 5-minute temperature/dewpoint filled from the METAR remark T-group); LibreWXR snapshots. Writes per-source health to `live/_status.json` (with optional MQTT/HTTP alerts). A background thread subscribes to the local station's MQTT topics and appends one JSON record per reading to `local_station.jsonl`. |
-| `backfill` | `weather-backfill` | For each event in `events.json`: GOES-16 or GOES-19 ABI crops plus ASOS surface data. Writes `metadata.json`; exits non-zero if anything is incomplete so `restart: on-failure` retries gaps. |
-| `mrms-backfill` | `weather-mrms-backfill` | Radar labels for each event: MRMS crops on 10-minute slots (repairing any partial slots missing `reflectivity` or auxiliary products). Events that start before the MRMS archive begins (2020-10-14) get raw NEXRAD Level II volume scans for `WEATHER_ML_NEXRAD_SITE` instead. |
+| `discover-storms` | `weather-storm-discover` | Two-stage coarse-to-fine MRMS S3 archive scanner (`discover_storms.py`, 2020-10-15 onward, resumable via `historical/storm_discovery_scan.json`): probes coarse reflectivity frames per day, refines active episodes (`>= 25 dBZ` scout / `>= 35 dBZ` storm target) at 30-minute cadence with peak-time `MESH` and `PrecipFlag` enrichment, selects up to `--target-events` (default 100) non-overlapping events stratified across meteorological seasons (`DJF`, `MAM`, `JJA`, `SON`) and storm regimes (`supercell`, `squall_line`, `convective`, `winter`, `stratiform`), verifies GOES-16/19 bucket availability, and writes `historical/discovered_events.json` atomically. |
+| `backfill` | `weather-backfill` | For each event in the merged catalog (`events.json` + non-overlapping `historical/discovered_events.json`): GOES-16 or GOES-19 ABI crops plus ASOS surface data. Writes `metadata.json`; exits non-zero if anything is incomplete so `restart: on-failure` retries gaps. |
+| `mrms-backfill` | `weather-mrms-backfill` | Radar labels for each event in the merged catalog: MRMS crops on 10-minute slots (repairing any partial slots missing `reflectivity` or auxiliary products). Events that start before the MRMS archive begins (2020-10-14) get raw NEXRAD Level II volume scans for `WEATHER_ML_NEXRAD_SITE` instead. |
 | `healthcheck` | Docker `HEALTHCHECK` | Validates `live/_status.json` freshness (`HEALTHCHECK_MAX_AGE_SEC`) and consecutive source error thresholds (`HEALTHCHECK_MAX_CONSECUTIVE_ERRORS`). |
 
 `gap_backfill.py` repairs gaps in the live dataset after an outage: it fills
-missing GOES and MRMS slots, repairs partial MRMS `.npz` archives in place
+missing GOES (selecting GOES-16 or GOES-19 automatically across the operational
+cutover) and MRMS slots, repairs partial MRMS `.npz` archives in place
 (re-fetching only missing products while preserving existing valid arrays), and
 recreates missing ASOS snapshots for a window given on the command line.
 
@@ -111,11 +114,14 @@ Data layout written under the data root:
 ```text
 <data root>/
   events.json
-  historical/<event>/
-    goes/*.npz
-    mrms/*.npz                 # or nexrad/<SITE>...* Level II volumes for pre-MRMS events
-    surface_asos.csv
-    metadata.json, mrms_metadata.json | nexrad_metadata.json
+  historical/
+    discovered_events.json     # season/regime-stratified storm catalog from discover-storms
+    storm_discovery_scan.json  # resumable MRMS archive scan ledger
+    <event>/
+      goes/*.npz
+      mrms/*.npz               # or nexrad/<SITE>...* Level II volumes for pre-MRMS events
+      surface_asos.csv
+      metadata.json, mrms_metadata.json | nexrad_metadata.json
   live/
     _status.json               # per-source health, last slot timestamps, consecutive error counts
     YYYY/MM/DD/
@@ -132,16 +138,24 @@ CSV and JSON Lines).
 
 ### 2. Trainer (`trainer/src/train_weather.py`)
 
-- **Discovery & radar coverage validity.** Finds historical events
-  (`historical/<event>`) and live days (`live/YYYY/MM/DD`) and indexes GOES and
-  radar frames onto 10-minute slots (ignoring hidden temp artifacts). Live
-  surface data reads deduplicated `surface_asos_daily.csv` once across all live
-  days rather than re-reading per-10-minute snapshots. Pre-MRMS events use the
-  Level II grids produced by `grid_nexrad.py`. Radar caching (`cached_radar`)
-  distinguishes covered clear-air MRMS (`0.0 dBZ`) from missing reflectivity or
-  no-coverage radar outages (`NaN`), requiring `>= 50%` valid site-box coverage
-  before treating a `t0` or target slot as valid, and invalidates cached frames
-  whenever a repaired `.npz` file has a newer `mtime`.
+- **Discovery, radar coverage validity & bounded-RAM frame store.** Finds
+  historical events (`historical/<event>`) and live days (`live/YYYY/MM/DD`) and
+  indexes GOES and radar frames onto 10-minute slots (ignoring hidden temp
+  artifacts). Live surface data reads deduplicated `surface_asos_daily.csv` once
+  across all live days rather than re-reading per-10-minute snapshots. Pre-MRMS
+  events use the Level II grids produced by `grid_nexrad.py`. Radar caching
+  (`cached_radar`) distinguishes covered clear-air MRMS (`0.0 dBZ`) from missing
+  reflectivity or no-coverage radar outages (`NaN`), requiring `>= 50%` valid
+  site-box coverage before treating a `t0` or target slot as valid. Local SSD
+  frame caches (`cache/frames/goes/` and `cache/frames/radar/`) encode source
+  file byte size (`_s<bytes>`) and validate source `mtime` so repaired files
+  never read stale cache entries; `LazyGoesFrameStore` warms resized GOES `.npy`
+  frames onto local SSD and serves Stage 1 featurization and Stage 2 batches
+  through a bounded RAM LRU (`WEATHER_ML_GOES_RAM_CACHE_FRAMES`, default 512
+  frames ~= 585 MiB, plus two-pass streaming normalization stats and optional
+  quiet-period clear-air training downsampling above
+  `WEATHER_ML_QUIET_DOWNSAMPLE_AFTER_SAMPLES`) so memory stays flat as the
+  archive scales to years of live data and 100+ storm events.
 - **Samples.** A sample is a GOES sequence at t-30, t-20, t-10 and t0 paired
   with valid target radar at t+30 and t+60 (plus causal radar history at
   `-50..0` min when available).
@@ -328,7 +342,8 @@ are imported from `train_weather.py`, so inference cannot drift from training.
 |   |-- test_acars_wx_logger.py  # synthetic tests for the ACARS/VDL2 weather logger
 |   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
-|   |-- collector.py             # live | backfill | mrms-backfill | healthcheck
+|   |-- collector.py             # live | backfill | mrms-backfill | discover-storms | healthcheck
+|   |-- discover_storms.py       # resumable MRMS storm discovery & season/regime stratification
 |   |-- acars_wx_logger.py       # ACARS/VDL2 weather observations -> live/YYYY/MM/DD/acars_wx.jsonl
 |   |-- systemd/                 # unit template for the ACARS/VDL2 weather logger
 |   |-- gap_backfill.py          # repair live-data gaps & partial MRMS slots for a window
@@ -362,16 +377,18 @@ fill them in:
 
 - `collector/.env.example` -> `collector/.env`: domain bounds, site
   coordinates, ASOS station list, NEXRAD site, LibreWXR URL, MQTT broker and
-  credentials, healthcheck thresholds, optional notification URL/topics, and
-  host data directory.
-- `collector/events.example.json` -> `collector/events.json`: historical event
-  catalog for `backfill` and `mrms-backfill` (bind-mounted read-only into the
-  backfill containers).
+  credentials, healthcheck thresholds, optional storm-discovery parameters,
+  optional notification URL/topics, and host data directory.
+- `collector/events.example.json` -> `collector/events.json`: curated
+  historical event catalog for `backfill` and `mrms-backfill` (bind-mounted
+  read-only into the backfill containers and merged automatically with
+  `historical/discovered_events.json` when present).
 - `trainer/.env.example` -> `trainer/.env` (or `.env` at the repo root):
   working directory, optional log directory override (`WEATHER_ML_LOGS`), data
   root and fallback, site coordinates and box size, domain bounds, optional grid
   overrides, optional fixed benchmark group list, NEXRAD site, Python path,
-  LM Studio fallback model, and optional HTTP/MQTT alert & heartbeat settings.
+  LM Studio fallback model, optional GOES RAM / SSD frame-cache bounds, and
+  optional HTTP/MQTT alert & heartbeat settings.
 
 `.env` files and `collector/events.json` are git-ignored. Never commit
 credentials, coordinates, local storm catalogs, internal addresses or hostnames.
@@ -389,9 +406,11 @@ python scripts/privacy_check.py
 ```bash
 cd collector
 cp .env.example .env                 # fill in domain, stations, MQTT, etc.
-cp events.example.json events.json   # fill in your historical event windows
+cp events.example.json events.json   # fill in your curated historical event windows
 docker compose build
 docker compose up -d weather-live
+# optional: auto-discover season/regime-stratified MRMS storm events (2020-10-15+)
+docker compose run --rm weather-storm-discover
 # one-shot historical backfills (gated behind the 'backfill' Compose profile)
 docker compose run --rm weather-backfill
 docker compose run --rm weather-mrms-backfill

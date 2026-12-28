@@ -2,7 +2,7 @@
 """weather-ml collector: GOES-16/19 ABI crops (regional box around the local site)
 + IEM ASOS surface + MRMS radar labels + LibreWXR snapshots + local station via MQTT.
 
-Usage: collector.py live | backfill | mrms-backfill | healthcheck
+Usage: collector.py live | backfill | mrms-backfill | discover-storms | healthcheck
 
 Site, domain, stations and service endpoints are configured with environment
 variables; see .env.example.
@@ -27,6 +27,9 @@ import numpy as np
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 LIBREWXR = os.environ.get("LIBREWXR_URL", "").rstrip("/")  # e.g. http://librewxr:8080; empty disables LibreWXR snapshots
 EVENTS = Path(os.environ.get("EVENTS_FILE", "/app/events.json"))
+INCLUDE_DISCOVERED_EVENTS = os.environ.get("INCLUDE_DISCOVERED_EVENTS", "1").strip().lower() not in ("0", "false", "no")
+_GOES19_CUTOVER_RAW = os.environ.get("GOES19_CUTOVER_UTC", "2025-04-07T15:00:00Z").strip()
+GOES19_CUTOVER_UTC = datetime.fromisoformat(_GOES19_CUTOVER_RAW.replace("Z", "+00:00")).astimezone(timezone.utc)
 LIVE_INTERVAL = int(os.environ.get("LIVE_INTERVAL_SEC", "600"))
 GOES_KEY_MAX_RETRIES = max(1, int(os.environ.get("GOES_KEY_MAX_RETRIES", "3")))
 HEALTHCHECK_MAX_AGE_SEC = max(120, int(os.environ.get("HEALTHCHECK_MAX_AGE_SEC", str(max(1800, LIVE_INTERVAL * 3)))))
@@ -87,17 +90,80 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
-def load_events_catalog():
-    if not EVENTS.is_file():
+def discovered_events_path() -> Path:
+    override = os.environ.get("DISCOVERED_EVENTS_FILE", "").strip()
+    return Path(override) if override else (DATA / "historical" / "discovered_events.json")
+
+
+def event_window_utc(ev: dict) -> tuple[datetime, datetime]:
+    raw_s = str(ev["start"]).replace("Z", "+00:00")
+    st = datetime.fromisoformat(raw_s)
+    st = st.replace(tzinfo=timezone.utc) if st.tzinfo is None else st.astimezone(timezone.utc)
+    return st, st + timedelta(hours=int(ev["hours"]))
+
+
+def events_overlap(ev_a: dict, ev_b: dict, *, buffer_hours: float = 0.0) -> bool:
+    if ev_a.get("name") and ev_a.get("name") == ev_b.get("name"):
+        return True
+    s_a, e_a = event_window_utc(ev_a)
+    s_b, e_b = event_window_utc(ev_b)
+    buf = timedelta(hours=max(0.0, float(buffer_hours)))
+    return s_a < (e_b + buf) and s_b < (e_a + buf)
+
+
+def merge_event_catalogs(
+    curated_events: list[dict],
+    discovered_events: list[dict],
+    *,
+    min_gap_hours: float = 2.0,
+) -> list[dict]:
+    """Preserve authoritative curated events first, then append non-overlapping discovered storm events."""
+    merged: list[dict] = list(curated_events)
+    for cand in discovered_events:
+        if not isinstance(cand, dict):
+            continue
+        if "YYYY" in str(cand.get("start", "")):
+            continue
+        if not all(k in cand for k in ("name", "sat", "start", "hours")):
+            continue
+        try:
+            if any(events_overlap(cand, prev, buffer_hours=min_gap_hours) for prev in merged):
+                continue
+        except Exception:
+            continue
+        merged.append(cand)
+    return merged
+
+
+def load_events_catalog(*, allow_missing_base: bool = False, include_discovered: bool | None = None) -> list[dict]:
+    events: list[dict] = []
+    if EVENTS.is_file():
+        events = json.loads(EVENTS.read_text(encoding="utf-8"))
+        for ev in events:
+            if "YYYY" in str(ev.get("start", "")):
+                raise SystemExit(
+                    f"events catalog {EVENTS} still contains placeholder timestamps ({ev.get('name')!r}); replace with real UTC event windows"
+                )
+    elif not allow_missing_base:
         raise SystemExit(
             f"events catalog not found at {EVENTS}; copy collector/events.example.json to collector/events.json and edit it"
         )
-    events = json.loads(EVENTS.read_text(encoding="utf-8"))
-    for ev in events:
-        if "YYYY" in str(ev.get("start", "")):
-            raise SystemExit(
-                f"events catalog {EVENTS} still contains placeholder timestamps ({ev.get('name')!r}); replace with real UTC event windows"
-            )
+
+    use_disc = INCLUDE_DISCOVERED_EVENTS if include_discovered is None else bool(include_discovered)
+    if use_disc:
+        dp = discovered_events_path()
+        if dp.is_file():
+            try:
+                raw_disc = json.loads(dp.read_text(encoding="utf-8"))
+                disc_list = raw_disc.get("events", []) if isinstance(raw_disc, dict) else raw_disc
+                if isinstance(disc_list, list) and disc_list:
+                    before = len(events)
+                    events = merge_event_catalogs(events, disc_list)
+                    added = len(events) - before
+                    if added > 0:
+                        log(f"merged {added} discovered storm event(s) from {dp} (total catalog={len(events)})")
+            except Exception as exc:
+                log(f"WARNING: failed reading discovered storm catalog {dp}: {exc}")
     return events
 
 
@@ -158,6 +224,26 @@ def list_hour(sat, t, refresh=False):
     except FileNotFoundError:
         return prefix, None
     return prefix, sorted(k for k in keys if k.endswith(".nc"))
+
+
+def select_goes_satellite(slot_utc: datetime, *, probe_s3: bool = False, list_hour_fn=None) -> int:
+    """Select operational GOES-East satellite (16 before GOES19_CUTOVER_UTC, 19 on/after) with optional S3 fallback."""
+    t = slot_utc.replace(tzinfo=timezone.utc) if slot_utc.tzinfo is None else slot_utc.astimezone(timezone.utc)
+    preferred = 19 if t >= GOES19_CUTOVER_UTC else 16
+    if not probe_s3:
+        return preferred
+    lfn = list_hour_fn or list_hour
+    try:
+        _p, keys = lfn(preferred, t)
+        if keys:
+            return preferred
+        alt = 16 if preferred == 19 else 19
+        _pa, alt_keys = lfn(alt, t)
+        if alt_keys:
+            return alt
+    except Exception:
+        pass
+    return preferred
 
 
 def crop_and_save(s3_key, out_file):
@@ -1333,7 +1419,7 @@ def run_backfill():
     log("weather-backfill starting")
     events = load_events_catalog()
     DATA.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(EVENTS, DATA / "events.json")
+    atomic_write_text(DATA / "events.json", json.dumps(events, indent=2) + "\n")
     results = {}
     for ev in events:
         try:
@@ -1357,6 +1443,12 @@ def run_healthcheck():
     sys.exit(0 if ok else 1)
 
 
+def run_discover_storms(argv):
+    import discover_storms
+
+    sys.exit(discover_storms.main(argv))
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "live":
@@ -1365,6 +1457,8 @@ if __name__ == "__main__":
         run_backfill()
     elif mode == "mrms-backfill":
         run_mrms_backfill()
+    elif mode == "discover-storms":
+        run_discover_storms(sys.argv[2:])
     elif mode == "healthcheck":
         run_healthcheck()
     else:

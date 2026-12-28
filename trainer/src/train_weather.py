@@ -18,6 +18,8 @@ incumbent benchmark comparison pass. --smoke-test never touches production check
 from __future__ import annotations
 
 import argparse
+import collections
+import collections.abc
 import datetime as dt
 import hashlib
 import json
@@ -27,6 +29,7 @@ import random
 import re
 import shutil
 import sys
+import threading
 import time
 import traceback
 import warnings
@@ -447,36 +450,320 @@ def cache_path_tag(path) -> str:
     return "_".join(pieces) or "frame"
 
 
-def cached_goes(path: Path) -> np.ndarray:
+def _source_stat(path: Path) -> tuple[float, int] | None:
+    try:
+        st = path.stat()
+        return float(st.st_mtime), int(st.st_size)
+    except OSError:
+        return None
+
+
+def goes_cache_key_for(path: Path, src_size: int | None = None) -> tuple[Path, str]:
     tag = cache_path_tag(path)
-    key = FRAME_CACHE / "goes" / f"{GOES_CACHE_PREFIX}{tag}_{_safe_cache_component(path.stem)}.npy"
-    if key.exists():
-        try:
-            if key.stat().st_mtime >= path.stat().st_mtime:
-                return np.load(key)
-        except Exception:
-            pass
+    stem = _safe_cache_component(path.stem)
+    base_stem = f"{GOES_CACHE_PREFIX}{tag}_{stem}"
+    if src_size is None:
+        st = _source_stat(path)
+        src_size = st[1] if st is not None else 0
+    return FRAME_CACHE / "goes" / f"{base_stem}_s{int(src_size)}.npy", base_stem
+
+
+def radar_cache_key_for(path: Path, src: str, src_size: int | None = None) -> tuple[Path, str]:
+    tag = cache_path_tag(path)
+    stem = _safe_cache_component(path.stem)
+    base_stem = f"{RADAR_CACHE_PREFIX}{_safe_cache_component(src)}_{tag}_{stem}"
+    if src_size is None:
+        st = _source_stat(path)
+        src_size = st[1] if st is not None else 0
+    return FRAME_CACHE / "radar" / f"{base_stem}_s{int(src_size)}.npz", base_stem
+
+
+def _unlink_superseded_cache_siblings(cache_file: Path, base_stem: str, ext: str) -> None:
+    parent = cache_file.parent
+    if not parent.is_dir():
+        return
+    for sib in parent.glob(f"{base_stem}*{ext}"):
+        if sib.name == cache_file.name or ".tmp" in sib.name or not sib.name.endswith(ext):
+            continue
+        suffix = sib.name[len(base_stem):-len(ext)]
+        if suffix == "" or (suffix.startswith("_s") and suffix[2:].isdigit()):
+            try:
+                sib.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _build_goes_cache(path: Path, key: Path, base_stem: str) -> np.ndarray:
     with np.load(path) as z:
         bands = z["bands"].astype(np.float32)
     out = _resize(bands, (OUT_H, OUT_W)).astype(np.float16)
     key.parent.mkdir(parents=True, exist_ok=True)
-    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}")
+    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     with open(tmp, "wb") as fh:
         np.save(fh, out)
     _os_replace_with_retry(tmp, key)
+    _unlink_superseded_cache_siblings(key, base_stem, ".npy")
     return out
 
 
-def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
-    tag = cache_path_tag(path)
-    key = FRAME_CACHE / "radar" / f"{RADAR_CACHE_PREFIX}{_safe_cache_component(src)}_{tag}_{_safe_cache_component(path.stem)}.npz"
-    if key.exists():
+def ensure_goes_cached(path: Path) -> Path:
+    """Ensure resized fp16 GOES .npy exists on local SSD (validating source size + mtime) without holding it in RAM."""
+    st = _source_stat(path)
+    key, base_stem = goes_cache_key_for(path, st[1] if st is not None else None)
+    if st is not None and key.is_file():
         try:
-            if key.stat().st_mtime >= path.stat().st_mtime:
+            kst = key.stat()
+            if kst.st_size > 0 and kst.st_mtime >= st[0]:
+                return key
+        except OSError:
+            pass
+    _build_goes_cache(path, key, base_stem)
+    return key
+
+
+def cached_goes(path: Path) -> np.ndarray:
+    st = _source_stat(path)
+    key, base_stem = goes_cache_key_for(path, st[1] if st is not None else None)
+    if st is not None and key.is_file():
+        try:
+            kst = key.stat()
+            if kst.st_size > 0 and kst.st_mtime >= st[0]:
+                return np.load(key)
+        except Exception:
+            try:
+                key.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return _build_goes_cache(path, key, base_stem)
+
+
+class LazyGoesFrameStore(collections.abc.Mapping):
+    """Bounded-RAM LRU store backed by local-SSD GOES `.npy` frame caches (`R10`).
+
+    Keeps trainer RAM O(max_ram_frames) (~585 MiB at 512 frames) instead of growing ~60 GiB/yr
+    as live and backfilled storm archives expand, while serving as a drop-in Mapping[Path, np.ndarray]
+    for Stage 1 featurization, Stage2Dataset, and Windows `spawn` DataLoader workers.
+    """
+
+    def __init__(
+        self,
+        paths: list[Path] | set[Path] | tuple[Path, ...],
+        *,
+        max_ram_frames: int | None = None,
+        cache_map: dict[Path, Path] | None = None,
+    ):
+        self._paths: tuple[Path, ...] = tuple(dict.fromkeys(paths))
+        self._path_set: set[Path] = set(self._paths)
+        cap = cfg.GOES_RAM_CACHE_FRAMES if max_ram_frames is None else int(max_ram_frames)
+        self.max_ram_frames: int = max(0, cap)
+        self._cache_map: dict[Path, Path] = dict(cache_map) if cache_map is not None else {}
+        self._lru: collections.OrderedDict[Path, np.ndarray] = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def warm_ssd(self, workers: int = 8) -> dict[Path, Path]:
+        if not self._paths:
+            return self._cache_map
+        n_w = max(1, int(workers))
+        if n_w == 1 or len(self._paths) <= 2:
+            keys = [ensure_goes_cached(p) for p in self._paths]
+        else:
+            with ThreadPoolExecutor(n_w) as ex:
+                keys = list(ex.map(ensure_goes_cached, self._paths))
+        self._cache_map = dict(zip(self._paths, keys))
+        return self._cache_map
+
+    def active_cache_filenames(self) -> set[str]:
+        return {ck.name for ck in self._cache_map.values()}
+
+    @property
+    def resident_frames(self) -> int:
+        with self._lock:
+            return len(self._lru)
+
+    def clear_ram(self) -> None:
+        with self._lock:
+            self._lru.clear()
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def __iter__(self):
+        return iter(self._paths)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, Path) and (key in self._path_set or key in self._cache_map)
+
+    def __getitem__(self, path: Path) -> np.ndarray:
+        if not isinstance(path, Path):
+            raise KeyError(path)
+        if self.max_ram_frames > 0:
+            with self._lock:
+                cached_arr = self._lru.get(path)
+                if cached_arr is not None:
+                    self._lru.move_to_end(path)
+                    self.hits += 1
+                    return cached_arr
+
+        arr: np.ndarray | None = None
+        ck = self._cache_map.get(path)
+        st = _source_stat(path)
+        if ck is not None and st is not None and ck.name.endswith(f"_s{st[1]}.npy") and ck.is_file():
+            try:
+                kst = ck.stat()
+                if kst.st_size > 0 and kst.st_mtime >= st[0]:
+                    arr = np.load(ck)
+            except Exception:
+                arr = None
+        if arr is None:
+            if path not in self._path_set and path not in self._cache_map and st is None:
+                raise KeyError(path)
+            arr = cached_goes(path)
+            new_ck, _ = goes_cache_key_for(path)
+            with self._lock:
+                self._cache_map[path] = new_ck
+                self._path_set.add(path)
+
+        with self._lock:
+            self.misses += 1
+            if self.max_ram_frames > 0:
+                self._lru[path] = arr
+                self._lru.move_to_end(path)
+                while len(self._lru) > self.max_ram_frames:
+                    self._lru.popitem(last=False)
+        return arr
+
+    def __getstate__(self) -> dict:
+        # Strip resident numpy arrays and threading.Lock for Windows spawn DataLoader workers
+        worker_cap = min(self.max_ram_frames, max(32, self.max_ram_frames // 4)) if self.max_ram_frames > 0 else 0
+        return {
+            "_paths": self._paths,
+            "max_ram_frames": worker_cap,
+            "_cache_map": self._cache_map,
+        }
+
+    def __setstate__(self, state: dict) -> None:
+        self._paths = tuple(state.get("_paths", ()))
+        self._path_set = set(self._paths)
+        self.max_ram_frames = int(state.get("max_ram_frames", 0))
+        self._cache_map = dict(state.get("_cache_map", {}))
+        self._lru = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+
+def compute_goes_norm_stats(
+    paths: list[Path],
+    goes_store: collections.abc.Mapping,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Two-pass streaming per-band GOES nanmean/nanstd without allocating a ~1 GiB stacked float32 tensor."""
+    n_bands = len(BANDS)
+    if not paths:
+        return np.zeros(n_bands, dtype=np.float32), np.ones(n_bands, dtype=np.float32)
+    sum_b = np.zeros(n_bands, dtype=np.float64)
+    cnt_b = np.zeros(n_bands, dtype=np.int64)
+    for p in paths:
+        arr = goes_store[p].astype(np.float64, copy=False)
+        fin = np.isfinite(arr)
+        cnt_b += fin.sum(axis=(1, 2))
+        sum_b += np.where(fin, arr, 0.0).sum(axis=(1, 2))
+    safe_cnt = np.maximum(cnt_b, 1)
+    mean_b = np.where(cnt_b > 0, sum_b / safe_cnt, 0.0)
+
+    sq_b = np.zeros(n_bands, dtype=np.float64)
+    for p in paths:
+        arr = goes_store[p].astype(np.float64, copy=False)
+        fin = np.isfinite(arr)
+        diff = np.where(fin, arr - mean_b[:, None, None], 0.0)
+        sq_b += (diff * diff).sum(axis=(1, 2))
+    std_b = np.where(cnt_b > 0, np.sqrt(sq_b / safe_cnt), 1.0) + 1e-3
+    return mean_b.astype(np.float32), std_b.astype(np.float32)
+
+
+def _is_completely_quiet_sample(
+    s: dict,
+    radar_arr: dict,
+    *,
+    max_site_dbz: float = 5.0,
+    max_domain_dbz: float = 15.0,
+) -> bool:
+    """True only when every available radar slot (-50..+60m) on `s` is covered clear-air below thresholds."""
+    checked = 0
+    for _off, p in (s.get("radar") or {}).items():
+        if p is None:
+            continue
+        r = radar_arr.get((p, s["radar_src"]))
+        if r is None or not is_site_radar_valid(r):
+            return False
+        checked += 1
+        s_max = float(r.get("site_refl_max", np.nan))
+        if not math.isfinite(s_max) or s_max >= max_site_dbz:
+            return False
+        refl = r.get("refl")
+        if isinstance(refl, np.ndarray) and np.isfinite(refl).any():
+            if float(np.nanmax(refl)) >= max_domain_dbz:
+                return False
+    return checked > 0
+
+
+def downsample_quiet_train_samples(
+    train_s: list[dict],
+    radar_arr: dict,
+    *,
+    stride: int,
+) -> tuple[list[dict], dict]:
+    """Deterministically stride completely quiet clear-air training samples while preserving 100% of wet/transition rows."""
+    st = max(1, int(stride))
+    if st <= 1 or not train_s:
+        return train_s, {
+            "applied": False,
+            "stride": st,
+            "before": len(train_s),
+            "after": len(train_s),
+            "quiet_dropped": 0,
+            "active_preserved": len(train_s),
+        }
+    kept: list[dict] = []
+    quiet_seen = 0
+    quiet_dropped = 0
+    active_kept = 0
+    for s in train_s:
+        if _is_completely_quiet_sample(s, radar_arr):
+            if (quiet_seen % st) == 0:
+                kept.append(s)
+            else:
+                quiet_dropped += 1
+            quiet_seen += 1
+        else:
+            kept.append(s)
+            active_kept += 1
+    return kept, {
+        "applied": quiet_dropped > 0,
+        "stride": st,
+        "before": len(train_s),
+        "after": len(kept),
+        "quiet_total": quiet_seen,
+        "quiet_dropped": quiet_dropped,
+        "active_preserved": active_kept,
+    }
+
+
+def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
+    st = _source_stat(path)
+    key, base_stem = radar_cache_key_for(path, src, st[1] if st is not None else None)
+    if st is not None and key.is_file():
+        try:
+            kst = key.stat()
+            if kst.st_size > 0 and kst.st_mtime >= st[0]:
                 with np.load(key) as z:
                     return {k: z[k] for k in z.files}
         except Exception:
-            pass
+            try:
+                key.unlink(missing_ok=True)
+            except OSError:
+                pass
     out: dict[str, np.ndarray] = {}
     with np.load(path) as z:
         files = set(z.files)
@@ -540,51 +827,128 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
             raw_pr_max = float(np.nanmax(pb)) if np.isfinite(pb).any() else 0.0
             out["site_prate_max"] = np.float32(max(0.0, raw_pr_max))
     key.parent.mkdir(parents=True, exist_ok=True)
-    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}")
+    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     with open(tmp, "wb") as fh:
         np.savez(fh, **out)
     _os_replace_with_retry(tmp, key)
+    _unlink_superseded_cache_siblings(key, base_stem, ".npz")
     return out
 
 
-def prune_stale_frame_cache(frame_cache: Path | None = None, min_tmp_age_s: float = 3600.0) -> dict:
-    """Remove superseded frame-cache prefixes (e.g. v3_* radar files) and orphaned .tmp files."""
+_SIZE_SUFFIX_RE = re.compile(r"_s\d+$")
+
+
+def prune_stale_frame_cache(
+    frame_cache: Path | None = None,
+    min_tmp_age_s: float = 3600.0,
+    *,
+    max_age_days: float | None = None,
+    max_cache_gib: float | None = None,
+    protected_files: set[str] | None = None,
+    now_ts: float | None = None,
+) -> dict:
+    """Remove superseded prefixes, aged .tmp files, old-size siblings, and optional aged/over-budget unreferenced entries."""
     fc = frame_cache or FRAME_CACHE
-    now_ts = time.time()
+    ref_ts = float(now_ts) if now_ts is not None else time.time()
+    prot = set(protected_files) if protected_files else set()
     removed = 0
     reclaimed_bytes = 0
-    by_subdir: dict[str, int] = {}
-    for sub, active_prefix in (("goes", GOES_CACHE_PREFIX), ("radar", RADAR_CACHE_PREFIX)):
+    aged_removed = 0
+    budget_removed = 0
+    siblings_removed = 0
+    by_subdir: dict[str, int] = {"goes": 0, "radar": 0}
+    survivors: list[tuple[str, Path, float, int]] = []  # (sub, path, mtime, size)
+
+    def _remove_entry(sub: str, p: Path, sz: int) -> bool:
+        nonlocal removed, reclaimed_bytes
+        try:
+            p.unlink(missing_ok=True)
+            removed += 1
+            reclaimed_bytes += sz
+            by_subdir[sub] = by_subdir.get(sub, 0) + 1
+            return True
+        except OSError:
+            return False
+
+    for sub, active_prefix, ext in (("goes", GOES_CACHE_PREFIX, ".npy"), ("radar", RADAR_CACHE_PREFIX, ".npz")):
         d = fc / sub
-        sub_removed = 0
         if not d.is_dir():
-            by_subdir[sub] = 0
             continue
+        by_base: dict[str, list[tuple[Path, float, int]]] = {}
         for p in d.iterdir():
             if not p.is_file():
                 continue
             name = p.name
-            is_tmp = ".tmp" in name
-            if is_tmp:
-                try:
-                    if (now_ts - p.stat().st_mtime) < min_tmp_age_s:
-                        continue
-                except OSError:
-                    continue
-            elif name.startswith(active_prefix):
-                continue
             try:
-                sz = p.stat().st_size
-                p.unlink(missing_ok=True)
-                removed += 1
-                sub_removed += 1
-                reclaimed_bytes += sz
+                pst = p.stat()
+                mtime, sz = float(pst.st_mtime), int(pst.st_size)
             except OSError:
-                pass
-        by_subdir[sub] = sub_removed
+                continue
+            if ".tmp" in name:
+                if (ref_ts - mtime) >= min_tmp_age_s:
+                    _remove_entry(sub, p, sz)
+                continue
+            if not name.startswith(active_prefix):
+                _remove_entry(sub, p, sz)
+                continue
+            stem_no_ext = name[:-len(ext)] if name.endswith(ext) else name
+            base_id = _SIZE_SUFFIX_RE.sub("", stem_no_ext)
+            by_base.setdefault(base_id, []).append((p, mtime, sz))
+
+        # Deduplicate superseded _s<size> / legacy unsized siblings for the same source frame
+        for _base_id, group in by_base.items():
+            if len(group) == 1:
+                p, mtime, sz = group[0]
+                survivors.append((sub, p, mtime, sz))
+                continue
+            group_sorted = sorted(group, key=lambda x: (x[0].name in prot, x[1]), reverse=True)
+            keeper = group_sorted[0]
+            survivors.append((sub, keeper[0], keeper[1], keeper[2]))
+            for extra_p, extra_mt, extra_sz in group_sorted[1:]:
+                if extra_p.name in prot:
+                    survivors.append((sub, extra_p, extra_mt, extra_sz))
+                elif _remove_entry(sub, extra_p, extra_sz):
+                    siblings_removed += 1
+
+    # Optional age-based pruning of unreferenced cache entries
+    if max_age_days is not None and float(max_age_days) > 0:
+        max_age_s = float(max_age_days) * 86400.0
+        still_alive: list[tuple[str, Path, float, int]] = []
+        for sub, p, mtime, sz in survivors:
+            if p.name not in prot and (ref_ts - mtime) > max_age_s:
+                if _remove_entry(sub, p, sz):
+                    aged_removed += 1
+                else:
+                    still_alive.append((sub, p, mtime, sz))
+            else:
+                still_alive.append((sub, p, mtime, sz))
+        survivors = still_alive
+
+    # Optional total disk-budget eviction (oldest unreferenced files first)
+    total_bytes = sum(x[3] for x in survivors)
+    if max_cache_gib is not None and float(max_cache_gib) > 0:
+        budget_bytes = int(float(max_cache_gib) * (1024 ** 3))
+        if total_bytes > budget_bytes:
+            evict_order = sorted(survivors, key=lambda x: x[2])  # oldest mtime first
+            kept_after_budget: list[tuple[str, Path, float, int]] = []
+            for sub, p, mtime, sz in evict_order:
+                if total_bytes > budget_bytes and p.name not in prot:
+                    if _remove_entry(sub, p, sz):
+                        total_bytes -= sz
+                        budget_removed += 1
+                    else:
+                        kept_after_budget.append((sub, p, mtime, sz))
+                else:
+                    kept_after_budget.append((sub, p, mtime, sz))
+            survivors = kept_after_budget
+
     return {
         "files_removed": removed,
         "reclaimed_mib": round(reclaimed_bytes / (1024.0 * 1024.0), 2),
+        "remaining_mib": round(total_bytes / (1024.0 * 1024.0), 2),
+        "superseded_siblings_removed": siblings_removed,
+        "aged_removed": aged_removed,
+        "budget_removed": budget_removed,
         "by_subdir": by_subdir,
     }
 
@@ -2674,6 +3038,10 @@ def main() -> int:
     ap.add_argument("--force-promote", action="store_true", help="promote staged checkpoints regardless of incumbent score")
     ap.add_argument("--no-promote", action="store_true", help="stage checkpoints under runs/<run_id>/ without promoting")
     ap.add_argument("--reseed-benchmark", action="store_true", help="explicitly re-select and overwrite checkpoints/benchmark_groups.json")
+    ap.add_argument("--goes-ram-frames", type=int, default=None,
+                    help=f"override bounded GOES RAM LRU frame cap (default: {cfg.GOES_RAM_CACHE_FRAMES}; 0 = pure SSD)")
+    ap.add_argument("--quiet-stride", type=int, default=None,
+                    help="optional stride >=1 to downsample completely quiet clear-air training samples (val/benchmark untouched)")
     args = ap.parse_args()
 
     smoke = args.smoke_test
@@ -2707,15 +3075,13 @@ def main() -> int:
         samples = sorted(sub, key=lambda s: (s["group"], s["t"]))
         log(f"smoke subset: {len(samples)} samples")
 
-    # ---- load frames (threaded IO; cached locally on the SSD) before splitting so storm stats are exact
-    goes_paths = {p for s in samples for p in s["goes"].values()}
+    # ---- load radar frames first (compact scalars + 232x368 grids) so target validity, splitting,
+    #      and quiet-period training downsampling run before warming GOES frames on local SSD
     radar_paths = {(p, s["radar_src"]) for s in samples for p in s["radar"].values() if p is not None}
     t0 = time.time()
+    rp = list(radar_paths)
     with ThreadPoolExecutor(8) as ex:
-        goes_arr = dict(zip(goes_paths, ex.map(cached_goes, list(goes_paths))))
-        rp = list(radar_paths)
         radar_arr = dict(zip(rp, ex.map(lambda x: cached_radar(*x), rp)))
-    log(f"loaded {len(goes_arr)} GOES + {len(radar_arr)} radar frames in {time.time() - t0:.1f}s")
     touch_train_lock()
 
     def _has_valid_target(s: dict) -> bool:
@@ -2739,7 +3105,34 @@ def main() -> int:
         persist_benchmark=not smoke,
         reseed_benchmark=args.reseed_benchmark and not smoke,
     )
+    eff_quiet_stride = (
+        max(1, int(args.quiet_stride))
+        if args.quiet_stride is not None
+        else (
+            cfg.QUIET_TRAIN_STRIDE
+            if (not smoke and cfg.QUIET_DOWNSAMPLE_AFTER_SAMPLES > 0 and len(train_s) > cfg.QUIET_DOWNSAMPLE_AFTER_SAMPLES)
+            else 1
+        )
+    )
+    train_s, quiet_ds_info = downsample_quiet_train_samples(train_s, radar_arr, stride=eff_quiet_stride)
+    if quiet_ds_info["applied"]:
+        log(
+            f"quiet-period downsampling (stride={quiet_ds_info['stride']}): "
+            f"train {quiet_ds_info['before']} -> {quiet_ds_info['after']} "
+            f"(dropped {quiet_ds_info['quiet_dropped']} clear-air rows; preserved {quiet_ds_info['active_preserved']} active rows)"
+        )
     log(split_note + f" | train={len(train_s)} val={len(val_s)} benchmark={len(bench_s)}")
+
+    # ---- warm resized GOES frames onto local SSD via bounded-RAM LazyGoesFrameStore (R10: caps RAM at O(max_ram_frames))
+    active_samples = [*train_s, *val_s, *bench_s]
+    goes_paths = sorted({p for s in active_samples for p in s["goes"].values()})
+    goes_arr = LazyGoesFrameStore(goes_paths, max_ram_frames=args.goes_ram_frames)
+    goes_arr.warm_ssd(workers=8)
+    log(
+        f"prepared {len(goes_arr)} GOES (SSD-backed LRU cap={goes_arr.max_ram_frames}) "
+        f"+ {len(radar_arr)} radar frames in {time.time() - t0:.1f}s"
+    )
+    touch_train_lock()
 
     # Load shared live surface/local observations ONCE instead of reloading per live day over SMB
     surf_cache: dict[str, tuple] = {}
@@ -2988,15 +3381,12 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"stage2 device: {device} {torch.cuda.get_device_name(0) if device.type == 'cuda' else ''}")
 
-    # deterministic normalisation stats sampled evenly across training GOES frames
+    # deterministic streaming normalisation stats sampled evenly across training GOES frames
     tr_goes = sorted({p for s in train_s for p in s["goes"].values()})
     if len(tr_goes) > 400:
         idx = np.linspace(0, len(tr_goes) - 1, 400, dtype=int)
         tr_goes = [tr_goes[i] for i in idx]
-    stack = np.stack([goes_arr[p].astype(np.float32) for p in tr_goes])
-    g_mean = np.nanmean(stack, axis=(0, 2, 3)).astype(np.float32)
-    g_std = (np.nanstd(stack, axis=(0, 2, 3)) + 1e-3).astype(np.float32)
-    del stack
+    g_mean, g_std = compute_goes_norm_stats(tr_goes, goes_arr)
 
     UNet = build_unet()
 
@@ -3148,6 +3538,7 @@ def main() -> int:
         "train_groups": sorted({s["group"] for s in train_s}),
         "val_groups": sorted({s["group"] for s in val_s}),
         "benchmark_groups": sorted({s["group"] for s in bench_s}),
+        "quiet_downsampling": quiet_ds_info,
     }
     eval_split_name = "benchmark" if bench_s else "val"
     eval_samples = bench_s if bench_s else val_s
@@ -3172,6 +3563,15 @@ def main() -> int:
     )
     promotion["eval_split"] = eval_split_name
 
+    goes_store_telemetry = {
+        "unique_frames": len(goes_arr),
+        "max_ram_frames": goes_arr.max_ram_frames,
+        "resident_frames_peak": goes_arr.resident_frames,
+        "lru_hits": goes_arr.hits,
+        "lru_misses": goes_arr.misses,
+    }
+    goes_arr.clear_ram()
+
     del model, opt, dl_tr
     import gc
     gc.collect()
@@ -3180,7 +3580,16 @@ def main() -> int:
 
     cache_cleanup = None
     if not smoke:
-        cache_cleanup = prune_stale_frame_cache(FRAME_CACHE)
+        protected_cache_files = (
+            goes_arr.active_cache_filenames()
+            | {radar_cache_key_for(p, src)[0].name for p, src in radar_paths}
+        )
+        cache_cleanup = prune_stale_frame_cache(
+            FRAME_CACHE,
+            max_age_days=cfg.FRAME_CACHE_MAX_AGE_DAYS if cfg.FRAME_CACHE_MAX_AGE_DAYS > 0 else None,
+            max_cache_gib=cfg.FRAME_CACHE_MAX_GIB if cfg.FRAME_CACHE_MAX_GIB > 0 else None,
+            protected_files=protected_cache_files,
+        )
         if cache_cleanup["files_removed"] > 0:
             log(f"pruned stale frame-cache files: {cache_cleanup}")
 
@@ -3211,6 +3620,7 @@ def main() -> int:
         "groups": counts,
         "samples_used": len(samples),
         "split": split_info,
+        "goes_frame_store": goes_store_telemetry,
         "stage1_lgbm": stage1,
         "stage2_unet": stage2,
         "promotion": promotion,
