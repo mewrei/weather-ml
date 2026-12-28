@@ -539,6 +539,28 @@ def test_trainer() -> None:
         _tr2, _va2, bm2, _note2, _skind2 = tw.split_samples(fake_samples_day2, radar_arr=fake_radar, ckpt_dir=ckpt_tmp, persist_benchmark=True)
         check("persisted benchmark stays fixed as live days grow", {s["group"] for s in bm2} == bm_g, f"{bm_g} vs {{s['group'] for s in bm2}}")
 
+        # 3b. benchmark_groups.json stays pinned even when dry-only unless reseed_benchmark=True
+        ckpt_pin = tdir / "ckpts_pin"
+        tw.atomic_write_json(ckpt_pin / "benchmark_groups.json", {"groups": ["live_2026-06-02"]})
+        _trp, _vap, bmp, _notep, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_pin, persist_benchmark=True, reseed_benchmark=False
+        )
+        check(
+            "dry benchmark_groups.json stays pinned without --reseed-benchmark",
+            {s["group"] for s in bmp} == {"live_2026-06-02"},
+            str({s["group"] for s in bmp}),
+        )
+        _trr, _var, bmr, _noter, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_pin, persist_benchmark=True, reseed_benchmark=True
+        )
+        reseeded_doc = __import__("json").loads((ckpt_pin / "benchmark_groups.json").read_text(encoding="utf-8"))
+        check(
+            "reseed_benchmark re-selects storm benchmark and records previous_groups",
+            any(s["group"].startswith("ev_storm_") for s in bmr)
+            and reseeded_doc.get("previous_groups") == ["live_2026-06-02"],
+            str(reseeded_doc),
+        )
+
         # 4. prune_run_dirs never deletes active or rollback run_ids
         runs_dir = ckpt_tmp / "runs"
         for rid in ("20260101_050000", "20260102_050000", "20260103_050000", "20260104_050000",
@@ -554,8 +576,159 @@ def test_trainer() -> None:
             str(sorted(remaining)),
         )
 
+        # 5. prune_stale_frame_cache removes superseded prefixes (v1_/v3_) and old .tmp files only
+        fc_tmp = tdir / "fc_prune"
+        (fc_tmp / "goes").mkdir(parents=True)
+        (fc_tmp / "radar").mkdir(parents=True)
+        keep_g = fc_tmp / "goes" / f"{tw.GOES_CACHE_PREFIX}keep.npy"
+        stale_g = fc_tmp / "goes" / "v1_deadbeef_stale.npy"
+        keep_r = fc_tmp / "radar" / f"{tw.RADAR_CACHE_PREFIX}keep.npz"
+        stale_r = fc_tmp / "radar" / "v3_deadbeef_stale.npz"
+        old_tmp = fc_tmp / "radar" / f"{tw.RADAR_CACHE_PREFIX}part.npz.tmp111.npz"
+        fresh_tmp = fc_tmp / "radar" / f"{tw.RADAR_CACHE_PREFIX}part.npz.tmp222.npz"
+        for fp in (keep_g, stale_g, keep_r, stale_r, old_tmp, fresh_tmp):
+            fp.write_bytes(b"synthetic-cache-payload")
+        old_ts = dt.datetime.now().timestamp() - 7200.0
+        os.utime(old_tmp, (old_ts, old_ts))
+        pruned_fc = tw.prune_stale_frame_cache(fc_tmp, min_tmp_age_s=3600.0)
+        check(
+            "prune_stale_frame_cache removes stale prefixes and aged tmp files",
+            pruned_fc["files_removed"] == 3
+            and keep_g.exists()
+            and keep_r.exists()
+            and fresh_tmp.exists()
+            and not stale_g.exists()
+            and not stale_r.exists()
+            and not old_tmp.exists(),
+            str(pruned_fc),
+        )
 
-def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float) -> None:
+        # 6. promote_staged_run writes current.json + active_summary.json with split provenance and cleans stale boosters
+        ckpt_prom = tdir / "ckpts_prom"
+        run_d = ckpt_prom / "runs" / "20260201_050000"
+        (run_d / "stage1_lgbm").mkdir(parents=True)
+        (run_d / "stage2_unet").mkdir(parents=True)
+        (ckpt_prom / "stage1_lgbm").mkdir(parents=True)
+        (ckpt_prom / "stage1_lgbm" / "obsolete_prob.txt").write_text("stale", encoding="utf-8")
+        (run_d / "stage1_lgbm" / "y_refl_30.txt").write_text("booster", encoding="utf-8")
+        (run_d / "stage1_lgbm" / "feature_columns.json").write_text("[]", encoding="utf-8")
+        (run_d / "stage1_lgbm" / "schema_meta.json").write_text("{}", encoding="utf-8")
+        (run_d / "stage2_unet" / "best.pt").write_bytes(b"pt")
+        tw.promote_staged_run(
+            "20260201_050000",
+            run_d,
+            "20260131_050000",
+            split_info={"train_groups": ["g_tr"], "val_groups": ["g_va"], "benchmark_groups": ["g_bm"]},
+            summary_obj={"run_id": "20260201_050000", "is_active_production": True, "promotion": {"promoted": True}},
+            ckpt_root=ckpt_prom,
+        )
+        resolved_prom = tw.resolve_active_checkpoints(ckpt_prom)
+        check(
+            "promote_staged_run records split provenance and active_summary.json",
+            resolved_prom["source"] == "current.json"
+            and resolved_prom["has_split_provenance"] is True
+            and resolved_prom["benchmark_groups"] == ["g_bm"]
+            and (ckpt_prom / "active_summary.json").is_file()
+            and not (ckpt_prom / "stage1_lgbm" / "obsolete_prob.txt").exists(),
+            str(resolved_prom),
+        )
+
+        # 7. Wave 1.1: 10-min lagged MRMS trend span normalization, Platt calibration, err_block NaN guard, Stage 2 wet_only alignment
+        row_span20 = tw.build_feature_row(
+            synth_frames, None, None, t_now, {"site_refl_max": 30.0}, {"site_refl_max": 20.0}, radar_trend_span_min=20.0
+        )
+        row_span30 = inf.build_stage1_row(
+            synth_frames, None, None, t_now, {"site_refl_max": 30.0}, {"site_refl_max": 20.0}, radar_trend_span_min=30.0
+        )
+        check(
+            "lagged 20-min radar delta scales to 30-min rate",
+            abs(float(row_span20["radar_site_refl_trend30"]) - 15.0) < 1e-6
+            and abs(float(row_span30["radar_site_refl_trend30"]) - 10.0) < 1e-6,
+            f"20m->{row_span20['radar_site_refl_trend30']} 30m->{row_span30['radar_site_refl_trend30']}",
+        )
+
+        p_raw = np.array([0.05, 0.20, 0.50, 0.85], dtype=float)
+        p_id = tw.apply_platt_calibration(p_raw, {"a": 1.0, "b": 0.0})
+        p_cal = tw.apply_platt_calibration(p_raw, {"a": 1.15, "b": -0.75})
+        check("platt identity preserves raw probabilities", bool(np.allclose(p_id, p_raw)))
+        check(
+            "platt calibration stays bounded and monotonic",
+            bool(np.all((p_cal >= 0.0) & (p_cal <= 1.0)) and np.all(np.diff(p_cal) > 0)),
+            str(p_cal),
+        )
+        check(
+            "stage1 exceedance classifiers drop balanced class_weight distortion",
+            'class_weight="balanced"' not in Path(tw.__file__).read_text(encoding="utf-8"),
+        )
+
+        eb_nan = inf.err_block(12.0, 10.0, float("nan"))
+        check(
+            "err_block guards non-finite persistence",
+            eb_nan["abs_err"] == 2.0 and eb_nan["persist_abs_err"] is None and eb_nan["t0_actual"] is None,
+            str(eb_nan),
+        )
+
+        if torch is not None:
+            UNet = tw.build_unet()
+            m_s2 = UNet()
+            m_s2.eval()
+            g_p = Path("/synth/s2_wet/goes.npz")
+            r0_p = Path("/synth/s2_wet/r0.npz")
+            rt_p = Path("/synth/s2_wet/rt.npz")
+            g_dict = {g_p: np.full((7, tw.OUT_H, tw.OUT_W), 270.0, dtype=np.float16)}
+            r0_grid = np.zeros((tw.OUT_H, tw.OUT_W), dtype=np.float16)
+            r0_grid[:10, :12] = np.float16(30.0)  # >= 20 dBZ at t0
+            rt_grid = np.full((tw.OUT_H, tw.OUT_W), 5.0, dtype=np.float16)  # < 20 dBZ at t+30 (decayed storm)
+            r_dict = {
+                (r0_p, "mrms"): {"refl": r0_grid},
+                (rt_p, "mrms"): {"refl": rt_grid},
+            }
+            s_sub = [{
+                "group": "g_wet",
+                "kind": "historical",
+                "t": t_now,
+                "radar_src": "mrms",
+                "goes": {o: g_p for o in tw.HIST_OFFSETS},
+                "radar": {0: r0_p, 30: rt_p, 60: rt_p},
+            }]
+            ev_s2, _ = tw.evaluate_stage2_model(
+                m_s2, s_sub, g_dict, r_dict,
+                np.full(7, 270.0, np.float32), np.full(7, 15.0, np.float32),
+                device=torch.device("cpu"), batch_size=2,
+            )
+            pb_s2 = tw.stage2_persistence_baselines(s_sub, lambda s, lead: r_dict.get((s["radar"].get(lead), s["radar_src"])))
+            n_mod_wet = ev_s2["refl_p30"]["wet_only"]["n_pixels"]
+            n_per_wet = pb_s2["persistence_baseline_refl_p30"]["wet_only"]["n_pixels"]
+            check(
+                "stage2 model and persistence share identical wet_only pixel mask",
+                n_mod_wet == 120 and n_per_wet == 120,
+                f"model={n_mod_wet} persist={n_per_wet}",
+            )
+            if pd is not None:
+                miss_cand = tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle={"models": {"y_refl_30": object()}, "feat_cols": [], "direct_feat_cols": [], "prob_models": {}},
+                    cand_s2_metrics={"finite": True, "refl_p30": {}},
+                    eval_df=pd.DataFrame(),
+                    eval_samples=s_sub,
+                    goes_arr=g_dict,
+                    radar_arr=r_dict,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=resolved_prom,
+                    eval_groups=["g_bm"],
+                    eval_split="benchmark",
+                )
+                check(
+                    "decide_promotion rejects missing candidate evaluation metrics",
+                    miss_cand["promoted"] is False and miss_cand["reason"] == "sanity_failed_missing_candidate_metrics",
+                    str(miss_cand),
+                )
+
+
+def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
     goes_dir.mkdir(parents=True, exist_ok=True)
     mrms_dir.mkdir(parents=True, exist_ok=True)
@@ -568,7 +741,7 @@ def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: i
         bands[0] = np.float16(0.25)
         np.savez_compressed(gfile, bands=bands)
     mfile = mrms_dir / f"{slot:%Y%m%d_%H%M}.npz"
-    if not mfile.exists():
+    if write_mrms and not mfile.exists():
         refl = np.zeros((nlat, nlon), dtype=np.float16)
         pr = np.zeros((nlat, nlon), dtype=np.float16)
         if peak_dbz > 0:
@@ -581,7 +754,7 @@ def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: i
 
 
 def test_end_to_end_pipeline() -> None:
-    """Synthetic CPU-only end-to-end test: smoke isolation -> full train & promote -> live infer & score -> schema guard."""
+    """Synthetic CPU-only end-to-end test: smoke isolation -> full train & promote -> live infer & score -> bootstrap & summary guards."""
     import json
     try:
         import numpy as np  # noqa: F401
@@ -601,11 +774,12 @@ def test_end_to_end_pipeline() -> None:
         nlat = int(round(4.0 / step_deg))
         nlon = int(round(6.0 / step_deg))
 
-        # 3 historical storm events (16 slots -> 7 paired +60 samples/event so all +30/+60 targets >= 10 train rows)
+        # 4 historical storm events (16 slots -> 7 paired +60 samples/event so train has >=3 storm groups for OOF calibration)
         for idx, (ev_name, base_peak) in enumerate([
             ("20240501_storm1", 38.0),
-            ("20240515_storm2", 44.0),
-            ("20240601_storm3", 26.0),
+            ("20240511_storm2", 44.0),
+            ("20240521_storm3", 26.0),
+            ("20240531_storm4", 41.0),
         ]):
             t0 = dt.datetime(2024, 5, 1 + idx * 10, 18, 0)
             ev_dir = data_dir / "historical" / ev_name
@@ -623,7 +797,7 @@ def test_end_to_end_pipeline() -> None:
         yday_start = (now_slot - dt.timedelta(days=1)).replace(hour=12, minute=0)
         live_windows = [
             [yday_start + dt.timedelta(minutes=10 * k) for k in range(16)],
-            [now_slot - dt.timedelta(minutes=10 * k) for k in range(16, 0, -1)],
+            [now_slot - dt.timedelta(minutes=10 * k) for k in range(16, 1, -1)],
         ]
         by_day_surf: dict[Path, list[str]] = {}
         by_day_local: dict[Path, list[str]] = {}
@@ -657,31 +831,40 @@ def test_end_to_end_pipeline() -> None:
             "WEATHER_ML_GRID_STEP": str(step_deg),
         })
 
-        # Step A: --smoke-test must never create current.json or latest_summary.json
+        # Step A: --smoke-test must never create current.json, active_summary.json, or latest_summary.json
         p_smoke = run_py([str(TRAINER_SRC / "train_weather.py"), "--smoke-test", "--epochs", "1"], e2e_env)
         check("e2e smoke-test exits 0", p_smoke.returncode == 0, (p_smoke.stdout + p_smoke.stderr)[-1200:])
         check("e2e smoke-test writes latest_smoke_summary.json", (work_dir / "checkpoints" / "latest_smoke_summary.json").is_file())
         check("e2e smoke-test does NOT create current.json", not (work_dir / "checkpoints" / "current.json").exists())
+        check("e2e smoke-test does NOT create active_summary.json", not (work_dir / "checkpoints" / "active_summary.json").exists())
         check("e2e smoke-test does NOT touch latest_summary.json", not (work_dir / "checkpoints" / "latest_summary.json").exists())
 
-        # Step B: full training run stages artifacts and promotes current.json atomically
+        # Step B: full training run stages artifacts and promotes current.json + active_summary.json atomically
         p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7"], e2e_env)
         check("e2e full train exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
         ptr_path = work_dir / "checkpoints" / "current.json"
+        active_summ_path = work_dir / "checkpoints" / "active_summary.json"
         summ_path = work_dir / "checkpoints" / "latest_summary.json"
         check("e2e full train writes current.json", ptr_path.is_file())
+        check("e2e full train writes active_summary.json", active_summ_path.is_file())
         check("e2e full train writes latest_summary.json", summ_path.is_file())
         ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
         summ = json.loads(summ_path.read_text(encoding="utf-8"))
         check("e2e run promoted", summ.get("promotion", {}).get("promoted") is True, str(summ.get("promotion")))
+        check("e2e current.json records split provenance", bool(ptr.get("train_groups")) and bool(ptr.get("benchmark_groups")), str(ptr))
         s1_promoted = work_dir / "checkpoints" / ptr["stage1_dir"]
         check("e2e residual, direct, and exceedance models staged",
               (s1_promoted / "y_refl_30.txt").is_file()
               and (s1_promoted / "direct_y_refl_30.txt").is_file()
               and (s1_promoted / "prob_refl20_30.txt").is_file()
               and (s1_promoted / "schema_meta.json").is_file())
+        smeta = json.loads((s1_promoted / "schema_meta.json").read_text(encoding="utf-8"))
+        check("e2e schema_meta stores JSON prob_calibrators", "prob_calibrators" in smeta, str(smeta.keys()))
 
-        # Step C: live CPU inference + retrospective scoring
+        # Step C: live CPU inference + retrospective scoring (including 10-min lagged MRMS slot)
+        lag_slot = now_slot - dt.timedelta(minutes=10)
+        day_lag = data_dir / "live" / f"{lag_slot:%Y}" / f"{lag_slot:%m}" / f"{lag_slot:%d}"
+        _write_synth_slot(day_lag / "goes", day_lag / "mrms", lag_slot, nlat, nlon, 0.0, 0.0, write_mrms=False)
         p_infer = run_py([str(TRAINER_SRC / "infer_live.py"), "--backfill-score-recent"], e2e_env)
         check("e2e infer_live exits 0", p_infer.returncode == 0, (p_infer.stdout + p_infer.stderr)[-1200:])
         rollup = json.loads((work_dir / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
@@ -694,7 +877,51 @@ def test_end_to_end_pipeline() -> None:
         s1_probs = list((lf.get("stage1_prob") or {}).values())
         check("e2e stage1 exceedance probs in [0, 1]", len(s1_probs) >= 2 and all(0.0 <= v <= 1.0 for v in s1_probs), str(s1_probs))
         check("e2e retrospective scores recorded", rollup.get("scores_added_this_run", 0) >= 2, str(rollup.get("scores_added_this_run")))
-        check("e2e wet_only rollup block present", "wet_only" in ((rollup.get("scores_all_time") or {}).get("h30") or {}))
+        h30_all = (rollup.get("scores_all_time") or {}).get("h30") or {}
+        check("e2e wet_only rollup block present", "wet_only" in h30_all)
+        check("e2e stage1_prob Brier rollup block present", "stage1_prob" in h30_all, str(h30_all.keys()))
+        last_fc_line = json.loads((work_dir / "logs" / "inference_forecasts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        check(
+            "e2e 10-min lagged MRMS uses full 30-min trend baseline (r0_slot - 30m)",
+            last_fc_line.get("mrms_persistence_lag_min") == 10 and last_fc_line.get("mrms_trend_span_min") == 30,
+            str({k: last_fc_line.get(k) for k in ("mrms_persistence_lag_min", "mrms_trend_base_slot_utc", "mrms_trend_span_min")}),
+        )
+
+        # Step C2: unpromoted/rejected run updates latest_summary.json without overwriting active_summary.json
+        promoted_rid = ptr["run_id"]
+        time_wait = dt.datetime.now()
+        while dt.datetime.now().strftime("%Y%m%d_%H%M%S") == promoted_rid and (dt.datetime.now() - time_wait).total_seconds() < 1.5:
+            pass
+        p_noprom = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "9", "--no-promote"], e2e_env)
+        check("e2e no-promote train exits 0", p_noprom.returncode == 0, (p_noprom.stdout + p_noprom.stderr)[-800:])
+        latest_after_np = json.loads(summ_path.read_text(encoding="utf-8"))
+        active_after_np = json.loads(active_summ_path.read_text(encoding="utf-8"))
+        check(
+            "e2e unpromoted run leaves active_summary.json on active production run",
+            latest_after_np.get("is_active_production") is False
+            and active_after_np.get("run_id") == promoted_rid
+            and active_after_np.get("is_active_production") is True,
+            f"latest={latest_after_np.get('run_id')} active={active_after_np.get('run_id')}",
+        )
+
+        # Step C3: legacy incumbent without current.json split provenance auto-bootstraps instead of deadlocking
+        ptr_path.unlink()
+        active_summ_path.unlink()
+        p_boot = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "11"], e2e_env)
+        check("e2e legacy bootstrap train exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
+        boot_summ = json.loads(summ_path.read_text(encoding="utf-8"))
+        boot_prom = boot_summ.get("promotion") or {}
+        check(
+            "e2e legacy incumbent without split provenance auto-bootstraps",
+            boot_prom.get("promoted") is True
+            and boot_prom.get("bootstrap_mode") is True
+            and "legacy_incumbent_without_split_provenance" in str(boot_prom.get("reason"))
+            and ptr_path.is_file()
+            and active_summ_path.is_file(),
+            str(boot_prom),
+        )
+        ptr_boot = json.loads(ptr_path.read_text(encoding="utf-8"))
+        s1_promoted = work_dir / "checkpoints" / ptr_boot["stage1_dir"]
 
         # Step D: schema drift guard blocks Stage 1 instead of producing false storms
         fc_file = s1_promoted / "feature_columns.json"

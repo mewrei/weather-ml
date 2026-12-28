@@ -45,6 +45,7 @@ NEXRAD_CACHE = CACHE / "nexrad_mrms"
 FRAME_CACHE = CACHE / "frames"
 CKPT = ROOT / "checkpoints"
 CURRENT_PTR = CKPT / "current.json"
+ACTIVE_SUMMARY = CKPT / "active_summary.json"
 BENCHMARK_FILE = CKPT / "benchmark_groups.json"
 LOGS = ROOT / "logs"
 
@@ -113,6 +114,27 @@ def atomic_copy(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
+def _best_effort_atomic_copy(src: Path, dst: Path, retries: int = 3, delay_s: float = 0.15) -> str | None:
+    """Mirror a file atomically with brief retries so transient Windows file locks do not abort promotion."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{attempt}")
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+            return None
+        except OSError as exc:
+            last_err = exc
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt + 1 < retries:
+                time.sleep(delay_s)
+    return f"{dst.name}: {last_err!r}"
+
+
 def atomic_torch_save(obj, path: Path) -> None:
     import torch
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,6 +161,8 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
     """Resolve active Stage 1 directory and Stage 2 checkpoint via current.json (with legacy fallback)."""
     base = ckpt_root or CKPT
     ptr_file = base / "current.json"
+    active_summ = base / "active_summary.json"
+    latest_summ = base / "latest_summary.json"
     if ptr_file.is_file():
         try:
             ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
@@ -146,6 +170,23 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
             s2 = _resolve_ckpt_rel(base, ptr.get("stage2_best"))
             summ = _resolve_ckpt_rel(base, ptr.get("summary"))
             if s1 is not None and s2 is not None and s1.is_dir() and s2.is_file():
+                summ_path = (
+                    summ if (summ and summ.is_file())
+                    else (active_summ if active_summ.is_file() else latest_summ)
+                )
+                tr_g = list(ptr.get("train_groups") or [])
+                va_g = list(ptr.get("val_groups") or [])
+                bm_g = list(ptr.get("benchmark_groups") or [])
+                if not (tr_g or va_g or bm_g) and summ_path.is_file():
+                    try:
+                        s_obj = json.loads(summ_path.read_text(encoding="utf-8"))
+                        if s_obj.get("run_id") == ptr.get("run_id"):
+                            sp = s_obj.get("split") or {}
+                            tr_g = list(sp.get("train_groups") or [])
+                            va_g = list(sp.get("val_groups") or [])
+                            bm_g = list(sp.get("benchmark_groups") or [])
+                    except Exception:
+                        pass
                 return {
                     "source": "current.json",
                     "run_id": ptr.get("run_id"),
@@ -153,7 +194,11 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
                     "promoted_utc": ptr.get("promoted_utc"),
                     "stage1_dir": s1,
                     "stage2_best": s2,
-                    "summary_path": summ if (summ and summ.is_file()) else (base / "latest_summary.json"),
+                    "summary_path": summ_path,
+                    "train_groups": tr_g,
+                    "val_groups": va_g,
+                    "benchmark_groups": bm_g,
+                    "has_split_provenance": bool(tr_g or va_g or bm_g),
                 }
         except Exception:
             pass
@@ -166,7 +211,11 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
         "promoted_utc": None,
         "stage1_dir": s1_legacy,
         "stage2_best": s2_legacy,
-        "summary_path": base / "latest_summary.json",
+        "summary_path": active_summ if active_summ.is_file() else latest_summ,
+        "train_groups": [],
+        "val_groups": [],
+        "benchmark_groups": [],
+        "has_split_provenance": False,
     }
 
 
@@ -297,6 +346,8 @@ _GOES_CFG_HASH = hashlib.sha1(
 _RADAR_CFG_HASH = hashlib.sha1(
     f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{SITE_LAT:.4f},{SITE_LON:.4f},{BOX_KM:.3f}".encode()
 ).hexdigest()[:8]
+GOES_CACHE_PREFIX = f"v2_{_GOES_CFG_HASH}_"
+RADAR_CACHE_PREFIX = f"v4_{_RADAR_CFG_HASH}_"
 
 
 def normalize_goes_stack(frames: dict[int, np.ndarray], g_mean: np.ndarray, g_std: np.ndarray) -> np.ndarray:
@@ -342,7 +393,7 @@ def cache_path_tag(path) -> str:
 
 def cached_goes(path: Path) -> np.ndarray:
     tag = cache_path_tag(path)
-    key = FRAME_CACHE / "goes" / f"v2_{_GOES_CFG_HASH}_{tag}_{_safe_cache_component(path.stem)}.npy"
+    key = FRAME_CACHE / "goes" / f"{GOES_CACHE_PREFIX}{tag}_{_safe_cache_component(path.stem)}.npy"
     if key.exists():
         try:
             return np.load(key)
@@ -360,7 +411,7 @@ def cached_goes(path: Path) -> np.ndarray:
 
 def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
     tag = cache_path_tag(path)
-    key = FRAME_CACHE / "radar" / f"v4_{_RADAR_CFG_HASH}_{_safe_cache_component(src)}_{tag}_{_safe_cache_component(path.stem)}.npz"
+    key = FRAME_CACHE / "radar" / f"{RADAR_CACHE_PREFIX}{_safe_cache_component(src)}_{tag}_{_safe_cache_component(path.stem)}.npz"
     if key.exists():
         try:
             with np.load(key) as z:
@@ -405,6 +456,48 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
         np.savez(fh, **out)
     os.replace(tmp, key)
     return out
+
+
+def prune_stale_frame_cache(frame_cache: Path | None = None, min_tmp_age_s: float = 3600.0) -> dict:
+    """Remove superseded frame-cache prefixes (e.g. v3_* radar files) and orphaned .tmp files."""
+    fc = frame_cache or FRAME_CACHE
+    now_ts = time.time()
+    removed = 0
+    reclaimed_bytes = 0
+    by_subdir: dict[str, int] = {}
+    for sub, active_prefix in (("goes", GOES_CACHE_PREFIX), ("radar", RADAR_CACHE_PREFIX)):
+        d = fc / sub
+        sub_removed = 0
+        if not d.is_dir():
+            by_subdir[sub] = 0
+            continue
+        for p in d.iterdir():
+            if not p.is_file():
+                continue
+            name = p.name
+            is_tmp = ".tmp" in name
+            if is_tmp:
+                try:
+                    if (now_ts - p.stat().st_mtime) < min_tmp_age_s:
+                        continue
+                except OSError:
+                    continue
+            elif name.startswith(active_prefix):
+                continue
+            try:
+                sz = p.stat().st_size
+                p.unlink(missing_ok=True)
+                removed += 1
+                sub_removed += 1
+                reclaimed_bytes += sz
+            except OSError:
+                pass
+        by_subdir[sub] = sub_removed
+    return {
+        "files_removed": removed,
+        "reclaimed_mib": round(reclaimed_bytes / (1024.0 * 1024.0), 2),
+        "by_subdir": by_subdir,
+    }
 
 
 _SITE_IDX = None
@@ -659,6 +752,7 @@ def build_feature_row(
     t: dt.datetime,
     r0: dict | None,
     r_prev30: dict | None = None,
+    radar_trend_span_min: float = 30.0,
 ) -> dict[str, float]:
     """Single shared Stage 1 feature builder used identically by training and live inference."""
     row: dict[str, float] = {col: np.nan for col in STAGE1_FEATURE_COLUMNS}
@@ -674,14 +768,31 @@ def build_feature_row(
     r0_prate = max(0.0, float(r0["site_prate_max"])) if (r0 is not None and "site_prate_max" in r0) else np.nan
     row["radar_site_max_t0"] = r0_refl
     row["radar_site_prate_max_t0"] = r0_prate
-    if math.isfinite(r0_refl) and r_prev30 is not None and "site_refl_max" in r_prev30:
-        row["radar_site_refl_trend30"] = r0_refl - max(0.0, float(r_prev30["site_refl_max"]))
+    if math.isfinite(r0_refl) and r_prev30 is not None and "site_refl_max" in r_prev30 and radar_trend_span_min > 0:
+        raw_delta = r0_refl - max(0.0, float(r_prev30["site_refl_max"]))
+        row["radar_site_refl_trend30"] = raw_delta * (30.0 / float(radar_trend_span_min))
     else:
         row["radar_site_refl_trend30"] = np.nan
     return row
 
 
 # ---------------------------------------------------------------- shared Stage 1 model bundle
+def apply_platt_calibration(raw_prob: np.ndarray, cal: dict | None) -> np.ndarray:
+    """Apply JSON-serialized Platt scaling in logit space (identity when cal is absent)."""
+    p = np.clip(np.asarray(raw_prob, dtype=float), 0.0, 1.0)
+    if not cal:
+        return p
+    a = float(cal.get("a", 1.0))
+    b = float(cal.get("b", 0.0))
+    if abs(a - 1.0) < 1e-9 and abs(b) < 1e-9:
+        return p
+    eps = 1e-6
+    pc = np.clip(p, eps, 1.0 - eps)
+    logit = np.log(pc / (1.0 - pc))
+    z = np.clip(a * logit + b, -40.0, 40.0)
+    return np.clip(1.0 / (1.0 + np.exp(-z)), 0.0, 1.0)
+
+
 def load_stage1_bundle(s1_dir: Path) -> dict:
     """Load Stage 1 regressors, direct fallbacks, exceedance classifiers, and schema metadata."""
     import lightgbm as lgb
@@ -717,6 +828,7 @@ def load_stage1_bundle(s1_dir: Path) -> dict:
         "schema_hash": meta.get("schema_hash"),
         "target_mode": meta.get("target_mode", "direct"),
         "prob_thresholds": meta.get("prob_thresholds", {}),
+        "prob_calibrators": meta.get("prob_calibrators", {}),
         "models": models,
         "direct_models": direct_models,
         "prob_models": prob_models,
@@ -747,7 +859,7 @@ def _persist_series_for_target(df, tgt: str) -> np.ndarray:
 
 
 def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Predict Stage 1 clipped targets (and exceedance probabilities) for a DataFrame of feature rows."""
+    """Predict Stage 1 clipped targets (and calibrated exceedance probabilities) for a DataFrame of feature rows."""
     absent = check_stage1_schema(bundle, df.columns)
     if absent:
         raise ValueError(f"Stage 1 feature schema mismatch; absent columns: {absent}")
@@ -773,8 +885,10 @@ def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str
         preds[tgt] = np.clip(out, 0.0, hi)
 
     probs: dict[str, np.ndarray] = {}
+    calibrators = bundle.get("prob_calibrators") or {}
     for pname, pbooster in bundle["prob_models"].items():
-        probs[pname] = np.clip(np.asarray(pbooster.predict(X), dtype=float), 0.0, 1.0)
+        raw_p = np.asarray(pbooster.predict(X), dtype=float)
+        probs[pname] = apply_platt_calibration(raw_p, calibrators.get(pname))
     return preds, probs
 
 
@@ -839,6 +953,7 @@ def split_samples(
     radar_arr: dict | None = None,
     ckpt_dir: Path | None = None,
     persist_benchmark: bool = False,
+    reseed_benchmark: bool = False,
 ):
     """Stratified 3-way split: train, val (early stopping / epoch choice), and fixed storm+dry benchmark."""
     by_group: dict[str, list] = {}
@@ -867,18 +982,29 @@ def split_samples(
     bench_file = (ckpt_dir / "benchmark_groups.json") if ckpt_dir is not None else None
     env_bench = [x.strip() for x in (cfg.env("WEATHER_ML_BENCHMARK_GROUPS", "") or "").split(",") if x.strip()]
     total_stormy = sum(1 for n in names if gstats[n]["is_stormy"])
+    previous_saved_groups: list[str] | None = None
 
     if env_bench:
         bench_names = {n for n in env_bench if n in by_group}
     elif bench_file is not None and bench_file.is_file():
         try:
             saved = json.loads(bench_file.read_text(encoding="utf-8"))
-            cand = [n for n in saved.get("groups", []) if n in by_group]
-            has_storm = any(gstats[n]["is_stormy"] for n in cand)
-            if cand and len(cand) < len(names) - 1 and (has_storm or total_stormy < 3):
-                bench_names = set(cand)
-        except Exception:
-            pass
+            saved_groups = list(saved.get("groups") or [])
+            if reseed_benchmark:
+                previous_saved_groups = saved_groups
+                log(f"re-seeding benchmark_groups.json (--reseed-benchmark); previous={saved_groups}")
+            else:
+                missing_saved = [n for n in saved_groups if n not in by_group]
+                if missing_saved:
+                    log(f"WARNING: benchmark_groups.json references missing group(s): {missing_saved}")
+                cand = [n for n in saved_groups if n in by_group]
+                if cand and len(cand) < len(names) - 1:
+                    bench_names = set(cand)
+                    has_storm = any(gstats[n]["is_stormy"] for n in cand)
+                    if not has_storm and total_stormy >= 3:
+                        log("NOTE: persisted benchmark_groups.json has 0 stormy groups while >=3 stormy groups exist; pass --reseed-benchmark to re-select.")
+        except Exception as exc:
+            log(f"WARNING: failed to read {bench_file}: {exc!r}")
 
     if not bench_names and len(names) >= 4:
         hist_names = [n for n in names if gstats[n]["kind"] == "historical"]
@@ -904,15 +1030,14 @@ def split_samples(
             else:
                 bench_names.add(names[-2])
         if persist_benchmark and bench_file is not None and bench_names:
-            atomic_write_json(
-                bench_file,
-                {
-                    "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                    "groups": sorted(bench_names),
-                    "group_stats": {n: gstats[n] for n in sorted(bench_names)},
-                },
-                default=str,
-            )
+            payload: dict = {
+                "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "groups": sorted(bench_names),
+                "group_stats": {n: gstats[n] for n in sorted(bench_names)},
+            }
+            if previous_saved_groups is not None:
+                payload["previous_groups"] = previous_saved_groups
+            atomic_write_json(bench_file, payload, default=str)
 
     # 2. Stratified validation selection from remaining groups (keeps both storms and live days in train AND val)
     rem = [n for n in names if n not in bench_names]
@@ -1008,21 +1133,32 @@ def full_refl_eval(y: np.ndarray, pred: np.ndarray, persist: np.ndarray | None =
     return res
 
 
-def prob_metrics(y_true_bin: np.ndarray, prob: np.ndarray, thr: float = 0.5) -> dict:
+def prob_metrics(
+    y_true_bin: np.ndarray,
+    prob: np.ndarray,
+    thr: float = 0.5,
+    persist_bin: np.ndarray | None = None,
+) -> dict:
     m = np.isfinite(y_true_bin) & np.isfinite(prob)
     if m.sum() == 0:
         return {"n": 0}
     yb = y_true_bin[m].astype(bool)
     pb = prob[m].astype(float)
-    brier = float(np.mean((pb - yb.astype(float)) ** 2))
+    yf = yb.astype(float)
+    brier = float(np.mean((pb - yf) ** 2))
+    obs_freq = float(np.mean(yf))
+    clim_brier = float(obs_freq * (1.0 - obs_freq))
     po = pb >= thr
     hits = int(np.sum(yb & po)); miss = int(np.sum(yb & ~po)); fa = int(np.sum(~yb & po))
     denom = hits + miss + fa
-    return {
+    res = {
         "n": int(m.sum()),
         "positives": int(yb.sum()),
+        "observed_freq": round(obs_freq, 4),
+        "mean_pred_prob": round(float(np.mean(pb)), 4),
         "prob_threshold": round(float(thr), 3),
         "brier": brier,
+        "climatology_brier": clim_brier,
         "hits": hits,
         "misses": miss,
         "false_alarms": fa,
@@ -1030,6 +1166,12 @@ def prob_metrics(y_true_bin: np.ndarray, prob: np.ndarray, thr: float = 0.5) -> 
         "pod": float(hits / (hits + miss)) if (hits + miss) else None,
         "far": float(fa / (hits + fa)) if (hits + fa) else None,
     }
+    if persist_bin is not None:
+        pm = persist_bin[m]
+        fin_p = np.isfinite(pm)
+        if fin_p.any():
+            res["persistence_brier"] = float(np.mean((pm[fin_p].astype(float) - yf[fin_p]) ** 2))
+    return res
 
 
 def best_prob_threshold(y_true_bin: np.ndarray, prob: np.ndarray) -> float:
@@ -1037,13 +1179,66 @@ def best_prob_threshold(y_true_bin: np.ndarray, prob: np.ndarray) -> float:
     if m.sum() == 0 or int(np.sum(y_true_bin[m] > 0.5)) == 0:
         return 0.5
     best_t, best_c = 0.5, -1.0
-    for t in (0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60, 0.70):
+    for t in (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60, 0.70):
         pm = prob_metrics(y_true_bin, prob, thr=t)
         c = pm.get("csi")
         if c is not None and c > best_c:
             best_c = c
             best_t = t
     return best_t
+
+
+def _fit_oof_platt_calibrator(X_df, y_bin: np.ndarray, groups: np.ndarray, lgb_clf_kw: dict, smoke: bool) -> tuple[dict, np.ndarray | None]:
+    """Fit 2-parameter Platt calibration (stored as JSON floats) using event/day-grouped OOF predictions."""
+    identity = {"a": 1.0, "b": 0.0, "method": "native_binary_logloss"}
+    if smoke:
+        return identity, None
+    uniq_groups = np.unique(groups)
+    pos_groups = {g for g in uniq_groups if np.any(y_bin[groups == g] > 0)}
+    n_pos = int(np.sum(y_bin > 0))
+    n_neg = int(len(y_bin) - n_pos)
+    if len(uniq_groups) < 3 or len(pos_groups) < 2 or n_pos < 6 or n_neg < 6:
+        return identity, None
+    try:
+        import lightgbm as lgb
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.model_selection import GroupKFold
+
+        n_splits = min(5, len(uniq_groups))
+        gkf = GroupKFold(n_splits=n_splits)
+        oof_raw = np.full(len(y_bin), np.nan, dtype=float)
+        oof_kw = dict(lgb_clf_kw)
+        oof_kw["n_estimators"] = min(200, int(lgb_clf_kw.get("n_estimators", 200)))
+        for tr_idx, te_idx in gkf.split(X_df, y_bin, groups):
+            y_fold = y_bin[tr_idx]
+            if int(y_fold.sum()) < 2 or int(len(y_fold) - y_fold.sum()) < 2:
+                continue
+            f_clf = lgb.LGBMClassifier(**oof_kw)
+            f_clf.fit(X_df.iloc[tr_idx], y_fold)
+            oof_raw[te_idx] = np.clip(f_clf.booster_.predict(X_df.iloc[te_idx].astype(float)), 0.0, 1.0)
+
+        ok = np.isfinite(oof_raw)
+        if int(ok.sum()) < 10 or int(y_bin[ok].sum()) < 3 or int((1 - y_bin[ok]).sum()) < 3:
+            return identity, None
+        eps = 1e-6
+        pc = np.clip(oof_raw[ok], eps, 1.0 - eps)
+        logits = np.log(pc / (1.0 - pc))[:, None]
+        lr = LogisticRegression(C=1.0, solver="lbfgs")
+        lr.fit(logits, y_bin[ok])
+        a = float(lr.coef_[0][0])
+        b = float(lr.intercept_[0])
+        if not (math.isfinite(a) and math.isfinite(b) and a > 0.05):
+            return identity, oof_raw
+        cand_cal = {"a": round(a, 6), "b": round(b, 6), "method": "oof_group_platt"}
+        oof_cal_ok = apply_platt_calibration(oof_raw[ok], cand_cal)
+        raw_brier = float(np.mean((oof_raw[ok] - y_bin[ok].astype(float)) ** 2))
+        cal_brier = float(np.mean((oof_cal_ok - y_bin[ok].astype(float)) ** 2))
+        if cal_brier <= raw_brier + 1e-6:
+            oof_full = np.where(ok, apply_platt_calibration(np.nan_to_num(oof_raw, nan=0.5), cand_cal), np.nan)
+            return cand_cal, oof_full
+        return identity, oof_raw
+    except Exception:
+        return identity, None
 
 
 # ---------------------------------------------------------------- Stage 2 architecture & dataset
@@ -1136,6 +1331,20 @@ class Stage2Dataset:
         return torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(m)
 
 
+def _sample_persistence_refl_grid(s: dict, radar_arr: dict | None) -> np.ndarray:
+    """Return resized t0 reflectivity grid in dBZ for wet_mask alignment (NaN where t0 radar is absent/unmasked)."""
+    p = s["radar"].get(0)
+    if p is None:
+        return np.full((OUT_H, OUT_W), np.nan, dtype=np.float32)
+    r0 = radar_arr.get((p, s["radar_src"])) if (radar_arr is not None and (p, s["radar_src"]) in radar_arr) else cached_radar(p, s["radar_src"])
+    if r0 is None or "refl" not in r0:
+        return np.full((OUT_H, OUT_W), np.nan, dtype=np.float32)
+    a0 = r0["refl"].astype(np.float32)
+    if s["radar_src"] == "nexrad_gridded":
+        return np.where(np.isfinite(a0), np.clip(a0, 0.0, REFL_MAX_CLIP), np.nan).astype(np.float32)
+    return np.clip(np.nan_to_num(a0, nan=0.0), 0.0, REFL_MAX_CLIP).astype(np.float32)
+
+
 def evaluate_stage2_model(
     model,
     samples_subset: list[dict],
@@ -1161,8 +1370,10 @@ def evaluate_stage2_model(
     model.eval()
     P = [[] for _ in OUT_CH]
     Y = [[] for _ in OUT_CH]
+    P0 = [[] for _ in OUT_CH]
     sample_imgs = None
     finite_all = True
+    offset = 0
     with torch.no_grad():
         for x, y, m in dl:
             x = x.to(device, non_blocking=True)
@@ -1173,10 +1384,16 @@ def evaluate_stage2_model(
                 finite_all = False
             y_np = y.numpy()
             m_np = m.numpy()
+            bsz = y_np.shape[0]
+            batch_samples = samples_subset[offset:offset + bsz]
+            offset += bsz
+            p0_batch = np.stack([_sample_persistence_refl_grid(s, radar_arr) for s in batch_samples], axis=0)
             for ci in range(3):
                 ok = m_np[:, ci] > 0
                 P[ci].append(p_np[:, ci][ok])
                 Y[ci].append(y_np[:, ci][ok])
+                if ci < 2:
+                    P0[ci].append(p0_batch[ok])
             if sample_imgs is None:
                 sample_imgs = (x.float().cpu().numpy()[0], p_np[0], y_np[0], m_np[0])
     res: dict = {"finite": finite_all}
@@ -1187,12 +1404,14 @@ def evaluate_stage2_model(
         pp = np.concatenate(P[ci])
         yy = np.concatenate(Y[ci])
         if name.startswith("refl"):
-            pp = np.clip(pp * refl_scale, 0.0, None)
-            yy = np.clip(yy * refl_scale, 0.0, None)
+            pp = np.clip(pp * refl_scale, 0.0, REFL_MAX_CLIP)
+            yy = np.clip(yy * refl_scale, 0.0, REFL_MAX_CLIP)
+            p0_refl = np.concatenate(P0[ci]) if P0[ci] else None
             r = reg_metrics(yy, pp)
             r["csi35"] = csi(yy, pp, 35.0)
             r["csi20"] = csi(yy, pp, 20.0)
-            wm = yy >= WET_DBZ_THRESHOLD
+            # Use identical wet_mask(yy, p0_refl) as stage2_persistence_baselines and Stage 1
+            wm = wet_mask(yy, p0_refl, WET_DBZ_THRESHOLD)
             if wm.any():
                 wo = reg_metrics(yy[wm], pp[wm])
                 wo["csi35"] = csi(yy[wm], pp[wm], 35.0)
@@ -1225,24 +1444,26 @@ def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dic
                 ok = np.isfinite(at) & np.isfinite(a0)
                 if not ok.any():
                     continue
-                ys.append(np.clip(at[ok], 0, None))
-                ps.append(np.clip(a0[ok], 0, None))
+                ys.append(np.clip(at[ok], 0.0, REFL_MAX_CLIP))
+                ps.append(np.clip(a0[ok], 0.0, REFL_MAX_CLIP))
             else:
-                ys.append(np.clip(np.nan_to_num(at, nan=0.0), 0, None).ravel())
-                ps.append(np.clip(np.nan_to_num(a0, nan=0.0), 0, None).ravel())
+                ys.append(np.clip(np.nan_to_num(at, nan=0.0), 0.0, REFL_MAX_CLIP).ravel())
+                ps.append(np.clip(np.nan_to_num(a0, nan=0.0), 0.0, REFL_MAX_CLIP).ravel())
         if ys:
             yy, pp = np.concatenate(ys), np.concatenate(ps)
             pb = reg_metrics(yy, pp)
+            pb["n_pixels"] = pb.pop("n", 0)
             pb["csi35"] = csi(yy, pp, 35.0)
             pb["csi20"] = csi(yy, pp, 20.0)
             wm = wet_mask(yy, pp, WET_DBZ_THRESHOLD)
             if wm.any():
                 pwo = reg_metrics(yy[wm], pp[wm])
+                pwo["n_pixels"] = pwo.pop("n", 0)
                 pwo["csi35"] = csi(yy[wm], pp[wm], 35.0)
                 pwo["csi20"] = csi(yy[wm], pp[wm], 20.0)
                 pb["wet_only"] = pwo
             else:
-                pb["wet_only"] = {"n": 0}
+                pb["wet_only"] = {"n_pixels": 0}
             out[bkey] = pb
     ys_pr, ps_pr = [], []
     for s in samples_subset:
@@ -1255,7 +1476,9 @@ def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dic
             ys_pr.append(np.clip(at[ok], 0, None))
             ps_pr.append(np.clip(a0[ok], 0, None))
     if ys_pr:
-        out["persistence_baseline_prate_p30"] = reg_metrics(np.concatenate(ys_pr), np.concatenate(ps_pr))
+        pr_pb = reg_metrics(np.concatenate(ys_pr), np.concatenate(ps_pr))
+        pr_pb["n_pixels"] = pr_pb.pop("n", 0)
+        out["persistence_baseline_prate_p30"] = pr_pb
     return out
 
 
@@ -1281,6 +1504,7 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
             if np.isfinite(p0).any():
                 res["persistence_baseline"] = reg_metrics(y, p0)
         out["targets"][tgt] = res
+    p0_refl_all = _persist_series_for_target(df, "y_refl_30")
     for pname, tgt, thr_dbz in STAGE1_PROB_SPECS:
         if pname not in probs or tgt not in df.columns:
             continue
@@ -1289,7 +1513,8 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
         if not ok.any():
             continue
         pthr = float(bundle.get("prob_thresholds", {}).get(pname, 0.5))
-        out["exceedance"][pname] = prob_metrics((yv[ok] >= thr_dbz).astype(float), probs[pname][ok], thr=pthr)
+        p0_bin = np.where(np.isfinite(p0_refl_all[ok]), (p0_refl_all[ok] >= thr_dbz).astype(float), np.nan)
+        out["exceedance"][pname] = prob_metrics((yv[ok] >= thr_dbz).astype(float), probs[pname][ok], thr=pthr, persist_bin=p0_bin)
     return out
 
 
@@ -1300,6 +1525,19 @@ def _composite_s1_rmse(eval_dict: dict) -> float | None:
         if v is not None and math.isfinite(float(v)):
             vals.append(float(v))
     return float(np.mean(vals)) if vals else None
+
+
+def _composite_s1_persistence_rmse(eval_dict: dict) -> float | None:
+    vals = []
+    for tgt in ("y_refl_30", "y_refl_60"):
+        pb = ((eval_dict.get("targets", {}).get(tgt) or {}).get("persistence_baseline")) or {}
+        v = pb.get("rmse")
+        if v is not None and math.isfinite(float(v)):
+            vals.append(float(v))
+    return float(np.mean(vals)) if vals else None
+
+
+STAGE2_BOOTSTRAP_MAX_RMSE = 25.0
 
 
 def decide_promotion(
@@ -1316,6 +1554,8 @@ def decide_promotion(
     device,
     workers: int,
     active_info: dict,
+    eval_groups: list[str] | None = None,
+    eval_split: str = "benchmark",
 ) -> dict:
     """Compare staged candidate models against incumbent production models on the exact same split."""
     if smoke:
@@ -1329,12 +1569,28 @@ def decide_promotion(
 
     cand_s1_eval = evaluate_stage1_split(cand_s1_bundle, eval_df) if len(eval_df) else {}
     cand_s1_rmse = _composite_s1_rmse(cand_s1_eval)
+    persist_s1_rmse = _composite_s1_persistence_rmse(cand_s1_eval)
     cand_s2_rmse = (cand_s2_metrics.get("refl_p30") or {}).get("rmse")
 
     if force_promote:
         return {
             "promoted": True,
             "reason": "force_promote",
+            "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        }
+
+    if eval_samples and (
+        cand_s1_rmse is None
+        or not math.isfinite(float(cand_s1_rmse))
+        or cand_s2_rmse is None
+        or not math.isfinite(float(cand_s2_rmse))
+    ):
+        return {
+            "promoted": False,
+            "reason": "sanity_failed_missing_candidate_metrics",
+            "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
@@ -1345,19 +1601,33 @@ def decide_promotion(
         return {
             "promoted": True,
             "reason": "initial_promotion_no_incumbent",
+            "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
     if not eval_samples:
         return {
-            "promoted": True,
-            "reason": "no_holdout_samples_for_comparison",
+            "promoted": False,
+            "reason": "no_holdout_samples_require_force_promote",
+            "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
-    # Evaluate incumbent Stage 1 & Stage 2 on the identical evaluation split
+    # Check whether incumbent has clean out-of-sample provenance on the evaluation groups
+    eval_group_set = set(eval_groups or {s["group"] for s in eval_samples})
+    inc_train = set(active_info.get("train_groups") or [])
+    inc_val = set(active_info.get("val_groups") or [])
+    inc_used = (inc_train | inc_val) if eval_split == "benchmark" else inc_train
+    leaked_groups = sorted(eval_group_set & inc_used)
+    bootstrap_reason: str | None = None
+    if active_info.get("source") != "current.json" or not active_info.get("has_split_provenance"):
+        bootstrap_reason = "legacy_incumbent_without_split_provenance"
+    elif leaked_groups:
+        bootstrap_reason = f"incumbent_in_sample_on_eval_groups:{','.join(leaked_groups)}"
+
+    # Evaluate incumbent Stage 1 & Stage 2 on the identical evaluation split (logged even during bootstrap)
     inc_s1_rmse = None
     inc_s2_rmse = None
     compat_notes = []
@@ -1394,28 +1664,59 @@ def decide_promotion(
     except Exception as exc:
         compat_notes.append(f"incumbent_stage2_error:{type(exc).__name__}")
 
-    if compat_notes and inc_s1_rmse is None and inc_s2_rmse is None:
+    if bootstrap_reason is not None:
+        boot_failures = []
+        if persist_s1_rmse is not None and cand_s1_rmse > persist_s1_rmse * 1.03 + 0.05:
+            boot_failures.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > persistence {persist_s1_rmse:.3f}")
+        if cand_s2_rmse > STAGE2_BOOTSTRAP_MAX_RMSE:
+            boot_failures.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > ceiling {STAGE2_BOOTSTRAP_MAX_RMSE:.1f}")
         return {
-            "promoted": True,
-            "reason": "incumbent_incompatible:" + ",".join(compat_notes),
+            "promoted": len(boot_failures) == 0,
+            "reason": (
+                f"bootstrap_promoted:{bootstrap_reason}"
+                if not boot_failures
+                else f"rejected_bootstrap({bootstrap_reason}): " + "; ".join(boot_failures)
+            ),
+            "bootstrap_mode": True,
+            "bootstrap_trigger": bootstrap_reason,
+            "incumbent_run_id": active_info.get("run_id"),
+            "incumbent_stage1_refl_rmse": inc_s1_rmse,
+            "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+            "notes": [*compat_notes, f"incumbent_comparison_bypassed:{bootstrap_reason}"],
+        }
+
+    # Strict comparability: when a valid current.json incumbent exists, never silently skip a stage
+    if inc_s1_rmse is None or inc_s2_rmse is None:
+        why = ",".join(compat_notes) or "missing_incumbent_metric"
+        return {
+            "promoted": False,
+            "reason": f"incumbent_comparison_unavailable_require_force_promote:{why}",
+            "incumbent_run_id": active_info.get("run_id"),
+            "incumbent_stage1_refl_rmse": inc_s1_rmse,
+            "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
+            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+            "notes": compat_notes,
         }
 
     # Promotion gate: allow small 3% + 0.05 dBZ statistical tolerance on each stage
     regressions = []
-    if cand_s1_rmse is not None and inc_s1_rmse is not None:
-        if cand_s1_rmse > inc_s1_rmse * 1.03 + 0.05:
-            regressions.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
-    if cand_s2_rmse is not None and inc_s2_rmse is not None:
-        if cand_s2_rmse > inc_s2_rmse * 1.03 + 0.05:
-            regressions.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > incumbent {inc_s2_rmse:.3f}")
+    if cand_s1_rmse > inc_s1_rmse * 1.03 + 0.05:
+        regressions.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
+    if cand_s2_rmse > inc_s2_rmse * 1.03 + 0.05:
+        regressions.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > incumbent {inc_s2_rmse:.3f}")
 
     return {
         "promoted": len(regressions) == 0,
         "reason": "passed_promotion_gate" if not regressions else ("rejected_regression: " + "; ".join(regressions)),
+        "bootstrap_mode": False,
         "incumbent_run_id": active_info.get("run_id"),
         "incumbent_stage1_refl_rmse": inc_s1_rmse,
+        "persistence_stage1_refl_rmse": persist_s1_rmse,
         "candidate_stage1_refl_rmse": cand_s1_rmse,
         "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
         "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
@@ -1423,23 +1724,22 @@ def decide_promotion(
     }
 
 
-def promote_staged_run(run_id: str, run_dir: Path, prev_run_id: str | None) -> dict:
-    """Atomically switch checkpoints/current.json and mirror artifacts into legacy compatibility slots."""
+def promote_staged_run(
+    run_id: str,
+    run_dir: Path,
+    prev_run_id: str | None,
+    *,
+    split_info: dict | None = None,
+    summary_obj: dict | None = None,
+    ckpt_root: Path | None = None,
+) -> dict:
+    """Atomically switch checkpoints/current.json FIRST, then best-effort mirror legacy directories."""
+    base = ckpt_root or CKPT
+    ptr_path = base / "current.json"
+    active_summ_path = base / "active_summary.json"
     s1_src = run_dir / "stage1_lgbm"
     s2_src = run_dir / "stage2_unet"
-
-    # Mirror into legacy compatibility directories first via atomic file replacement
-    s1_legacy = CKPT / "stage1_lgbm"
-    s2_legacy = CKPT / "stage2_unet"
-    s1_legacy.mkdir(parents=True, exist_ok=True)
-    s2_legacy.mkdir(parents=True, exist_ok=True)
-    for f in sorted(s1_src.iterdir()):
-        if f.is_file():
-            atomic_copy(f, s1_legacy / f.name)
-    for name in ("best.pt", "last.pt", "latest_metrics.json", "val_sample.png"):
-        src_f = s2_src / name
-        if src_f.is_file():
-            atomic_copy(src_f, s2_legacy / name)
+    sp = split_info or {}
 
     ptr = {
         "run_id": run_id,
@@ -1448,8 +1748,52 @@ def promote_staged_run(run_id: str, run_dir: Path, prev_run_id: str | None) -> d
         "stage1_dir": f"runs/{run_id}/stage1_lgbm",
         "stage2_best": f"runs/{run_id}/stage2_unet/best.pt",
         "summary": f"runs/{run_id}/summary.json",
+        "train_groups": list(sp.get("train_groups") or []),
+        "val_groups": list(sp.get("val_groups") or []),
+        "benchmark_groups": list(sp.get("benchmark_groups") or []),
     }
-    atomic_write_json(CURRENT_PTR, ptr)
+    if summary_obj is not None:
+        atomic_write_json(run_dir / "summary.json", summary_obj, default=float)
+
+    # 1. Flip current.json and active_summary.json FIRST (staged run_dir is already complete and immutable)
+    atomic_write_json(ptr_path, ptr)
+    if summary_obj is not None:
+        atomic_write_json(active_summ_path, summary_obj, default=float)
+    elif (run_dir / "summary.json").is_file():
+        _best_effort_atomic_copy(run_dir / "summary.json", active_summ_path)
+
+    # 2. Mirror into legacy compatibility directories best-effort (boosters before schema_meta.json)
+    mirror_warnings: list[str] = []
+    s1_legacy = base / "stage1_lgbm"
+    s2_legacy = base / "stage2_unet"
+    s1_legacy.mkdir(parents=True, exist_ok=True)
+    s2_legacy.mkdir(parents=True, exist_ok=True)
+    if s1_src.is_dir():
+        txt_files = sorted(f for f in s1_src.iterdir() if f.is_file() and f.suffix == ".txt")
+        other_files = sorted(
+            (f for f in s1_src.iterdir() if f.is_file() and f.suffix != ".txt"),
+            key=lambda p: (p.name == "feature_columns.json", p.name == "schema_meta.json", p.name),
+        )
+        for f in [*txt_files, *other_files]:
+            err = _best_effort_atomic_copy(f, s1_legacy / f.name)
+            if err:
+                mirror_warnings.append(f"stage1_lgbm/{err}")
+        expected_txt = {f.name for f in txt_files}
+        for old_txt in s1_legacy.glob("*.txt"):
+            if old_txt.name not in expected_txt:
+                try:
+                    old_txt.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    for name in ("best.pt", "last.pt", "latest_metrics.json", "val_sample.png"):
+        src_f = s2_src / name
+        if src_f.is_file():
+            err = _best_effort_atomic_copy(src_f, s2_legacy / name)
+            if err:
+                mirror_warnings.append(f"stage2_unet/{err}")
+    if mirror_warnings:
+        log(f"WARNING: legacy checkpoint mirror had lock/copy warnings (current.json is active): {mirror_warnings}")
+        ptr["mirror_warnings"] = mirror_warnings
     return ptr
 
 
@@ -1491,6 +1835,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force-promote", action="store_true", help="promote staged checkpoints regardless of incumbent score")
     ap.add_argument("--no-promote", action="store_true", help="stage checkpoints under runs/<run_id>/ without promoting")
+    ap.add_argument("--reseed-benchmark", action="store_true", help="explicitly re-select and overwrite checkpoints/benchmark_groups.json")
     args = ap.parse_args()
 
     smoke = args.smoke_test
@@ -1535,7 +1880,11 @@ def main() -> int:
     log(f"loaded {len(goes_arr)} GOES + {len(radar_arr)} radar frames in {time.time() - t0:.1f}s")
 
     train_s, val_s, bench_s, split_note, split_kind = split_samples(
-        samples, radar_arr=radar_arr, ckpt_dir=CKPT, persist_benchmark=not smoke
+        samples,
+        radar_arr=radar_arr,
+        ckpt_dir=CKPT,
+        persist_benchmark=not smoke,
+        reseed_benchmark=args.reseed_benchmark and not smoke,
     )
     log(split_note + f" | train={len(train_s)} val={len(val_s)} benchmark={len(bench_s)}")
 
@@ -1646,6 +1995,9 @@ def main() -> int:
         stage1["targets"][tgt] = {"train_rows": int(len(tr_res)), "val_rows": int(len(va_res)), "benchmark_rows": int(np.isfinite(df_bm[tgt]).sum()) if len(df_bm) else 0}
 
     # 3. Binary storm-exceedance classifiers: P(>=20 dBZ) and P(>=35 dBZ) at +30/+60 min
+    # Unweighted binary log-loss preserves true empirical base rates; grouped OOF Platt scaling
+    # refines probability calibration without pickling sklearn objects.
+    prob_calibrators: dict[str, dict] = {}
     lgb_clf_kw = dict(
         objective="binary",
         n_estimators=60 if smoke else 400,
@@ -1655,7 +2007,6 @@ def main() -> int:
         subsample=0.8,
         subsample_freq=1,
         colsample_bytree=0.8,
-        class_weight="balanced",
         random_state=args.seed,
         verbose=-1,
     )
@@ -1667,6 +2018,11 @@ def main() -> int:
         if len(tr_c) < 10 or n_pos < 2 or n_neg < 2:
             stage1["exceedance_classifiers"][pname] = {"skipped": f"insufficient class balance (pos={n_pos}, neg={n_neg})"}
             continue
+        cal_info, oof_cal = _fit_oof_platt_calibrator(
+            tr_c[feat_cols], y_bin, tr_c["group"].to_numpy(dtype=str), lgb_clf_kw, smoke=smoke
+        )
+        prob_calibrators[pname] = cal_info
+
         clf = lgb.LGBMClassifier(**lgb_clf_kw)
         va_c = df_va[np.isfinite(df_va[tgt])] if len(df_va) else df_va
         cfit_kw = {}
@@ -1679,17 +2035,26 @@ def main() -> int:
                 }
         clf.fit(tr_c[feat_cols], y_bin, **cfit_kw)
         atomic_lgb_save(clf.booster_, s1_dir / f"{pname}.txt")
+
         pthr = 0.5
-        if len(va_c):
-            pv = np.clip(clf.booster_.predict(va_c[feat_cols].astype(float)), 0.0, 1.0)
-            pthr = best_prob_threshold((va_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(float), pv)
+        thr_source = "default"
+        if oof_cal is not None and np.isfinite(oof_cal).any():
+            pthr = best_prob_threshold(y_bin.astype(float), oof_cal)
+            thr_source = "train_group_oof"
+        elif len(va_c):
+            pv_raw = np.asarray(clf.booster_.predict(va_c[feat_cols].astype(float)), dtype=float)
+            pv_cal = apply_platt_calibration(pv_raw, cal_info)
+            pthr = best_prob_threshold((va_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(float), pv_cal)
+            thr_source = "val_fallback"
         prob_thresholds[pname] = pthr
         stage1["exceedance_classifiers"][pname] = {
             "target": tgt,
             "threshold_dbz": thr_dbz,
             "train_rows": int(len(tr_c)),
             "train_positives": n_pos,
+            "calibration": cal_info,
             "prob_threshold": pthr,
+            "prob_threshold_source": thr_source,
         }
 
     schema_meta = {
@@ -1701,6 +2066,7 @@ def main() -> int:
         "feature_count": len(feat_cols),
         "direct_feature_columns": direct_feat_cols,
         "prob_thresholds": prob_thresholds,
+        "prob_calibrators": prob_calibrators,
         "run_id": run_id,
     }
     atomic_write_json(s1_dir / "feature_columns.json", feat_cols)
@@ -1898,9 +2264,21 @@ def main() -> int:
     atomic_copy(s1_dir / "metrics.json", run_dir / "stage1_metrics.json")
 
     # ======================= promotion gate =======================
+    split_info = {
+        "kind": split_kind,
+        "note": split_note,
+        "train_samples": len(train_s),
+        "val_samples": len(val_s),
+        "benchmark_samples": len(bench_s),
+        "train_groups": sorted({s["group"] for s in train_s}),
+        "val_groups": sorted({s["group"] for s in val_s}),
+        "benchmark_groups": sorted({s["group"] for s in bench_s}),
+    }
+    eval_split_name = "benchmark" if bench_s else "val"
     eval_samples = bench_s if bench_s else val_s
     eval_df = df_bm if len(bench_s) else df_va
     eval_cand_s2 = bench_metrics if bench_s else val_metrics
+    eval_group_names = split_info["benchmark_groups"] if bench_s else split_info["val_groups"]
     promotion = decide_promotion(
         smoke=smoke,
         no_promote=args.no_promote,
@@ -1914,8 +2292,10 @@ def main() -> int:
         device=device,
         workers=args.workers,
         active_info=active_before,
+        eval_groups=eval_group_names,
+        eval_split=eval_split_name,
     )
-    promotion["eval_split"] = "benchmark" if bench_s else "val"
+    promotion["eval_split"] = eval_split_name
 
     del model, opt, dl_tr
     import gc
@@ -1923,50 +2303,69 @@ def main() -> int:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    ptr_written = None
-    if promotion.get("promoted"):
-        ptr_written = promote_staged_run(run_id, run_dir, active_before.get("run_id"))
-        promotion["pointer"] = ptr_written
-        log(f"PROMOTED run {run_id} -> {CURRENT_PTR} ({promotion.get('reason')})")
-    else:
-        log(f"NOT PROMOTED run {run_id}: {promotion.get('reason')}")
+    cache_cleanup = None
+    if not smoke:
+        cache_cleanup = prune_stale_frame_cache(FRAME_CACHE)
+        if cache_cleanup["files_removed"] > 0:
+            log(f"pruned stale frame-cache files: {cache_cleanup}")
 
-    active_after = resolve_active_checkpoints(CKPT)
+    will_promote = bool(promotion.get("promoted"))
+    if will_promote:
+        expected_active = {
+            "run_id": run_id,
+            "source": "current.json",
+            "stage1_dir": str(s1_dir),
+            "stage2_best": str(best_path),
+        }
+    else:
+        expected_active = {
+            "run_id": active_before.get("run_id"),
+            "source": active_before.get("source"),
+            "stage1_dir": str(active_before.get("stage1_dir")),
+            "stage2_best": str(active_before.get("stage2_best")),
+        }
+
     summary = {
         "timestamp_local": dt.datetime.now().isoformat(timespec="seconds"),
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "run_id": run_id,
         "smoke_test": smoke,
+        "is_active_production": will_promote,
         "seed": args.seed,
         "data_root": str(root),
         "groups": counts,
         "samples_used": len(samples),
-        "split": {
-            "kind": split_kind,
-            "note": split_note,
-            "train_samples": len(train_s),
-            "val_samples": len(val_s),
-            "benchmark_samples": len(bench_s),
-            "train_groups": sorted({s["group"] for s in train_s}),
-            "val_groups": sorted({s["group"] for s in val_s}),
-            "benchmark_groups": sorted({s["group"] for s in bench_s}),
-        },
+        "split": split_info,
         "stage1_lgbm": stage1,
         "stage2_unet": stage2,
         "promotion": promotion,
-        "active_checkpoints": {
-            "run_id": active_after.get("run_id"),
-            "source": active_after.get("source"),
-            "stage1_dir": str(active_after.get("stage1_dir")),
-            "stage2_best": str(active_after.get("stage2_best")),
-        },
+        "active_checkpoints": expected_active,
         "best_checkpoints": {
             "stage1": [str(p) for p in sorted(s1_dir.glob("y_*.txt"))],
             "stage2": str(best_path),
         },
+        "frame_cache_pruned": cache_cleanup,
         "elapsed_s": round(time.time() - t_start, 1),
     }
+    # Write run_dir/summary.json BEFORE flipping current.json so current.json never points at a missing summary
     atomic_write_json(run_dir / "summary.json", summary, default=float)
+
+    if will_promote:
+        ptr_written = promote_staged_run(
+            run_id,
+            run_dir,
+            active_before.get("run_id"),
+            split_info=split_info,
+            summary_obj=summary,
+            ckpt_root=CKPT,
+        )
+        promotion["pointer"] = ptr_written
+        atomic_write_json(run_dir / "summary.json", summary, default=float)
+        atomic_write_json(ACTIVE_SUMMARY, summary, default=float)
+        log(f"PROMOTED run {run_id} -> {CURRENT_PTR} & {ACTIVE_SUMMARY.name} ({promotion.get('reason')})")
+    else:
+        log(f"NOT PROMOTED run {run_id}: {promotion.get('reason')}")
+
     if smoke:
         atomic_write_json(CKPT / "latest_smoke_summary.json", summary, default=float)
     else:
@@ -1976,7 +2375,7 @@ def main() -> int:
     if pruned_runs:
         log(f"pruned old run dirs: {pruned_runs}")
     target_summary = CKPT / ("latest_smoke_summary.json" if smoke else "latest_summary.json")
-    log(f"done in {summary['elapsed_s']}s; promoted={promotion.get('promoted')} summary -> {target_summary}")
+    log(f"done in {summary['elapsed_s']}s; promoted={will_promote} summary -> {target_summary}")
     return 0
 
 

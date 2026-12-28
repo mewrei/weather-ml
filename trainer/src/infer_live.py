@@ -236,8 +236,8 @@ def grid_stats(a: np.ndarray) -> dict:
 
 
 def refl_for_compare(r: dict) -> np.ndarray:
-    """Resized MRMS reflectivity as the Stage 2 target is defined in training (NaN -> 0 dBZ, clip >= 0)."""
-    return np.clip(np.nan_to_num(r["refl"].astype(np.float32), nan=0.0), 0, None)
+    """Resized MRMS reflectivity as the Stage 2 target is defined in training (NaN -> 0 dBZ, clip [0, 85])."""
+    return np.clip(np.nan_to_num(r["refl"].astype(np.float32), nan=0.0), 0.0, tw.REFL_MAX_CLIP)
 
 
 # ------------------------------------------------------------------ models
@@ -299,21 +299,31 @@ class Models:
             pass
         try:
             summ = json.loads(summary_path.read_text(encoding="utf-8"))
-            self.meta["summary_run_id"] = summ.get("run_id")
-            self.meta["summary_smoke_test"] = summ.get("smoke_test")
+            summ_promoted = (summ.get("promotion") or {}).get("promoted")
+            matches_active = (
+                (active.get("run_id") and summ.get("run_id") == active.get("run_id"))
+                or (active.get("source") == "legacy" and summ_promoted is not False)
+            )
+            if matches_active:
+                self.meta["summary_run_id"] = summ.get("run_id")
+                self.meta["summary_smoke_test"] = summ.get("smoke_test")
+            else:
+                self.meta["latest_rejected_run_id"] = summ.get("run_id")
         except Exception:
             pass
         s1_files = sorted(s1_dir.glob("y_*.txt")) if s1_dir.is_dir() else []
         if s1_files:
             self.meta["stage1_mtime_utc"] = iso(dt.datetime.fromtimestamp(max(p.stat().st_mtime for p in s1_files), dt.timezone.utc).replace(tzinfo=None))
-        run_tag = self.meta.get("promoted_run_id") or self.meta.get("stage2_run_id") or self.meta.get("summary_run_id")
+        run_tag = self.meta.get("promoted_run_id") or self.meta.get("stage2_run_id") or self.meta.get("summary_run_id") or "legacy"
         self.meta["model_version"] = f"{run_tag}@{self.meta.get('stage2_best_mtime_utc')}"
 
 
 # ------------------------------------------------------------------ forecast
-def build_stage1_row(frames, surf, local, t0, mrms_t0_native, mrms_m30_native=None):
+def build_stage1_row(frames, surf, local, t0, mrms_t0_native, mrms_m30_native=None, radar_trend_span_min: float = 30.0):
     """Thin alias forwarding directly to train_weather.build_feature_row (single shared implementation)."""
-    return tw.build_feature_row(frames, surf, local, t0, mrms_t0_native, mrms_m30_native)
+    return tw.build_feature_row(
+        frames, surf, local, t0, mrms_t0_native, mrms_m30_native, radar_trend_span_min=radar_trend_span_min
+    )
 
 
 def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> dict | None:
@@ -332,14 +342,26 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
         "device": "cpu",
     }
     frames = {o: tw.cached_goes(goes[s]) for o, s in seq.items()}
-    # Allow a 10-minute MRMS arrival fallback for persistence when t0 MRMS is slightly behind GOES
+    # Allow a 10-minute MRMS arrival fallback for persistence when t0 MRMS is slightly behind GOES.
+    # Anchor the 30-min trend baseline relative to r0_slot (preferring r0_slot - 30m, else rate-normalized
+    # r0_slot - 20m / - 40m) so a 10-min lagged fallback never shrinks a 30-min trend into an unscaled 20-min delta.
     r0_slot = t0 if t0 in mrms else ((t0 - SLOT) if (t0 - SLOT) in mrms else None)
     r0 = tw.cached_radar(mrms[r0_slot], "mrms") if r0_slot is not None else None
-    rm30_slot = t0 - dt.timedelta(minutes=30)
-    rm30 = tw.cached_radar(mrms[rm30_slot], "mrms") if rm30_slot in mrms else None
+    rm30_slot = None
+    trend_span_min = 30.0
+    if r0_slot is not None:
+        for cand_span in (30, 20, 40):
+            cand_slot = r0_slot - dt.timedelta(minutes=cand_span)
+            if cand_slot in mrms:
+                rm30_slot = cand_slot
+                trend_span_min = float(cand_span)
+                break
+    rm30 = tw.cached_radar(mrms[rm30_slot], "mrms") if rm30_slot is not None else None
     rec["mrms_t0_available"] = t0 in mrms
     rec["mrms_persistence_slot_utc"] = iso(r0_slot)
     rec["mrms_persistence_lag_min"] = int((t0 - r0_slot).total_seconds() // 60) if r0_slot is not None else None
+    rec["mrms_trend_base_slot_utc"] = iso(rm30_slot)
+    rec["mrms_trend_span_min"] = int(trend_span_min) if rm30_slot is not None else None
     if r0 is not None:
         rec["persistence"] = {"site_refl_max_t0": float(r0["site_refl_max"]),
                               "site_prate_max_t0": float(r0["site_prate_max"]) if "site_prate_max" in r0 else None,
@@ -351,7 +373,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
     if models.s1_bundle is not None and models.s1:
         try:
             import pandas as pd
-            row = build_stage1_row(frames, surf, local, t0, r0, rm30)
+            row = build_stage1_row(frames, surf, local, t0, r0, rm30, radar_trend_span_min=trend_span_min)
             absent_cols = tw.check_stage1_schema(models.s1_bundle, row.keys())
             nan_cols = [
                 c for c in models.feat_cols
@@ -402,8 +424,8 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             refl30_raw = p[0] * models.refl_scale
             refl60_raw = p[1] * models.refl_scale
             prate30_raw = np.expm1(np.clip(p[2], -5.0, 5.0) * math.log1p(models.prate_scale))
-            refl30 = np.clip(refl30_raw, 0.0, None)
-            refl60 = np.clip(refl60_raw, 0.0, None)
+            refl30 = np.clip(refl30_raw, 0.0, tw.REFL_MAX_CLIP)
+            refl60 = np.clip(refl60_raw, 0.0, tw.REFL_MAX_CLIP)
             prate30 = np.clip(prate30_raw, 0.0, None)
             s2_out["refl_p30"] = grid_stats(refl30)
             s2_out["refl_p60"] = grid_stats(refl60)
@@ -471,9 +493,10 @@ def err_block(pred, actual, persist):
         out.update({"pred": pred, "actual": actual, "abs_err": abs(pred - actual), "signed_err": pred - actual})
     else:
         out.update({"pred": pred, "actual": actual, "abs_err": None, "signed_err": None})
-    out["t0_actual"] = persist
-    out["persist_abs_err"] = abs(persist - actual) if (persist is not None and actual is not None) else None
-    out["persist_signed_err"] = (persist - actual) if (persist is not None and actual is not None) else None
+    pers_ok = persist is not None and actual is not None and math.isfinite(persist) and math.isfinite(actual)
+    out["t0_actual"] = persist if (persist is not None and math.isfinite(persist)) else None
+    out["persist_abs_err"] = abs(persist - actual) if pers_ok else None
+    out["persist_signed_err"] = (persist - actual) if pers_ok else None
     return out
 
 
@@ -524,7 +547,14 @@ def score_pending(mrms) -> list[dict]:
                     pv = s1p.get(pk)
                     if pv is not None and math.isfinite(float(pv)):
                         y_bin = 1.0 if actual >= float(thr_i) else 0.0
-                        prob_blk[pk] = {"prob": float(pv), "actual_exceeded": bool(y_bin > 0.5), "brier": (float(pv) - y_bin) ** 2}
+                        p_bin = (1.0 if float(persist) >= float(thr_i) else 0.0) if (persist is not None and math.isfinite(float(persist))) else None
+                        entry = {
+                            "prob": float(pv),
+                            "actual_exceeded": bool(y_bin > 0.5),
+                            "brier": (float(pv) - y_bin) ** 2,
+                            "persist_brier": ((p_bin - y_bin) ** 2) if p_bin is not None else None,
+                        }
+                        prob_blk[pk] = entry
                 if prob_blk:
                     srec["stage1_prob"] = prob_blk
             if "site_prate_max" in rt:
@@ -541,7 +571,7 @@ def score_pending(mrms) -> list[dict]:
             if grid_file and Path(grid_file).exists():
                 try:
                     with np.load(grid_file) as z:
-                        pg = np.clip(z[ch].astype(np.float32), 0.0, None) if ch in z.files else None
+                        pg = np.clip(z[ch].astype(np.float32), 0.0, tw.REFL_MAX_CLIP) if ch in z.files else None
                     if pg is not None:
                         act_g = refl_for_compare(rt)
                         rs, cs = site_box_resized()
@@ -589,15 +619,30 @@ def fmt(v):
 
 # ------------------------------------------------------------------ rollup
 def _agg(rows, get_pred_err, get_pers_err):
-    pe = [get_pred_err(r) for r in rows]; pe = [x for x in pe if x is not None]
-    pp = [get_pers_err(r) for r in rows]; pp = [x for x in pp if x is not None]
+    pe = [get_pred_err(r) for r in rows]; pe = [x for x in pe if x is not None and math.isfinite(float(x))]
+    pp = [get_pers_err(r) for r in rows]; pp = [x for x in pp if x is not None and math.isfinite(float(x))]
     out = {"n": len(pe)}
     if pe:
         out["mae"] = float(np.mean(pe)); out["rmse"] = float(np.sqrt(np.mean(np.square(pe))))
     if pp:
-        out["persistence_n"] = len(pp); out["persistence_mae"] = float(np.mean(pp)); out["persistence_rmse"] = float(np.sqrt(np.mean(np.square(pp))))
+        out["persistence_n"] = len(pp); out["persistence_mae"] = float(np.mean(pp)); out["persistence_rmse"] = float(np.sqrt(np.square(pp).mean()))
     if pe and pp and out.get("persistence_mae"):
         out["mae_skill_vs_persistence"] = 1.0 - out["mae"] / out["persistence_mae"]
+    return out
+
+
+def _agg_prob(rows: list[dict], prob_key: str) -> dict:
+    recs = [(r.get("stage1_prob") or {}).get(prob_key) for r in rows]
+    recs = [x for x in recs if isinstance(x, dict) and x.get("brier") is not None and math.isfinite(float(x["brier"]))]
+    out: dict = {"n": len(recs)}
+    if not recs:
+        return out
+    out["brier"] = float(np.mean([float(x["brier"]) for x in recs]))
+    out["mean_prob"] = float(np.mean([float(x["prob"]) for x in recs if x.get("prob") is not None]))
+    out["observed_freq"] = float(np.mean([1.0 if x.get("actual_exceeded") else 0.0 for x in recs]))
+    pb = [float(x["persist_brier"]) for x in recs if x.get("persist_brier") is not None and math.isfinite(float(x["persist_brier"]))]
+    if pb:
+        out["persistence_brier"] = float(np.mean(pb))
     return out
 
 
@@ -620,11 +665,15 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
     s24 = recent(scores, "scored_utc")
     a24 = recent(anomalies, "timestamp_utc")
 
-    def horizon_metrics(rh: list[dict]) -> dict:
+    def horizon_metrics(rh: list[dict], h: int) -> dict:
         return {
             "n": len(rh),
             "stage1_site_refl": _agg(rh, lambda r: (r.get("stage1_refl") or {}).get("abs_err"), lambda r: (r.get("stage1_refl") or {}).get("persist_abs_err")),
             "stage1_site_prate": _agg(rh, lambda r: (r.get("stage1_prate") or {}).get("abs_err"), lambda r: (r.get("stage1_prate") or {}).get("persist_abs_err")),
+            "stage1_prob": {
+                f"prob_refl20_{h}": _agg_prob(rh, f"prob_refl20_{h}"),
+                f"prob_refl35_{h}": _agg_prob(rh, f"prob_refl35_{h}"),
+            },
             "stage2_site_refl": _agg(rh, lambda r: (r.get("stage2_refl") or {}).get("abs_err"), lambda r: (r.get("stage2_refl") or {}).get("persist_abs_err")),
             "stage2_full_grid_refl": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("mae"),
                                          lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("mae")),
@@ -637,8 +686,8 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
         for h in HORIZONS:
             rh = [r for r in rows if r.get("horizon_min") == h]
             rh_wet = [r for r in rh if _is_wet_score(r)]
-            hm = horizon_metrics(rh)
-            hm["wet_only"] = horizon_metrics(rh_wet)
+            hm = horizon_metrics(rh, h)
+            hm["wet_only"] = horizon_metrics(rh_wet, h)
             res[f"h{h}"] = hm
         return res
 
