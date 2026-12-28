@@ -360,10 +360,29 @@ class Models:
 
 
 # ------------------------------------------------------------------ forecast
-def build_stage1_row(frames, surf, local, t0, mrms_t0_native, mrms_m30_native=None, radar_trend_span_min: float = 30.0):
+def build_stage1_row(
+    frames,
+    surf,
+    local,
+    t0,
+    mrms_t0_native,
+    mrms_m30_native=None,
+    radar_trend_span_min: float = 30.0,
+    *,
+    radar_lag_min: int | float | None = None,
+    adv_forecast: dict | None = None,
+):
     """Thin alias forwarding directly to train_weather.build_feature_row (single shared implementation)."""
     return tw.build_feature_row(
-        frames, surf, local, t0, mrms_t0_native, mrms_m30_native, radar_trend_span_min=radar_trend_span_min
+        frames,
+        surf,
+        local,
+        t0,
+        mrms_t0_native,
+        mrms_m30_native,
+        radar_trend_span_min=radar_trend_span_min,
+        radar_lag_min=radar_lag_min,
+        adv_forecast=adv_forecast,
     )
 
 
@@ -412,6 +431,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
     rec["mrms_trend_base_slot_utc"] = iso(rm30_slot)
     rec["mrms_trend_span_min"] = int(trend_span_min) if rm30_slot is not None else None
     adv_grids: dict[str, np.ndarray] = {}
+    adv_fc_for_s1: dict | None = None
     if r0 is not None:
         r0_refl_val = max(0.0, float(r0["site_refl_max"]))
         r0_prate_raw = float(r0["site_prate_max"]) if "site_prate_max" in r0 else float("nan")
@@ -449,6 +469,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
                 km_per_px_x=km_x,
                 refl_max_clip=tw.REFL_MAX_CLIP,
             )
+            adv_fc_for_s1 = adv_fc
             adv_avail = bool(adv_fc.get("available"))
             adv_grids = dict(adv_fc.get("grids") or {}) if adv_avail else {}
             rec["advection_as_issued"] = {
@@ -470,6 +491,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             }
         except Exception as e:
             adv_grids = {}
+            adv_fc_for_s1 = {"available": False}
             anomaly("advection_baseline_error", "warning", {"error": repr(e)}, t0)
             rec["advection_as_issued"] = {
                 "available": False,
@@ -501,17 +523,28 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             "resized": None,
         }
 
-    # ---- Stage 1 (shared row builder + strict schema guard)
+    # ---- Stage 1 (shared row builder + zero-downtime retired-doy shim + strict schema guard)
     s1_out = {}
     s1_prob_out = {}
     if models.s1_bundle is not None and models.s1:
         try:
             import pandas as pd
-            row = build_stage1_row(frames, surf, local, t0, r0, rm30, radar_trend_span_min=trend_span_min)
-            absent_cols = tw.check_stage1_schema(models.s1_bundle, row.keys())
+            row = build_stage1_row(
+                frames,
+                surf,
+                local,
+                t0,
+                r0,
+                rm30,
+                radar_trend_span_min=trend_span_min,
+                radar_lag_min=lag_min,
+                adv_forecast=adv_fc_for_s1,
+            )
+            row_for_bundle = tw.supply_legacy_stage1_row(models.s1_bundle, row, t0)
+            absent_cols = tw.check_stage1_schema(models.s1_bundle, row_for_bundle.keys())
             nan_cols = [
                 c for c in models.feat_cols
-                if c in row and (row[c] is None or not math.isfinite(float(row[c])))
+                if c in row_for_bundle and (row_for_bundle[c] is None or not math.isfinite(float(row_for_bundle[c])))
             ]
             rec["stage1_absent_columns"] = absent_cols
             rec["stage1_nan_columns"] = nan_cols
@@ -528,7 +561,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
                     t0,
                 )
             else:
-                df_row = pd.DataFrame([row])
+                df_row = pd.DataFrame([row_for_bundle])
                 preds_df, probs_df = tw.predict_stage1_df(models.s1_bundle, df_row)
                 for tgt, arr in preds_df.items():
                     if len(arr) and math.isfinite(float(arr[0])):
@@ -566,6 +599,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             s2_out["prate_p30"] = grid_stats(prate30)
             s2_out["raw_min"] = {"refl_p30": float(np.min(refl30_raw)), "refl_p60": float(np.min(refl60_raw)), "prate_p30": float(np.min(prate30_raw))}
             s2_out["raw_max"] = {"refl_p30": float(np.max(refl30_raw)), "refl_p60": float(np.max(refl60_raw)), "prate_p30": float(np.max(prate30_raw))}
+            s2_out["raw_log_prate_min"] = float(np.min(p[2]))
             finite = bool(np.isfinite(p).all())
             s2_out["finite"] = finite
             PREDS.mkdir(parents=True, exist_ok=True)
@@ -604,7 +638,8 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             vals[f"stage2.{ch}.grid_max"] = s2_out["raw_max"][ch]
             vals[f"stage2.{ch}.grid_min"] = s2_out["raw_min"][ch]
     if "prate_p30" in s2_out:
-        vals["stage2.prate_p30.grid_min"] = s2_out["raw_min"]["prate_p30"]
+        vals["stage2.prate_p30.grid_max"] = s2_out["raw_max"]["prate_p30"]
+        vals["stage2.prate_p30.raw_log_min"] = s2_out["raw_log_prate_min"]
     bad = {k: v for k, v in vals.items() if v is None or not math.isfinite(float(v))}
     if bad or (s2_out and not s2_out.get("finite", True)):
         anomaly("non_finite_output", "error", {"values": bad, "stage2_finite": s2_out.get("finite")}, t0)
@@ -612,8 +647,13 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
     for k, v in vals.items():
         if v is None or not math.isfinite(float(v)):
             continue
-        if "prate" in k:
-            if float(v) < -0.5:  # allow tiny numerical negatives on raw unclipped precip rate
+        if k == "stage2.prate_p30.raw_log_min":
+            # Stage 2 outputs unconstrained normalized log1p precip (expm1 is bounded >= -1.0 and clipped >= 0.0);
+            # flag only genuine negative logit blow-ups rather than normal -0.2 clear-air fluctuations (expm1 ~ -0.67).
+            if float(v) < -1.5:
+                oor[k] = v
+        elif "prate" in k:
+            if float(v) < -0.5 or float(v) > 500.0:
                 oor[k] = v
         elif float(v) < -40 or float(v) > 85:
             oor[k] = v

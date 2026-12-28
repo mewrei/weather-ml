@@ -154,19 +154,30 @@ CSV and JSON Lines).
   comparable. Once written, `benchmark_groups.json` remains pinned unless
   `--reseed-benchmark` is explicitly passed. Falls back to a chronological
   split with 1-hour gaps on tiny datasets.
-- **Stage 1: LightGBM.** Residual-over-persistence regressors (`y - persist_t0`,
-  reconstructed and clipped to physical `[0, 85]` dBZ / `>= 0` bounds at predict
-  time) for site-box maximum reflectivity and precipitation rate at +30/+60 min,
-  paired with satellite/surface-only direct fallback regressors (when `t0` radar
-  is unavailable) and calibrated binary exceedance classifiers for `P(>= 20 dBZ)`
+- **Stage 1: LightGBM.** Residual-over-advection regressors
+  (`target_mode: "advection_residual"`, learning `y - advect` with automatic
+  fallback to `t0` persistence when motion/advection is unavailable, reconstructed
+  and clipped to physical `[0, 85]` dBZ / `>= 0` bounds at predict time; legacy
+  `"residual"` persistence-anchored bundles remain supported) for site-box
+  maximum reflectivity and precipitation rate at +30/+60 min, paired with
+  satellite/surface-only direct fallback regressors (when `t0` radar is
+  unavailable) and calibrated binary exceedance classifiers for `P(>= 20 dBZ)`
   and `P(>= 35 dBZ)` at +30/+60 min (unweighted binary log-loss with event/day
   grouped out-of-fold Platt scaling stored as plain JSON floats in
-  `schema_meta.json`, and decision thresholds selected out-of-fold). Features:
-  GOES band statistics over the site box and boxes to the west, southwest, south
-  and northwest; split-window / water-vapour band differences; 30-minute
-  cloud-top trends; strictly causal (`<= t0`) ASOS and local station readings
-  and trends; hour and day-of-year encodings; and causal radar persistence /
-  rate-normalized 30-minute trend (simulating live `t0-10m` MRMS arrival lag on
+  `schema_meta.json`, and decision thresholds selected out-of-fold). Features
+  (180 canonical columns, with retired `doy_sin`/`doy_cos` omitted to prevent
+  per-event day-of-year memorization while keeping a zero-downtime compatibility
+  shim for older saved checkpoints): GOES band statistics over the site box and
+  boxes to the west, southwest, south and northwest; split-window / water-vapour
+  band differences; 30-minute cloud-top trends; strictly causal (`<= t0`) ASOS
+  and local station readings and trends; diurnal `hour_sin`/`hour_cos`
+  encodings; causal radar site scalars, spatial coverage (`>= 20` / `>= 35`
+  dBZ), upstream directional radar boxes (`west`, `southwest`, `south`,
+  `northwest` max, mean, wet-coverage fractions, and 30-minute trends),
+  concentric distance rings (`0-25`, `25-60`, `60-110`, `110-175` km),
+  optical-flow storm motion vector (`u_east_kmh`, `v_north_kmh`, `speed_kmh`,
+  `quality`, `echo_frac`), and semi-Lagrangian advected site projections /
+  advection-vs-persistence deltas (simulating live `t0-10m` MRMS arrival lag on
   35% of training rows and reporting a dedicated `lag10_benchmark` evaluation).
   Reports overall and wet-only (`>= 20 dBZ`) MAE, RMSE, CSI at 20 and 35 dBZ,
   Brier scores (with climatology, persistence, and semi-Lagrangian radar
