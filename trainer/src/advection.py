@@ -67,16 +67,30 @@ def _bilinear_sample_with_validity(
     field: np.ndarray,
     dep_y: np.ndarray,
     dep_x: np.ndarray,
+    *,
+    oob_mode: str = "clamp",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Validity-aware bilinear sampling of `field` at `(dep_y, dep_x)` coordinates.
 
-    Clamps coordinates to domain edges (Neumann zero-gradient inflow boundary) and weights
-    neighboring samples by `np.isfinite(field)` so `NaN` radar range masks never bleed into
-    covered pixels. Returns `(sampled_values, valid_weight_in_0_1)`.
+    When `oob_mode == "zero"`, pads `field` with a 1-pixel exterior ring of `0.0` clear air so
+    echoes touching an upwind border do not smear inward and exiting storms leave the domain
+    cleanly while keeping covered target pixels finite. When `oob_mode == "clamp"`, clamps
+    coordinates to `[0, H-1] x [0, W-1]` (used for velocity field upsampling).
     """
-    h, w = field.shape
-    y = np.clip(dep_y, 0.0, float(max(h - 1, 0)))
-    x = np.clip(dep_x, 0.0, float(max(w - 1, 0)))
+    if oob_mode == "zero":
+        work = np.pad(field.astype(np.float32, copy=False), ((1, 1), (1, 1)), mode="constant", constant_values=0.0)
+        valid = np.pad(np.isfinite(field), ((1, 1), (1, 1)), mode="constant", constant_values=True)
+        sy = dep_y + np.float32(1.0)
+        sx = dep_x + np.float32(1.0)
+    else:
+        work = field.astype(np.float32, copy=False)
+        valid = np.isfinite(field)
+        sy = dep_y
+        sx = dep_x
+
+    h, w = work.shape
+    y = np.clip(sy, 0.0, float(max(h - 1, 0)))
+    x = np.clip(sx, 0.0, float(max(w - 1, 0)))
 
     y0 = np.floor(y).astype(np.int32)
     x0 = np.floor(x).astype(np.int32)
@@ -91,8 +105,7 @@ def _bilinear_sample_with_validity(
     w10 = wy * (1.0 - wx)
     w11 = wy * wx
 
-    valid = np.isfinite(field)
-    clean = np.where(valid, field, 0.0).astype(np.float32)
+    clean = np.where(valid, work, 0.0).astype(np.float32)
     v_f = valid.astype(np.float32)
 
     vsum = (
@@ -119,8 +132,24 @@ def _ResizeBilinear2D(small: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
     ys = (np.arange(out_h, dtype=np.float32) + 0.5) * (th / float(out_h)) - 0.5
     xs = (np.arange(out_w, dtype=np.float32) + 0.5) * (tw / float(out_w)) - 0.5
     yy, xx = np.meshgrid(ys, xs, indexing="ij")
-    sampled, _ = _bilinear_sample_with_validity(small.astype(np.float32), yy, xx)
+    sampled, _ = _bilinear_sample_with_validity(small.astype(np.float32), yy, xx, oob_mode="clamp")
     return np.nan_to_num(sampled, nan=0.0).astype(np.float32)
+
+
+def _cap_velocity_pair(
+    vy_px_min: float,
+    vx_px_min: float,
+    km_per_px_y: float,
+    km_per_px_x: float,
+    max_speed_kmh: float,
+) -> tuple[float, float]:
+    """Radially cap a scalar `(vy, vx)` velocity vector (in px/min) to `max_speed_kmh`."""
+    max_km_min = max(0.0, float(max_speed_kmh)) / 60.0
+    spd_km_min = math.hypot(float(vy_px_min) * float(km_per_px_y), float(vx_px_min) * float(km_per_px_x))
+    if spd_km_min > max_km_min and spd_km_min > 1e-9:
+        sc = max_km_min / spd_km_min
+        return float(vy_px_min * sc), float(vx_px_min * sc)
+    return float(vy_px_min), float(vx_px_min)
 
 
 def estimate_radar_motion(
@@ -269,8 +298,11 @@ def estimate_radar_motion(
 
     dy_glob = float(dy_range[iy]) + sub_y
     dx_glob = float(dx_range[ix]) + sub_x
-    vy_glob = dy_glob / dt_f
-    vx_glob = dx_glob / dt_f
+    vy_glob, vx_glob = _cap_velocity_pair(
+        dy_glob / dt_f, dx_glob / dt_f, km_per_px_y, km_per_px_x, max_speed_kmh
+    )
+    dy_glob = vy_glob * dt_f
+    dx_glob = vx_glob * dt_f
 
     # Coarse-tile damped Lucas-Kanade residual refinement on sufficiently large multi-echo grids
     method = "global_phase_corr"
@@ -281,7 +313,9 @@ def estimate_radar_motion(
 
     if h >= 64 and w >= 64 and min(echo_px0, echo_px1) >= 64:
         yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
-        s0_shift, v_shift = _bilinear_sample_with_validity(s0, yy - np.float32(dy_glob), xx - np.float32(dx_glob))
+        s0_shift, v_shift = _bilinear_sample_with_validity(
+            s0, yy - np.float32(dy_glob), xx - np.float32(dx_glob), oob_mode="zero"
+        )
         s0_shift = np.where(v_shift >= 0.5, s0_shift, 0.0)
 
         s0_blur = _box_smooth_2d(s0_shift, radius=2)
@@ -340,15 +374,23 @@ def estimate_radar_motion(
             scale = np.where(spd_km_min > max_km_min, max_km_min / np.maximum(spd_km_min, 1e-6), 1.0).astype(np.float32)
             vy_out = (vy_field * scale).astype(np.float32)
             vx_out = (vx_field * scale).astype(np.float32)
-            tw_sum = float(tile_weights.sum())
-            if tw_sum > 0:
-                mean_vy = float(vy_glob + float(np.sum(dv_y_tiles * tile_weights)) / tw_sum)
-                mean_vx = float(vx_glob + float(np.sum(dv_x_tiles * tile_weights)) / tw_sum)
+            echo_wt = np.where((s0 > 0.0) | (s1 > 0.0), 1.0, 0.0).astype(np.float32)
+            ew_sum = float(echo_wt.sum())
+            if ew_sum > 0.0:
+                raw_mvy = float(np.sum(vy_out * echo_wt) / ew_sum)
+                raw_mvx = float(np.sum(vx_out * echo_wt) / ew_sum)
+            else:
+                raw_mvy = float(np.mean(vy_out))
+                raw_mvx = float(np.mean(vx_out))
+            mean_vy, mean_vx = _cap_velocity_pair(
+                raw_mvy, raw_mvx, km_per_px_y, km_per_px_x, max_speed_kmh
+            )
             method = "hybrid_trec"
 
+    mean_vy, mean_vx = _cap_velocity_pair(mean_vy, mean_vx, km_per_px_y, km_per_px_x, max_speed_kmh)
     u_east_kmh = float(mean_vx * float(km_per_px_x) * 60.0)
     v_north_kmh = float(-mean_vy * float(km_per_px_y) * 60.0)
-    speed_kmh = float(math.hypot(u_east_kmh, v_north_kmh))
+    speed_kmh = min(float(max_speed_kmh), float(math.hypot(u_east_kmh, v_north_kmh)))
     return {
         "vy": vy_out,
         "vx": vx_out,
@@ -400,17 +442,17 @@ def advect_grid(
         vx_arr = np.asarray(vx_px_per_min, dtype=np.float32)
         mid_y = yy - np.float32(0.5 * dt_f) * vy_arr
         mid_x = xx - np.float32(0.5 * dt_f) * vx_arr
-        vy_mid, _ = _bilinear_sample_with_validity(vy_arr, mid_y, mid_x)
-        vx_mid, _ = _bilinear_sample_with_validity(vx_arr, mid_y, mid_x)
+        vy_mid, _ = _bilinear_sample_with_validity(vy_arr, mid_y, mid_x, oob_mode="clamp")
+        vx_mid, _ = _bilinear_sample_with_validity(vx_arr, mid_y, mid_x, oob_mode="clamp")
         dep_y = yy - np.float32(dt_f) * np.nan_to_num(vy_mid, nan=0.0)
         dep_x = xx - np.float32(dt_f) * np.nan_to_num(vx_mid, nan=0.0)
     else:
         dep_y = yy - np.float32(dt_f * float(vy_px_per_min))
         dep_x = xx - np.float32(dt_f * float(vx_px_per_min))
 
-    sampled, vsum = _bilinear_sample_with_validity(a, dep_y, dep_x)
-    # Preserve exact finite pixel domain of `field`: if departure landed in uncovered NaN
-    # while target pixel was covered at t0 (e.g. near a NEXRAD 300 km range ring), fall back to t0 value.
+    sampled, vsum = _bilinear_sample_with_validity(a, dep_y, dep_x, oob_mode="zero")
+    # Preserve exact finite pixel domain of `field`: out-of-domain inflow uses 0.0 clear air
+    # (`vsum >= 0.5`), while internal uncovered NaN holes (e.g. outside NEXRAD 300 km range) fall back to t0.
     merged = np.where(cov, np.where(vsum >= 0.5, sampled, a), np.nan).astype(np.float32)
     if clip_min is not None or clip_max is not None:
         lo = -np.inf if clip_min is None else float(clip_min)

@@ -48,7 +48,7 @@ CKPT = ROOT / "checkpoints"
 CURRENT_PTR = CKPT / "current.json"
 ACTIVE_SUMMARY = CKPT / "active_summary.json"
 BENCHMARK_FILE = CKPT / "benchmark_groups.json"
-LOGS = ROOT / "logs"
+LOGS = cfg.LOGS
 
 NLAT, NLON = cfg.NLAT, cfg.NLON
 LAT0, LON0, STEP = cfg.LAT0, cfg.LON0, cfg.STEP
@@ -1700,7 +1700,12 @@ def evaluate_stage2_model(
             r["csi35"] = csi(yy[eval_mask], pp[eval_mask], 35.0)
             r["csi20"] = csi(yy[eval_mask], pp[eval_mask], 20.0)
             if not bool(eval_mask.all()):
-                unp = reg_metrics(yy, pp)
+                all_t = reg_metrics(yy, pp)
+                r["all_target_n_pixels"] = all_t.pop("n", 0)
+                r["all_target_mae"] = all_t.get("mae")
+                r["all_target_rmse"] = all_t.get("rmse")
+                only_unp = ~eval_mask
+                unp = reg_metrics(yy[only_unp], pp[only_unp])
                 r["unpaired_n_pixels"] = unp.pop("n", 0)
                 r["unpaired_mae"] = unp.get("mae")
                 r["unpaired_rmse"] = unp.get("rmse")
@@ -2167,16 +2172,23 @@ def promote_staged_run(
     s2_legacy = base / "stage2_unet"
     sp = split_info or {}
 
-    # Preserve pre-current.json legacy weights on first bootstrap promotion so rollback never loses them
+    # Preserve pre-current.json legacy weights on first bootstrap promotion so rollback never loses them.
+    # Require an explicit `_backup_complete.json` marker so an interrupted partial copy is retried cleanly.
     legacy_backup_rel: str | None = None
     if prev_run_id is None and not ptr_path.is_file() and (
         (s1_legacy.is_dir() and any(s1_legacy.iterdir())) or (s2_legacy / "best.pt").is_file()
     ):
         backup_dir = base / "legacy_pre_promotion_backup"
-        if not backup_dir.exists():
+        backup_marker = backup_dir / "_backup_complete.json"
+        if backup_marker.is_file() and any(
+            p.is_file() and p.name != "_backup_complete.json" for p in backup_dir.rglob("*")
+        ):
+            legacy_backup_rel = backup_dir.name
+        else:
             backup_errors: list[str] = []
-            copied_count = 0
+            copied_files: list[str] = []
             try:
+                backup_marker.unlink(missing_ok=True)
                 for sub_name, leg_dir in (("stage1_lgbm", s1_legacy), ("stage2_unet", s2_legacy)):
                     if leg_dir.is_dir():
                         src_files = [lf for lf in leg_dir.iterdir() if lf.is_file()]
@@ -2188,19 +2200,29 @@ def promote_staged_run(
                                 if err:
                                     backup_errors.append(f"{sub_name}/{err}")
                                 else:
-                                    copied_count += 1
+                                    copied_files.append(f"{sub_name}/{lf.name}")
                 if (base / "latest_summary.json").is_file():
                     err = _best_effort_atomic_copy(base / "latest_summary.json", backup_dir / "latest_summary.json")
                     if err:
                         backup_errors.append(f"summary/{err}")
                     else:
-                        copied_count += 1
+                        copied_files.append("latest_summary.json")
+                if not backup_errors and copied_files:
+                    atomic_write_json(
+                        backup_marker,
+                        {
+                            "completed_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                            "run_id": run_id,
+                            "files": sorted(copied_files),
+                        },
+                    )
+                    legacy_backup_rel = backup_dir.name
             except OSError as exc:
                 backup_errors.append(str(exc))
-            if not backup_errors and copied_count > 0:
-                legacy_backup_rel = backup_dir.name
-        elif any(p.is_file() for p in backup_dir.rglob("*")):
-            legacy_backup_rel = backup_dir.name
+                try:
+                    backup_marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     ptr = {
         "run_id": run_id,

@@ -169,11 +169,18 @@ def training_running() -> tuple[bool, str]:
     try:
         age_h = (time.time() - LOCK.stat().st_mtime) / 3600
         txt = LOCK.read_text(encoding="ascii", errors="ignore").strip().splitlines()
-        pid = int(txt[0]) if txt and txt[0].strip().isdigit() else None
+        pid = int(txt[0].strip()) if txt and txt[0].strip().isdigit() else None
+        started_unix: int | None = None
+        for ln in txt[1:]:
+            s_ln = ln.strip()
+            if s_ln.startswith("started_unix=") and s_ln.split("=", 1)[1].isdigit():
+                started_unix = int(s_ln.split("=", 1)[1])
+                break
     except OSError:
         return True, "lock present"
     alive = True
     pid_verified = False
+    reused_note = ""
     if pid is not None:
         try:
             import psutil  # optional
@@ -181,9 +188,18 @@ def training_running() -> tuple[bool, str]:
             if not psutil.pid_exists(pid):
                 alive = False
             else:
-                pname = (psutil.Process(pid).name() or "").lower()
+                proc = psutil.Process(pid)
+                pname = (proc.name() or "").lower()
                 if pname and not any(tok in pname for tok in ("python", "pwsh", "powershell")):
                     alive = False
+                elif started_unix is not None:
+                    try:
+                        p_ctime = float(proc.create_time())
+                        if p_ctime > float(started_unix) + 60.0:
+                            alive = False
+                            reused_note = ", pid_reused_newer_process"
+                    except Exception:
+                        pass
         except Exception as exc:
             if exc.__class__.__name__ == "NoSuchProcess":
                 pid_verified = True
@@ -192,7 +208,7 @@ def training_running() -> tuple[bool, str]:
                 pid_verified = False
                 alive = True
     if not alive:
-        return False, f"stale lock ignored (age {age_h:.1f} h, pid {pid}, alive False)"
+        return False, f"stale lock ignored (age {age_h:.1f} h, pid {pid}, alive False{reused_note})"
     if not pid_verified and age_h >= 4:
         return False, f"stale unverified lock ignored (age {age_h:.1f} h, pid {pid})"
     return True, f"train.lock held by PID {pid}, age {age_h * 60:.0f} min"
@@ -416,36 +432,55 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             "site_prate_max_t0": r0_prate_val,
             "resized": resized_stats,
         }
-        r_adv_prev, r_adv_prev_off, adv_dt = adv.select_advection_prev_radar(
-            _get_live_mrms, r0_off, tw.is_site_radar_valid
-        )
-        r_adv_prev_slot = (t0 + dt.timedelta(minutes=int(r_adv_prev_off))) if r_adv_prev_off is not None else None
-        km_y, km_x = tw.radar_km_per_pixel()
-        adv_fc = adv.forecast_advection_from_radar(
-            r0,
-            r_adv_prev,
-            dt_motion_min=adv_dt,
-            lag_min=lag_min or 0,
-            horizons=HORIZONS,
-            site_box_slices=site_box_resized(),
-            km_per_px_y=km_y,
-            km_per_px_x=km_x,
-            refl_max_clip=tw.REFL_MAX_CLIP,
-        )
-        adv_grids = dict(adv_fc.get("grids") or {})
-        rec["advection_as_issued"] = {
-            "available": True,
-            "slot_utc": iso(r0_slot),
-            "prev_slot_utc": iso(r_adv_prev_slot),
-            "lag_min": lag_min,
-            "motion": adv_fc.get("motion"),
-            "site": adv_fc.get("site"),
-            "resized": {
-                f"refl_p{h}": grid_stats(adv_grids[f"refl_p{h}"])
-                for h in HORIZONS
-                if f"refl_p{h}" in adv_grids
-            },
-        }
+        try:
+            r_adv_prev, r_adv_prev_off, adv_dt = adv.select_advection_prev_radar(
+                _get_live_mrms, r0_off, tw.is_site_radar_valid
+            )
+            r_adv_prev_slot = (t0 + dt.timedelta(minutes=int(r_adv_prev_off))) if r_adv_prev_off is not None else None
+            km_y, km_x = tw.radar_km_per_pixel()
+            adv_fc = adv.forecast_advection_from_radar(
+                r0,
+                r_adv_prev,
+                dt_motion_min=adv_dt,
+                lag_min=lag_min or 0,
+                horizons=HORIZONS,
+                site_box_slices=site_box_resized(),
+                km_per_px_y=km_y,
+                km_per_px_x=km_x,
+                refl_max_clip=tw.REFL_MAX_CLIP,
+            )
+            adv_avail = bool(adv_fc.get("available"))
+            adv_grids = dict(adv_fc.get("grids") or {}) if adv_avail else {}
+            rec["advection_as_issued"] = {
+                "available": adv_avail,
+                "slot_utc": iso(r0_slot) if adv_avail else None,
+                "prev_slot_utc": iso(r_adv_prev_slot) if adv_avail else None,
+                "lag_min": lag_min if adv_avail else None,
+                "motion": adv_fc.get("motion"),
+                "site": adv_fc.get("site") if adv_avail else None,
+                "resized": (
+                    {
+                        f"refl_p{h}": grid_stats(adv_grids[f"refl_p{h}"])
+                        for h in HORIZONS
+                        if f"refl_p{h}" in adv_grids
+                    }
+                    if adv_avail
+                    else None
+                ),
+            }
+        except Exception as e:
+            adv_grids = {}
+            anomaly("advection_baseline_error", "warning", {"error": repr(e)}, t0)
+            rec["advection_as_issued"] = {
+                "available": False,
+                "slot_utc": None,
+                "prev_slot_utc": None,
+                "lag_min": None,
+                "motion": None,
+                "site": None,
+                "resized": None,
+                "error": repr(e),
+            }
     else:
         rec["persistence_as_issued"] = {
             "available": False,
@@ -1184,16 +1219,21 @@ def _record_inference_heartbeat_and_maybe_alert(
 
     err_anoms = [a for a in _RUN_ANOMALIES if a.get("severity") == "error" and a.get("kind") != "missed_storm"]
     should_consider = run_status == "failed" or bool(err_anoms)
-    slot_scoped_new = any(a.get("t0_utc") is not None for a in err_anoms)
-    alert_sig = f"{run_status}:{','.join(sorted(status_reasons))}:{','.join(sorted({str(a.get('kind')) for a in err_anoms}))}"
+    curr_kinds = sorted({str(a.get("kind")) for a in err_anoms})
+    alert_sig = f"{run_status}:{','.join(sorted(status_reasons))}:{','.join(curr_kinds)}"
 
     send_now = False
     last_alert_iso = iso(prev_alert_dt) if prev_alert_dt is not None else None
     if should_consider:
+        # Suppress repeat alerts when the same persistent failure signature (including slot-tagged
+        # persistent anomalies like feature_schema_mismatch or model_error) recurs within 6 hours,
+        # while still alerting immediately if run_status, status_reasons, or anomaly kinds change.
         same_persistent_state = (
-            not slot_scoped_new
-            and prev_status == run_status
-            and (prev_sig == alert_sig or (run_status == "failed" and sorted(prev_reasons) == sorted(status_reasons)))
+            prev_status == run_status
+            and (
+                prev_sig == alert_sig
+                or (not curr_kinds and run_status == "failed" and sorted(prev_reasons) == sorted(status_reasons))
+            )
             and prev_alert_dt is not None
             and (ref_now - prev_alert_dt).total_seconds() < ALERT_REPEAT_COOLDOWN_SEC
         )

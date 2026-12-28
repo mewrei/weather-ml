@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'load_env.ps1')
 Import-WeatherMlEnv | Out-Null
 $Root        = Get-WeatherMlRoot
-$LogDir      = Join-Path $Root 'logs'
+$LogDir      = Get-WeatherMlLogDir -Root $Root
 $LogFile     = Join-Path $LogDir 'lock_watchdog.log'
 $LockFile    = Join-Path $Root 'cache\train.lock'
 $RestoreFile = Join-Path $Root 'cache\lmstudio_restore.json'

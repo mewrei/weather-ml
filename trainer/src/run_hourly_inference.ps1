@@ -11,7 +11,7 @@ Import-WeatherMlEnv | Out-Null
 $Root        = Get-WeatherMlRoot
 $Python      = Get-WeatherMlPython -Root $Root
 $Script      = Join-Path $PSScriptRoot 'infer_live.py'
-$LogDir      = Join-Path $Root 'logs'
+$LogDir      = Get-WeatherMlLogDir -Root $Root
 $LogFile     = Join-Path $LogDir 'hourly_infer.log'
 $LockFile    = Join-Path $Root 'cache\train.lock'
 $RestoreFile = Join-Path $Root 'cache\lmstudio_restore.json'

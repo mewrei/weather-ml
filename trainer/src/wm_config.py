@@ -72,6 +72,7 @@ def require_float(name: str) -> float:
 # ---------------------------------------------------------------- paths
 # Working directory for cache/, checkpoints/ and logs/. Defaults to <repo>/trainer.
 ROOT = Path(env("WEATHER_ML_ROOT", str(TRAINER_DIR))).expanduser()
+LOGS = Path(env("WEATHER_ML_LOGS", str(ROOT / "logs"))).expanduser()
 
 _DATA_ROOT = env("WEATHER_ML_DATA_ROOT")
 _DATA_FALLBACK = env("WEATHER_ML_DATA_ROOT_FALLBACK")
