@@ -24,7 +24,7 @@ $LogDir        = Join-Path $Root 'logs'
 $CacheDir      = Join-Path $Root 'cache'
 $LockFile      = Join-Path $CacheDir 'train.lock'
 $RestoreFile   = Join-Path $CacheDir 'lmstudio_restore.json'
-$Lms           = Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe'
+$Lms           = Get-WeatherMlLmsPath
 $FallbackModel = if ($env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL) { $env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL } else { 'google/gemma-4-12b-qat' }
 $Stamp         = Get-Date -Format 'yyyyMMdd_HHmmss'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -63,16 +63,16 @@ $canProceed = $true
 try {
     Log "=== WeatherML daily training start (SmokeTest=$SmokeTest ForcePromote=$ForcePromote NoPromote=$NoPromote ReseedBenchmark=$ReseedBenchmark) ==="
 
-    # ---- lockfile (check PID liveness + process name + 4 h heartbeat)
+    # ---- lockfile (check PID liveness + process name; restore LM Studio before clearing any orphaned lock/manifest)
     $lockState = Get-WeatherMlLockState -LockFile $LockFile -MaxHours 4.0
     if ($lockState.Active) {
         Log "Another training run holds $LockFile (PID $($lockState.OwnerPid), process=$($lockState.ProcessName), age $($lockState.AgeMinutes) min). Exiting."
         $exitCode = 2
         $failureReason = "train.lock already held by PID $($lockState.OwnerPid)"
         $canProceed = $false
-    } elseif ($lockState.Exists) {
-        Log "Removing orphaned lockfile (PID $($lockState.OwnerPid), reason=$($lockState.Reason), age $($lockState.AgeMinutes) min)."
-        Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+    } elseif ($lockState.Exists -or (Test-Path -LiteralPath $RestoreFile)) {
+        Log "Recovering orphaned lockfile / LM Studio state before starting new run (PID $($lockState.OwnerPid), reason=$($lockState.Reason), age $($lockState.AgeMinutes) min)."
+        Repair-WeatherMlOrphanedLock -Root $Root -LogFn ${function:Log} -MaxHours 4.0 | Out-Null
     }
 
     if ($canProceed -and -not (Test-Path -LiteralPath $Python)) {

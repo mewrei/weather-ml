@@ -80,8 +80,13 @@ function Invoke-WeatherMlNotify {
     }
 }
 
+function Get-WeatherMlLmsPath {
+    if ($env:WEATHER_ML_LMS_BIN) { return $env:WEATHER_ML_LMS_BIN }
+    return (Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe')
+}
+
 function Get-WeatherMlLoadedLmsModels([string]$LmsPath = '') {
-    if (-not $LmsPath) { $LmsPath = Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe' }
+    if (-not $LmsPath) { $LmsPath = Get-WeatherMlLmsPath }
     if (-not (Test-Path -LiteralPath $LmsPath)) { return @() }
     try {
         $raw = (& $LmsPath ps --json 2>$null) -join [Environment]::NewLine
@@ -114,9 +119,11 @@ function Get-WeatherMlLockState([string]$LockFile, [double]$MaxHours = 4.0) {
     if ($null -ne $rawPid) { $rawPid = "$rawPid".Trim() }
     $ownerPid = $null
     $alive = $false
+    $pidParsed = $false
     $procName = $null
     $reason = 'invalid_pid'
     if ($rawPid -match '^\d+$') {
+        $pidParsed = $true
         $ownerPid = [int]$rawPid
         $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
         if ($proc) {
@@ -130,11 +137,17 @@ function Get-WeatherMlLockState([string]$LockFile, [double]$MaxHours = 4.0) {
             $reason = 'owner_pid_dead'
         }
     }
-    $active = $alive -and ($age.TotalHours -lt $MaxHours)
-    if ($active) {
-        $reason = 'active'
-    } elseif ($alive -and $age.TotalHours -ge $MaxHours) {
-        $reason = 'stale_heartbeat'
+    # Never treat a verified live training process as orphaned even if a large retrain runs > $MaxHours.
+    # Only fall back to $MaxHours age expiry when the lock file lacks a parseable PID.
+    if ($alive) {
+        $active = $true
+        $reason = if ($age.TotalHours -ge $MaxHours) { 'active_long_running' } else { 'active' }
+    } elseif (-not $pidParsed -and ($age.TotalHours -lt $MaxHours)) {
+        $active = $true
+        $reason = 'unverified_pid_fresh'
+    } else {
+        $active = $false
+        if (-not $pidParsed) { $reason = 'invalid_pid_stale' }
     }
     return [pscustomobject]@{
         Exists      = $true
@@ -158,7 +171,7 @@ function Repair-WeatherMlOrphanedLock {
     if (-not $Root) { $Root = Get-WeatherMlRoot }
     $lockFile = Join-Path $Root 'cache\train.lock'
     $restoreFile = Join-Path $Root 'cache\lmstudio_restore.json'
-    $lms = Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe'
+    $lms = Get-WeatherMlLmsPath
     $fallbackModel = if ($env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL) { $env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL } else { 'google/gemma-4-12b-qat' }
 
     $writeMsg = {
