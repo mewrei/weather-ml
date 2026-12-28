@@ -1,5 +1,5 @@
 <#
-  Hourly live weather-ML inference wrapper for the GPU host.
+  10-minute live weather-ML inference wrapper for the GPU host (script name retained for in-place task re-registration).
   Runs infer_live.py on CPU (LM Studio / GPU untouched), logs unbuffered output to logs\hourly_infer.log.
   If train.lock is orphaned (owner PID dead or heartbeat >= 4 h old), recovers LM Studio and removes the
   orphaned lock immediately instead of skipping inference for up to 4 hours.

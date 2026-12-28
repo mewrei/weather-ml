@@ -1,25 +1,31 @@
 #!/usr/bin/env python
-r"""Hourly live inference + retrospective scoring for the weather-ML models on the GPU host.
+r"""10-minute live inference + retrospective verification for the weather-ML models on the GPU host.
 
 Runs entirely on CPU (CUDA is hidden before torch is imported) so LM Studio keeps the RTX 3080.
 
 Each run:
-  1. Forecast: latest live GOES-19 4-frame sequence (t-30,-20,-10,t0) + surface obs ->
-     Stage 1 LightGBM (site max refl / precip rate at +30/+60 + exceedance probabilities)
-     and Stage 2 U-Net (+30/+60 reflectivity maps, +30 precip map). Appended to
-     logs\inference_forecasts.jsonl once per unique t0 slot; predicted grids cached in
-     cache\live_preds\.
-  2. Score: for every forecast whose t0+30 / t0+60 MRMS frame now exists, append scores
-     (model vs actual vs persistence) to logs\inference_scores.jsonl, keyed by (t0, horizon).
+  1. Forecast: newest live GOES-19 4-frame sequence (t-30,-20,-10,t0) as 'realtime' plus bounded
+     catch-up of any missed recent 10-minute slots as 'catchup' -> Stage 1 LightGBM (site max
+     refl / precip rate at +30/+60 + exceedance probabilities) and Stage 2 U-Net (+30/+60
+     reflectivity maps, +30 precip map), recording issue_delay_min and effective_lead_min.
+     Appended to logs\inference_forecasts.jsonl once per unique t0 slot; predicted grids cached
+     in cache\live_preds\.
+  2. Score: for every forecast whose t0+30 / t0+60 MRMS frame now exists with valid coverage,
+     append paired scores (model vs actual vs persistence_as_issued vs advection_as_issued,
+     plus grid contingency counts and multi-scale Fractions Skill Score) to
+     logs\inference_scores.jsonl, keyed by (t0, horizon).
   3. Anomalies -> logs\inference_anomalies.jsonl (deduplicated).
-  4. Rollup -> logs\inference_latest_rollup.json (overall and wet-only >=20 dBZ aggregates).
+  4. Rollup -> logs\inference_latest_rollup.json (target-time-windowed 24h, all-time, and
+     per-model_version aggregates with live CSI/POD/FAR, multi-scale FSS, Brier skill vs
+     climatology/persistence/advection, min_n_paired skill suppression, and day-block
+     bootstrap 95% confidence intervals).
 
 Active checkpoints are resolved from checkpoints\current.json (falling back to legacy
 checkpoints\stage1_lgbm and checkpoints\stage2_unet\best.pt). Feature construction,
 schema checks, Stage 1 prediction, radar caching, site box and the U-Net architecture
 are imported directly from train_weather.py so inference cannot drift from training.
 
-Usage: python infer_live.py [--backfill-score-recent] [--force]
+Usage: python infer_live.py [--backfill-score-recent] [--catchup-minutes N] [--max-catchup-slots K] [--force]
 """
 from __future__ import annotations
 
@@ -64,6 +70,15 @@ STALE_MRMS_MIN = 35
 UNSCORED_GRACE_MIN = 90
 LARGE_ERR_DBZ = 15.0
 PRED_KEEP_H = 48
+CATCHUP_WINDOW_MIN = 180
+MAX_CATCHUP_SLOTS_PER_RUN = 12
+MIN_N_PAIRED_FOR_SKILL = 10
+MIN_BOOTSTRAP_DAY_BLOCKS = 3
+BOOTSTRAP_SAMPLES = 500
+BOOTSTRAP_SEED = 20261228
+FSS_THRESHOLDS_DBZ = (20, 35)
+FSS_SCALES_KM = (4, 20, 50)
+MAX_MODEL_VERSIONS_IN_ROLLUP = 8
 
 _RUN_ANOMALIES: list[dict] = []
 
@@ -386,16 +401,78 @@ def build_stage1_row(
     )
 
 
-def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> dict | None:
+def select_forecast_targets(
+    goes: dict[dt.datetime, Path],
+    existing_t0_isos: set[str],
+    now: dt.datetime,
+    *,
+    catchup_window_min: int = CATCHUP_WINDOW_MIN,
+    max_catchup_slots: int = MAX_CATCHUP_SLOTS_PER_RUN,
+    cold_start_catchup_min: int | None = None,
+) -> list[tuple[dt.datetime, str]]:
+    """Select newest slot ('realtime' when within STALE_GOES_MIN, else 'catchup') plus bounded missed 10-min slots."""
+    if not goes:
+        return []
+    latest_goes = max(goes)
+    latest_reason = (
+        "realtime"
+        if (now - latest_goes) <= dt.timedelta(minutes=STALE_GOES_MIN)
+        else "catchup"
+    )
+    targets: list[tuple[dt.datetime, str]] = [(latest_goes, latest_reason)]
+
+    parsed_existing = [parse_iso(ts) for ts in existing_t0_isos if ts]
+    valid_existing = [t for t in parsed_existing if t is not None and t < latest_goes]
+    win_td = dt.timedelta(minutes=max(0, int(catchup_window_min)))
+    window_floor = latest_goes - win_td
+    recency_floor = now - win_td
+    floor_dt: dt.datetime | None = None
+    if valid_existing:
+        last_t0 = max(valid_existing)
+        if (latest_goes - last_t0) <= win_td and (now - latest_goes) <= win_td:
+            floor_dt = max(last_t0, window_floor, recency_floor)
+        elif (now - latest_goes) <= win_td:
+            floor_dt = max(window_floor, recency_floor)
+    elif cold_start_catchup_min is not None and cold_start_catchup_min > 0:
+        floor_dt = latest_goes - dt.timedelta(minutes=int(cold_start_catchup_min))
+
+    if floor_dt is not None and max_catchup_slots > 0:
+        missed = sorted(
+            s
+            for s in goes
+            if floor_dt < s < latest_goes
+            and iso(s) not in existing_t0_isos
+            and all((s + dt.timedelta(minutes=o)) in goes for o in HIST_OFFSETS)
+        )
+        for s in missed[-int(max_catchup_slots):]:
+            targets.append((s, "catchup"))
+    return targets
+
+
+def forecast_slot(
+    t0,
+    goes,
+    mrms,
+    surf,
+    local,
+    models: Models,
+    reason: str,
+    *,
+    issued_now: dt.datetime | None = None,
+) -> dict | None:
     seq = {o: t0 + dt.timedelta(minutes=o) for o in HIST_OFFSETS}
     missing = [iso(s) for s in seq.values() if s not in goes]
     if missing:
         anomaly("missing_goes_sequence", "warning", {"missing_slots": missing, "reason": reason}, t0)
         return None
+    created_dt = issued_now or utcnow()
+    issue_delay_min = round((created_dt - t0).total_seconds() / 60.0, 2)
     rec: dict = {
-        "created_utc": iso(utcnow()),
+        "created_utc": iso(created_dt),
         "t0_utc": iso(t0),
         "reason": reason,
+        "issue_delay_min": issue_delay_min,
+        "effective_lead_min": {str(h): round(float(h) - issue_delay_min, 2) for h in HORIZONS},
         "goes_slots": {str(o): iso(s) for o, s in seq.items()},
         "goes_files": {str(o): goes[s].name for o, s in seq.items()},
         "model": models.meta,
@@ -692,12 +769,130 @@ def err_block(pred, actual, persist, advect=None):
     return out
 
 
-def grid_err(pred, actual):
+def _integral_box_sum_2d(arr_f64: np.ndarray, half_w: int) -> np.ndarray:
+    """Exact 2D clamped neighborhood box sum via summed-area table in O(H*W) independent of window size."""
+    h, w = arr_f64.shape
+    if half_w <= 0:
+        return arr_f64.copy()
+    sat = np.pad(arr_f64, ((1, 0), (1, 0)), mode="constant", constant_values=0.0).cumsum(axis=0).cumsum(axis=1)
+    rr = np.arange(h)
+    cc = np.arange(w)
+    r0 = np.maximum(0, rr - half_w)[:, None]
+    r1 = np.minimum(h, rr + half_w + 1)[:, None]
+    c0 = np.maximum(0, cc - half_w)[None, :]
+    c1 = np.minimum(w, cc + half_w + 1)[None, :]
+    return sat[r1, c1] - sat[r0, c1] - sat[r1, c0] + sat[r0, c0]
+
+
+def _contingency_from_counts(hits: int, misses: int, false_alarms: int) -> dict:
+    denom = hits + misses + false_alarms
+    return {
+        "hits": int(hits),
+        "misses": int(misses),
+        "false_alarms": int(false_alarms),
+        "csi": float(hits / denom) if denom > 0 else None,
+        "pod": float(hits / (hits + misses)) if (hits + misses) > 0 else None,
+        "far": float(false_alarms / (hits + false_alarms)) if (hits + false_alarms) > 0 else None,
+    }
+
+
+def compute_grid_contingency(
+    pred: np.ndarray,
+    actual: np.ndarray,
+    *,
+    thresholds: tuple[int | float, ...] = FSS_THRESHOLDS_DBZ,
+) -> dict[str, dict]:
+    """Pixel-level contingency counts and CSI/POD/FAR over the common finite pixel domain."""
+    ok = np.isfinite(pred) & np.isfinite(actual)
+    n_pix = int(ok.sum())
+    if n_pix == 0:
+        return {}
+    pv = pred[ok]
+    av = actual[ok]
+    out: dict[str, dict] = {}
+    for thr in thresholds:
+        tf = float(thr)
+        po = pv >= tf
+        ao = av >= tf
+        hits = int(np.sum(po & ao))
+        misses = int(np.sum((~po) & ao))
+        fa = int(np.sum(po & (~ao)))
+        out[f"thr_{int(round(tf))}"] = {
+            "threshold_dbz": tf,
+            "n_pixels": n_pix,
+            **_contingency_from_counts(hits, misses, fa),
+        }
+    return out
+
+
+def compute_fss_multi_scale(
+    pred: np.ndarray,
+    actual: np.ndarray,
+    *,
+    thresholds: tuple[int | float, ...] = FSS_THRESHOLDS_DBZ,
+    scales_km: tuple[int | float, ...] = FSS_SCALES_KM,
+    km_per_px: float | None = None,
+) -> dict[str, dict[str, dict]]:
+    """Multi-scale Fractions Skill Score (Roberts & Lean 2008) over finite coverage using 2D integral images."""
+    if pred.ndim != 2 or actual.ndim != 2 or pred.shape != actual.shape:
+        return {}
+    ok = np.isfinite(pred) & np.isfinite(actual)
+    n_pix = int(ok.sum())
+    if n_pix == 0:
+        return {}
+    if km_per_px is None:
+        ky, kx = adv.grid_km_per_pixel(
+            pred.shape[0], pred.shape[1],
+            tw.cfg.LAT_MIN, tw.cfg.LAT_MAX, tw.cfg.LON_MIN, tw.cfg.LON_MAX, tw.SITE_LAT,
+        )
+        mean_km = max(0.25, 0.5 * (float(ky) + float(kx)))
+    else:
+        mean_km = max(0.25, float(km_per_px))
+
+    val_f64 = ok.astype(np.float64)
+    # Precompute valid-pixel denominator per neighborhood radius once across thresholds
+    scale_specs: list[tuple[str, int, int, np.ndarray]] = []
+    for skm in scales_km:
+        raw_w = max(1, int(round(float(skm) / mean_km)))
+        w_px = raw_w if (raw_w % 2 == 1) else (raw_w + 1)
+        half_w = w_px // 2
+        v_sum = np.maximum(_integral_box_sum_2d(val_f64, half_w), 1.0)
+        scale_specs.append((f"scale_{int(round(float(skm)))}km", w_px, half_w, v_sum))
+
+    out: dict[str, dict[str, dict]] = {}
+    for thr in thresholds:
+        tf = float(thr)
+        ind_f = ((pred >= tf) & ok).astype(np.float64)
+        ind_o = ((actual >= tf) & ok).astype(np.float64)
+        t_dict: dict[str, dict] = {}
+        for skey, w_px, half_w, v_sum in scale_specs:
+            ff = (_integral_box_sum_2d(ind_f, half_w) / v_sum)[ok]
+            fo = (_integral_box_sum_2d(ind_o, half_w) / v_sum)[ok]
+            mse = float(np.mean((ff - fo) ** 2))
+            mse_ref = float(np.mean(ff ** 2 + fo ** 2))
+            t_dict[skey] = {
+                "window_px": int(w_px),
+                "n_pixels": n_pix,
+                "mse": mse,
+                "mse_ref": mse_ref,
+                "fss": float(1.0 - mse / mse_ref) if mse_ref > 0.0 else None,
+            }
+        out[f"thr_{int(round(tf))}"] = t_dict
+    return out
+
+
+def grid_err(pred, actual, *, include_spatial_skill: bool = True):
+    if pred is None or actual is None:
+        return {"mae": None, "rmse": None, "n_pixels": 0}
     ok = np.isfinite(pred) & np.isfinite(actual)
     if not ok.any():
         return {"mae": None, "rmse": None, "n_pixels": 0}
     e = pred[ok] - actual[ok]
-    return {"mae": float(np.mean(np.abs(e))), "rmse": float(np.sqrt(np.mean(e ** 2))), "n_pixels": int(ok.sum())}
+    res: dict = {"mae": float(np.mean(np.abs(e))), "rmse": float(np.sqrt(np.mean(e ** 2))), "n_pixels": int(ok.sum())}
+    if include_spatial_skill and pred.ndim == 2 and actual.ndim == 2:
+        res["contingency"] = compute_grid_contingency(pred, actual)
+        res["fss"] = compute_fss_multi_scale(pred, actual)
+    return res
 
 
 def _resolve_issued_persistence(fc: dict) -> dict:
@@ -769,6 +964,7 @@ def score_pending(mrms) -> list[dict]:
         t0 = parse_iso(fc.get("t0_utc"))
         if t0 is None:
             continue
+        created_dt = parse_iso(fc.get("created_utc"))
         issued_p = _resolve_issued_persistence(fc)
         issued_adv = _resolve_issued_advection(fc)
         for h in HORIZONS:
@@ -822,12 +1018,25 @@ def score_pending(mrms) -> list[dict]:
                 if (r_true_t0 is not None and tw.is_site_radar_valid(r_true_t0))
                 else None
             )
+            issue_delay_min = (
+                round((created_dt - t0).total_seconds() / 60.0, 2)
+                if created_dt is not None
+                else fc.get("issue_delay_min")
+            )
+            eff_lead_min = (
+                round((target - created_dt).total_seconds() / 60.0, 2)
+                if created_dt is not None
+                else ((fc.get("effective_lead_min") or {}).get(str(h)) if isinstance(fc.get("effective_lead_min"), dict) else None)
+            )
 
             srec = {
                 "scored_utc": iso(now),
+                "created_utc": fc.get("created_utc"),
                 "t0_utc": fc["t0_utc"],
                 "horizon_min": h,
                 "target_utc": iso(target),
+                "issue_delay_min": issue_delay_min,
+                "effective_lead_min": eff_lead_min,
                 "model_version": (fc.get("model") or {}).get("model_version"),
                 "forecast_reason": fc.get("reason"),
                 "actual_site_refl_max": actual,
@@ -930,7 +1139,7 @@ def score_pending(mrms) -> list[dict]:
                             blk["full_grid_persistence"] = grid_err(ppersist, eval_act_g) if ppersist is not None else None
                             blk["full_grid_advection"] = grid_err(padv, eval_act_g) if padv is not None else None
                             # site-box pixels only
-                            blk["site_box_grid"] = grid_err(pg[rs, cs], act_box)
+                            blk["site_box_grid"] = grid_err(pg[rs, cs], act_box, include_spatial_skill=False)
                             srec["stage2_refl"] = blk
                 except Exception as e:
                     srec["stage2_error"] = repr(e)
@@ -967,14 +1176,175 @@ def fmt(v):
 
 
 # ------------------------------------------------------------------ rollup
-def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
-    """Aggregate errors with strictly paired model-vs-persistence and model-vs-advection skill."""
+def _score_target_dt(r: dict) -> dt.datetime | None:
+    """Resolve target valid timestamp (target_utc, else t0_utc + horizon_min, else scored_utc fallback)."""
+    td = parse_iso(r.get("target_utc"))
+    if td is not None:
+        return td
+    t0 = parse_iso(r.get("t0_utc"))
+    h = r.get("horizon_min")
+    if t0 is not None and h is not None:
+        try:
+            return t0 + dt.timedelta(minutes=int(h))
+        except Exception:
+            pass
+    return parse_iso(r.get("scored_utc"))
+
+
+def _day_block_key(r: dict) -> str:
+    td = _score_target_dt(r)
+    return f"{td:%Y-%m-%d}" if td is not None else "unknown"
+
+
+def _canonical_reason(reason: str | None) -> str:
+    if reason in ("realtime", "latest"):
+        return "realtime"
+    if reason in ("catchup", "backfill_recent"):
+        return "catchup"
+    return str(reason or "unknown")
+
+
+def _day_block_bootstrap_error_ci(
+    days: list[str],
+    err_m: list[float],
+    err_ref: list[float],
+    *,
+    min_n_paired: int = MIN_N_PAIRED_FOR_SKILL,
+    min_day_blocks: int = MIN_BOOTSTRAP_DAY_BLOCKS,
+    n_boot: int = BOOTSTRAP_SAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict:
+    """Day-block bootstrap 95% CIs for paired MAE/RMSE differences and skill scores (autocorrelation-safe)."""
+    uniq_days = sorted({d for d in days if d and d != "unknown"})
+    n_p = len(err_m)
+    req_n = max(1, int(min_n_paired))
+    if len(uniq_days) < min_day_blocks or n_p < req_n:
+        return {
+            "available": False,
+            "n_day_blocks": len(uniq_days),
+            "n_paired": n_p,
+            "suppressed_reason": f"requires >={min_day_blocks} UTC day blocks and >={req_n} paired samples",
+        }
+    day_idx = {d: i for i, d in enumerate(uniq_days)}
+    d_cnt = np.zeros(len(uniq_days), dtype=np.float64)
+    d_abs_m = np.zeros(len(uniq_days), dtype=np.float64)
+    d_sq_m = np.zeros(len(uniq_days), dtype=np.float64)
+    d_abs_r = np.zeros(len(uniq_days), dtype=np.float64)
+    d_sq_r = np.zeros(len(uniq_days), dtype=np.float64)
+    for d, em, er in zip(days, err_m, err_ref):
+        if d not in day_idx:
+            continue
+        i = day_idx[d]
+        am, ar = abs(float(em)), abs(float(er))
+        d_cnt[i] += 1.0
+        d_abs_m[i] += am
+        d_sq_m[i] += am * am
+        d_abs_r[i] += ar
+        d_sq_r[i] += ar * ar
+
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, len(uniq_days), size=(int(n_boot), len(uniq_days)))
+    n_b = np.maximum(d_cnt[picks].sum(axis=1), 1.0)
+    mae_m = d_abs_m[picks].sum(axis=1) / n_b
+    rmse_m = np.sqrt(d_sq_m[picks].sum(axis=1) / n_b)
+    mae_r = d_abs_r[picks].sum(axis=1) / n_b
+    rmse_r = np.sqrt(d_sq_r[picks].sum(axis=1) / n_b)
+
+    out: dict = {
+        "available": True,
+        "n_day_blocks": len(uniq_days),
+        "n_paired": n_p,
+        "n_boot": int(n_boot),
+        "mae_diff_ci95": [float(np.percentile(mae_m - mae_r, 2.5)), float(np.percentile(mae_m - mae_r, 97.5))],
+        "rmse_diff_ci95": [float(np.percentile(rmse_m - rmse_r, 2.5)), float(np.percentile(rmse_m - rmse_r, 97.5))],
+    }
+    ok_mae = mae_r > 1e-12
+    if int(ok_mae.sum()) >= max(20, int(0.5 * n_boot)):
+        sk_mae = 1.0 - mae_m[ok_mae] / mae_r[ok_mae]
+        out["mae_skill_ci95"] = [float(np.percentile(sk_mae, 2.5)), float(np.percentile(sk_mae, 97.5))]
+    else:
+        out["mae_skill_ci95"] = None
+    ok_rmse = rmse_r > 1e-12
+    if int(ok_rmse.sum()) >= max(20, int(0.5 * n_boot)):
+        sk_rmse = 1.0 - rmse_m[ok_rmse] / rmse_r[ok_rmse]
+        out["rmse_skill_ci95"] = [float(np.percentile(sk_rmse, 2.5)), float(np.percentile(sk_rmse, 97.5))]
+    else:
+        out["rmse_skill_ci95"] = None
+    return out
+
+
+def _day_block_bootstrap_brier_ci(
+    days: list[str],
+    brier_m: list[float],
+    brier_ref: list[float],
+    *,
+    min_n_paired: int = MIN_N_PAIRED_FOR_SKILL,
+    min_day_blocks: int = MIN_BOOTSTRAP_DAY_BLOCKS,
+    n_boot: int = BOOTSTRAP_SAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict:
+    """Day-block bootstrap 95% CI for paired Brier difference and Brier Skill Score."""
+    uniq_days = sorted({d for d in days if d and d != "unknown"})
+    n_p = len(brier_m)
+    req_n = max(1, int(min_n_paired))
+    if len(uniq_days) < min_day_blocks or n_p < req_n:
+        return {
+            "available": False,
+            "n_day_blocks": len(uniq_days),
+            "n_paired": n_p,
+            "suppressed_reason": f"requires >={min_day_blocks} UTC day blocks and >={req_n} paired samples",
+        }
+    day_idx = {d: i for i, d in enumerate(uniq_days)}
+    d_cnt = np.zeros(len(uniq_days), dtype=np.float64)
+    d_bm = np.zeros(len(uniq_days), dtype=np.float64)
+    d_br = np.zeros(len(uniq_days), dtype=np.float64)
+    for d, bm, br in zip(days, brier_m, brier_ref):
+        if d not in day_idx:
+            continue
+        i = day_idx[d]
+        d_cnt[i] += 1.0
+        d_bm[i] += float(bm)
+        d_br[i] += float(br)
+
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, len(uniq_days), size=(int(n_boot), len(uniq_days)))
+    n_b = np.maximum(d_cnt[picks].sum(axis=1), 1.0)
+    bm_b = d_bm[picks].sum(axis=1) / n_b
+    br_b = d_br[picks].sum(axis=1) / n_b
+    out: dict = {
+        "available": True,
+        "n_day_blocks": len(uniq_days),
+        "n_paired": n_p,
+        "n_boot": int(n_boot),
+        "brier_diff_ci95": [float(np.percentile(bm_b - br_b, 2.5)), float(np.percentile(bm_b - br_b, 97.5))],
+    }
+    ok_r = br_b > 1e-12
+    if int(ok_r.sum()) >= max(20, int(0.5 * n_boot)):
+        bss = 1.0 - bm_b[ok_r] / br_b[ok_r]
+        out["brier_skill_ci95"] = [float(np.percentile(bss, 2.5)), float(np.percentile(bss, 97.5))]
+    else:
+        out["brier_skill_ci95"] = None
+    return out
+
+
+def _agg(
+    rows,
+    get_pred_err,
+    get_pers_err,
+    get_adv_err=None,
+    *,
+    min_n_paired: int = 0,
+    include_bootstrap: bool = False,
+) -> dict:
+    """Aggregate errors with strictly paired skill, min_n_paired suppression, and optional day-block bootstrap CIs."""
     pe_all: list[float] = []
     pp_all: list[float] = []
     pa_all: list[float] = []
     paired_pe: list[float] = []
     paired_pp: list[float] = []
+    paired_mp_days: list[str] = []
     paired_ma: list[tuple[float, float]] = []
+    paired_ma_days: list[str] = []
     paired_ap: list[tuple[float, float]] = []
     for r in rows:
         ve = get_pred_err(r)
@@ -983,6 +1353,7 @@ def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
         e_ok = ve is not None and math.isfinite(float(ve))
         p_ok = vp is not None and math.isfinite(float(vp))
         a_ok = va is not None and math.isfinite(float(va))
+        dkey = _day_block_key(r) if include_bootstrap and isinstance(r, dict) else "unknown"
         if e_ok:
             pe_all.append(float(ve))
         if p_ok:
@@ -992,8 +1363,10 @@ def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
         if e_ok and p_ok:
             paired_pe.append(float(ve))
             paired_pp.append(float(vp))
+            paired_mp_days.append(dkey)
         if e_ok and a_ok:
             paired_ma.append((float(ve), float(va)))
+            paired_ma_days.append(dkey)
         if a_ok and p_ok:
             paired_ap.append((float(va), float(vp)))
 
@@ -1008,10 +1381,22 @@ def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
         out["rmse"] = float(np.sqrt(np.mean(np.square(paired_pe))))
         out["persistence_mae"] = float(np.mean(paired_pp))
         out["persistence_rmse"] = float(np.sqrt(np.mean(np.square(paired_pp))))
-        if out["persistence_mae"] > 0:
-            out["mae_skill_vs_persistence"] = 1.0 - out["mae"] / out["persistence_mae"]
-        if out["persistence_rmse"] > 0:
-            out["rmse_skill_vs_persistence"] = 1.0 - out["rmse"] / out["persistence_rmse"]
+        if len(paired_pe) < int(min_n_paired):
+            out["mae_skill_vs_persistence"] = None
+            out["rmse_skill_vs_persistence"] = None
+            out["skill_suppressed_min_n"] = int(min_n_paired)
+        else:
+            if out["persistence_mae"] > 0:
+                out["mae_skill_vs_persistence"] = 1.0 - out["mae"] / out["persistence_mae"]
+            if out["persistence_rmse"] > 0:
+                out["rmse_skill_vs_persistence"] = 1.0 - out["rmse"] / out["persistence_rmse"]
+        if include_bootstrap:
+            out["bootstrap_vs_persistence"] = _day_block_bootstrap_error_ci(
+                paired_mp_days,
+                paired_pe,
+                paired_pp,
+                min_n_paired=max(int(min_n_paired), MIN_N_PAIRED_FOR_SKILL),
+            )
     if get_adv_err is not None:
         out["advection_n"] = len(pa_all)
         out["n_paired_advection"] = len(paired_ma)
@@ -1027,10 +1412,22 @@ def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
             if len(paired_ma) != len(paired_pe):
                 out["model_mae_on_advection_paired"] = mod_adv_mae
                 out["model_rmse_on_advection_paired"] = mod_adv_rmse
-            if adv_mae > 0:
-                out["mae_skill_vs_advection"] = 1.0 - mod_adv_mae / adv_mae
-            if adv_rmse > 0:
-                out["rmse_skill_vs_advection"] = 1.0 - mod_adv_rmse / adv_rmse
+            if len(paired_ma) < int(min_n_paired):
+                out["mae_skill_vs_advection"] = None
+                out["rmse_skill_vs_advection"] = None
+                out["advection_skill_suppressed_min_n"] = int(min_n_paired)
+            else:
+                if adv_mae > 0:
+                    out["mae_skill_vs_advection"] = 1.0 - mod_adv_mae / adv_mae
+                if adv_rmse > 0:
+                    out["rmse_skill_vs_advection"] = 1.0 - mod_adv_rmse / adv_rmse
+            if include_bootstrap:
+                out["bootstrap_vs_advection"] = _day_block_bootstrap_error_ci(
+                    paired_ma_days,
+                    [x[0] for x in paired_ma],
+                    [x[1] for x in paired_ma],
+                    min_n_paired=max(int(min_n_paired), MIN_N_PAIRED_FOR_SKILL),
+                )
         if paired_ap:
             a_on_p = np.asarray([x[0] for x in paired_ap], dtype=float)
             p_on_a = np.asarray([x[1] for x in paired_ap], dtype=float)
@@ -1038,10 +1435,14 @@ def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
             ap_pers_mae = float(np.mean(p_on_a))
             ap_adv_rmse = float(np.sqrt(np.mean(np.square(a_on_p))))
             ap_pers_rmse = float(np.sqrt(np.mean(np.square(p_on_a))))
-            if ap_pers_mae > 0:
-                out["advection_mae_skill_vs_persistence"] = 1.0 - ap_adv_mae / ap_pers_mae
-            if ap_pers_rmse > 0:
-                out["advection_rmse_skill_vs_persistence"] = 1.0 - ap_adv_rmse / ap_pers_rmse
+            if len(paired_ap) < int(min_n_paired):
+                out["advection_mae_skill_vs_persistence"] = None
+                out["advection_rmse_skill_vs_persistence"] = None
+            else:
+                if ap_pers_mae > 0:
+                    out["advection_mae_skill_vs_persistence"] = 1.0 - ap_adv_mae / ap_pers_mae
+                if ap_pers_rmse > 0:
+                    out["advection_rmse_skill_vs_persistence"] = 1.0 - ap_adv_rmse / ap_pers_rmse
     if pe_all:
         out["unpaired_model_mae"] = float(np.mean(pe_all))
         out["unpaired_model_rmse"] = float(np.sqrt(np.mean(np.square(pe_all))))
@@ -1051,29 +1452,36 @@ def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
     return out
 
 
-def _agg_prob(rows: list[dict], prob_key: str) -> dict:
-    """Aggregate Brier score with strictly paired persistence, advection, and climatology baselines."""
-    all_recs = [(r.get("stage1_prob") or {}).get(prob_key) for r in rows]
-    model_recs = [
-        x for x in all_recs
-        if isinstance(x, dict) and x.get("brier") is not None and math.isfinite(float(x["brier"]))
-    ]
-    paired_recs = [
-        x for x in model_recs
+def _agg_prob(
+    rows: list[dict],
+    prob_key: str,
+    *,
+    min_n_paired: int = 0,
+    include_bootstrap: bool = False,
+) -> dict:
+    """Aggregate Brier score with strictly paired persistence, advection, and climatology skill + day-block CIs."""
+    model_pairs: list[tuple[dict, str]] = []
+    for r in rows:
+        x = (r.get("stage1_prob") or {}).get(prob_key) if isinstance(r, dict) else None
+        if isinstance(x, dict) and x.get("brier") is not None and math.isfinite(float(x["brier"])):
+            model_pairs.append((x, _day_block_key(r) if include_bootstrap else "unknown"))
+    paired_pairs = [
+        (x, d) for x, d in model_pairs
         if x.get("persist_brier") is not None and math.isfinite(float(x["persist_brier"]))
     ]
-    adv_paired_recs = [
-        x for x in model_recs
+    adv_paired_pairs = [
+        (x, d) for x, d in model_pairs
         if x.get("advect_brier") is not None and math.isfinite(float(x["advect_brier"]))
     ]
     out: dict = {
-        "n": len(paired_recs),
-        "n_paired": len(paired_recs),
-        "model_n": len(model_recs),
+        "n": len(paired_pairs),
+        "n_paired": len(paired_pairs),
+        "model_n": len(model_pairs),
     }
-    if not model_recs:
+    if not model_pairs:
         return out
-    use_recs = paired_recs if paired_recs else model_recs
+    use_pairs = paired_pairs if paired_pairs else model_pairs
+    use_recs = [x for x, _d in use_pairs]
     out["brier"] = float(np.mean([float(x["brier"]) for x in use_recs]))
     probs = [float(x["prob"]) for x in use_recs if x.get("prob") is not None and math.isfinite(float(x["prob"]))]
     if probs:
@@ -1081,20 +1489,219 @@ def _agg_prob(rows: list[dict], prob_key: str) -> dict:
     obs = [1.0 if x.get("actual_exceeded") else 0.0 for x in use_recs]
     p_bar = float(np.mean(obs))
     out["observed_freq"] = p_bar
-    out["climatology_brier"] = float(p_bar * (1.0 - p_bar))
-    if paired_recs:
-        out["persistence_brier"] = float(np.mean([float(x["persist_brier"]) for x in paired_recs]))
-        if out["persistence_brier"] > 0:
+    clim_brier = float(p_bar * (1.0 - p_bar))
+    out["climatology_brier"] = clim_brier
+    if len(use_recs) < int(min_n_paired):
+        out["brier_skill_vs_climatology"] = None
+        out["skill_suppressed_min_n"] = int(min_n_paired)
+    elif clim_brier > 0:
+        out["brier_skill_vs_climatology"] = 1.0 - out["brier"] / clim_brier
+
+    if paired_pairs:
+        p_recs = [x for x, _d in paired_pairs]
+        p_days = [d for _x, d in paired_pairs]
+        out["persistence_brier"] = float(np.mean([float(x["persist_brier"]) for x in p_recs]))
+        if len(p_recs) < int(min_n_paired):
+            out["brier_skill_vs_persistence"] = None
+            out["skill_suppressed_min_n"] = int(min_n_paired)
+        elif out["persistence_brier"] > 0:
             out["brier_skill_vs_persistence"] = 1.0 - out["brier"] / out["persistence_brier"]
-    if adv_paired_recs:
-        out["n_paired_advection"] = len(adv_paired_recs)
-        out["advection_brier"] = float(np.mean([float(x["advect_brier"]) for x in adv_paired_recs]))
-        m_adv_brier = float(np.mean([float(x["brier"]) for x in adv_paired_recs]))
-        if out["advection_brier"] > 0:
+        if include_bootstrap:
+            out["bootstrap_vs_persistence"] = _day_block_bootstrap_brier_ci(
+                p_days,
+                [float(x["brier"]) for x in p_recs],
+                [float(x["persist_brier"]) for x in p_recs],
+                min_n_paired=max(int(min_n_paired), MIN_N_PAIRED_FOR_SKILL),
+            )
+    if adv_paired_pairs:
+        a_recs = [x for x, _d in adv_paired_pairs]
+        a_days = [d for _x, d in adv_paired_pairs]
+        out["n_paired_advection"] = len(a_recs)
+        out["advection_brier"] = float(np.mean([float(x["advect_brier"]) for x in a_recs]))
+        m_adv_brier = float(np.mean([float(x["brier"]) for x in a_recs]))
+        if len(a_recs) < int(min_n_paired):
+            out["brier_skill_vs_advection"] = None
+        elif out["advection_brier"] > 0:
             out["brier_skill_vs_advection"] = 1.0 - m_adv_brier / out["advection_brier"]
-    if len(model_recs) != len(paired_recs):
-        out["unpaired_model_brier"] = float(np.mean([float(x["brier"]) for x in model_recs]))
+        if include_bootstrap:
+            out["bootstrap_vs_advection"] = _day_block_bootstrap_brier_ci(
+                a_days,
+                [float(x["brier"]) for x in a_recs],
+                [float(x["advect_brier"]) for x in a_recs],
+                min_n_paired=max(int(min_n_paired), MIN_N_PAIRED_FOR_SKILL),
+            )
+    if len(model_pairs) != len(paired_pairs):
+        out["unpaired_model_brier"] = float(np.mean([float(x["brier"]) for x, _d in model_pairs]))
     return out
+
+
+def _agg_site_categorical(
+    rows: list[dict],
+    blk_key: str = "stage1_refl",
+    *,
+    thresholds: tuple[int | float, ...] = FSS_THRESHOLDS_DBZ,
+    min_n_paired: int = 0,
+) -> dict:
+    """Aggregate strictly paired site-level CSI/POD/FAR at 20 and 35 dBZ for model, persistence, and advection."""
+    paired_mp: list[tuple[float, float, float]] = []
+    paired_ma: list[tuple[float, float, float]] = []
+    for r in rows:
+        blk = r.get(blk_key) or {}
+        pr = blk.get("pred")
+        ac = blk.get("actual")
+        pe = blk.get("t0_actual")
+        ad = blk.get("advect_pred")
+        pr_ok = pr is not None and math.isfinite(float(pr))
+        ac_ok = ac is not None and math.isfinite(float(ac))
+        pe_ok = pe is not None and math.isfinite(float(pe))
+        ad_ok = ad is not None and math.isfinite(float(ad))
+        if pr_ok and ac_ok and pe_ok:
+            paired_mp.append((float(pr), float(pe), float(ac)))
+        if pr_ok and ac_ok and ad_ok:
+            paired_ma.append((float(pr), float(ad), float(ac)))
+
+    res: dict = {"n_paired": len(paired_mp), "n_paired_advection": len(paired_ma)}
+    for thr in thresholds:
+        tf = float(thr)
+        tkey = f"thr_{int(round(tf))}"
+        entry: dict = {"threshold_dbz": tf, "n_paired": len(paired_mp), "n_paired_advection": len(paired_ma)}
+        if len(paired_mp) < max(1, int(min_n_paired)):
+            entry["model"] = None
+            entry["persistence"] = None
+            if paired_mp:
+                entry["suppressed_min_n"] = int(min_n_paired)
+        else:
+            p_arr = np.asarray([x[0] for x in paired_mp], dtype=float) >= tf
+            pers_arr = np.asarray([x[1] for x in paired_mp], dtype=float) >= tf
+            a_arr = np.asarray([x[2] for x in paired_mp], dtype=float) >= tf
+            entry["model"] = _contingency_from_counts(
+                int(np.sum(p_arr & a_arr)), int(np.sum((~p_arr) & a_arr)), int(np.sum(p_arr & (~a_arr)))
+            )
+            entry["persistence"] = _contingency_from_counts(
+                int(np.sum(pers_arr & a_arr)), int(np.sum((~pers_arr) & a_arr)), int(np.sum(pers_arr & (~a_arr)))
+            )
+        if len(paired_ma) < max(1, int(min_n_paired)):
+            entry["advection"] = None
+        else:
+            adv_arr = np.asarray([x[1] for x in paired_ma], dtype=float) >= tf
+            aa_arr = np.asarray([x[2] for x in paired_ma], dtype=float) >= tf
+            entry["advection"] = _contingency_from_counts(
+                int(np.sum(adv_arr & aa_arr)), int(np.sum((~adv_arr) & aa_arr)), int(np.sum(adv_arr & (~aa_arr)))
+            )
+        res[tkey] = entry
+    return res
+
+
+def _agg_grid_spatial_skill(
+    rows: list[dict],
+    *,
+    thresholds: tuple[int | float, ...] = FSS_THRESHOLDS_DBZ,
+    scales_km: tuple[int | float, ...] = FSS_SCALES_KM,
+    min_n_paired: int = 0,
+) -> dict:
+    """Pool pixel contingency (CSI/POD/FAR) and multi-scale FSS strictly over paired Stage 2 grid forecasts."""
+    paired_mp: list[tuple[dict, dict]] = []
+    paired_ma: list[tuple[dict, dict]] = []
+    for r in rows:
+        s2 = r.get("stage2_refl") or {}
+        fg = s2.get("full_grid")
+        fp = s2.get("full_grid_persistence")
+        fa = s2.get("full_grid_advection")
+        if isinstance(fg, dict) and isinstance(fp, dict) and (fg.get("n_pixels") or 0) > 0 and (fp.get("n_pixels") or 0) > 0:
+            paired_mp.append((fg, fp))
+        if isinstance(fg, dict) and isinstance(fa, dict) and (fg.get("n_pixels") or 0) > 0 and (fa.get("n_pixels") or 0) > 0:
+            paired_ma.append((fg, fa))
+
+    out: dict = {"n_paired": len(paired_mp), "n_paired_advection": len(paired_ma), "contingency": {}, "fss": {}}
+    req_n = max(1, int(min_n_paired))
+
+    def _pool_cont(pairs: list[tuple[dict, dict]], idx: int, tkey: str) -> dict | None:
+        if len(pairs) < req_n:
+            return None
+        h_tot = m_tot = f_tot = 0
+        found = False
+        for pair in pairs:
+            c = (pair[idx].get("contingency") or {}).get(tkey)
+            if isinstance(c, dict):
+                found = True
+                h_tot += int(c.get("hits", 0))
+                m_tot += int(c.get("misses", 0))
+                f_tot += int(c.get("false_alarms", 0))
+        return _contingency_from_counts(h_tot, m_tot, f_tot) if found else None
+
+    def _pool_fss(pairs: list[tuple[dict, dict]], idx: int, tkey: str, skey: str) -> float | None:
+        if len(pairs) < req_n:
+            return None
+        num = den = 0.0
+        found = False
+        for pair in pairs:
+            f_entry = ((pair[idx].get("fss") or {}).get(tkey) or {}).get(skey)
+            if isinstance(f_entry, dict) and f_entry.get("mse") is not None and f_entry.get("mse_ref") is not None:
+                found = True
+                w = float(max(1, int(f_entry.get("n_pixels", 1))))
+                num += float(f_entry["mse"]) * w
+                den += float(f_entry["mse_ref"]) * w
+        return float(1.0 - num / den) if (found and den > 0.0) else None
+
+    for thr in thresholds:
+        tkey = f"thr_{int(round(float(thr)))}"
+        out["contingency"][tkey] = {
+            "threshold_dbz": float(thr),
+            "model": _pool_cont(paired_mp, 0, tkey),
+            "persistence": _pool_cont(paired_mp, 1, tkey),
+            "advection": _pool_cont(paired_ma, 1, tkey),
+        }
+        if paired_mp and len(paired_mp) < req_n:
+            out["contingency"][tkey]["suppressed_min_n"] = int(min_n_paired)
+
+        fss_t: dict = {}
+        for skm in scales_km:
+            skey = f"scale_{int(round(float(skm)))}km"
+            fss_t[skey] = {
+                "model": _pool_fss(paired_mp, 0, tkey, skey),
+                "persistence": _pool_fss(paired_mp, 1, tkey, skey),
+                "advection": _pool_fss(paired_ma, 1, tkey, skey),
+            }
+        if paired_mp and len(paired_mp) < req_n:
+            fss_t["suppressed_min_n"] = int(min_n_paired)
+        out["fss"][tkey] = fss_t
+    return out
+
+
+def _agg_effective_lead(rows: list[dict]) -> dict:
+    vals: list[float] = []
+    rt_vals: list[float] = []
+    delays: list[float] = []
+    for r in rows:
+        el = r.get("effective_lead_min")
+        dl = r.get("issue_delay_min")
+        if el is None:
+            td = _score_target_dt(r)
+            cd = parse_iso(r.get("created_utc"))
+            if td is not None and cd is not None:
+                el = (td - cd).total_seconds() / 60.0
+        if el is not None and math.isfinite(float(el)):
+            ef = float(el)
+            vals.append(ef)
+            if _canonical_reason(r.get("forecast_reason")) == "realtime":
+                rt_vals.append(ef)
+        if dl is not None and math.isfinite(float(dl)):
+            delays.append(float(dl))
+    if not vals:
+        return {"n": 0}
+    arr = np.asarray(vals, dtype=float)
+    res: dict = {
+        "n": len(vals),
+        "mean_min": float(np.mean(arr)),
+        "median_min": float(np.median(arr)),
+        "min_min": float(np.min(arr)),
+        "p10_min": float(np.percentile(arr, 10)),
+        "p90_min": float(np.percentile(arr, 90)),
+        "realtime_n": len(rt_vals),
+        "realtime_mean_min": float(np.mean(rt_vals)) if rt_vals else None,
+        "mean_issue_delay_min": float(np.mean(delays)) if delays else None,
+    }
+    return res
 
 
 def _is_wet_score(r: dict) -> bool:
@@ -1106,69 +1713,130 @@ def _is_wet_score(r: dict) -> bool:
     )
 
 
-def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
+def rollup(
+    status: str,
+    latest_forecast: dict | None,
+    extra: dict,
+    *,
+    min_n_paired_for_skill: int = MIN_N_PAIRED_FOR_SKILL,
+    now_override: dt.datetime | None = None,
+) -> dict:
     scores = read_jsonl(SCORES)
     forecasts = read_jsonl(FORECASTS)
     anomalies = read_jsonl(ANOMALIES)
-    now = utcnow()
+    now = now_override or utcnow()
     cut = now - dt.timedelta(hours=24)
     recent = lambda rows, key: [r for r in rows if (parse_iso(r.get(key)) or dt.datetime.min) >= cut]
-    s24 = recent(scores, "scored_utc")
+    # Window 24 h score verification by target valid time (target_utc), not scoring run time (scored_utc)
+    s24 = [r for r in scores if (_score_target_dt(r) or dt.datetime.min) >= cut]
     a24 = recent(anomalies, "timestamp_utc")
 
-    def horizon_metrics(rh: list[dict], h: int) -> dict:
+    def horizon_metrics(rh: list[dict], h: int, *, include_bootstrap: bool = True) -> dict:
         return {
             "n": len(rh),
+            "effective_lead_min": _agg_effective_lead(rh),
             "stage1_site_refl": _agg(
                 rh,
                 lambda r: (r.get("stage1_refl") or {}).get("abs_err"),
                 lambda r: (r.get("stage1_refl") or {}).get("persist_abs_err"),
                 lambda r: (r.get("stage1_refl") or {}).get("advect_abs_err"),
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
+            "stage1_site_categorical": _agg_site_categorical(
+                rh,
+                "stage1_refl",
+                min_n_paired=min_n_paired_for_skill,
             ),
             "stage1_site_prate": _agg(
                 rh,
                 lambda r: (r.get("stage1_prate") or {}).get("abs_err"),
                 lambda r: (r.get("stage1_prate") or {}).get("persist_abs_err"),
                 lambda r: (r.get("stage1_prate") or {}).get("advect_abs_err"),
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
             ),
             "stage1_prob": {
-                f"prob_refl20_{h}": _agg_prob(rh, f"prob_refl20_{h}"),
-                f"prob_refl35_{h}": _agg_prob(rh, f"prob_refl35_{h}"),
+                f"prob_refl20_{h}": _agg_prob(
+                    rh,
+                    f"prob_refl20_{h}",
+                    min_n_paired=min_n_paired_for_skill,
+                    include_bootstrap=include_bootstrap,
+                ),
+                f"prob_refl35_{h}": _agg_prob(
+                    rh,
+                    f"prob_refl35_{h}",
+                    min_n_paired=min_n_paired_for_skill,
+                    include_bootstrap=include_bootstrap,
+                ),
             },
             "stage2_site_refl": _agg(
                 rh,
                 lambda r: (r.get("stage2_refl") or {}).get("abs_err"),
                 lambda r: (r.get("stage2_refl") or {}).get("persist_abs_err"),
                 lambda r: (r.get("stage2_refl") or {}).get("advect_abs_err"),
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
             ),
             "stage2_full_grid_refl": _agg(
                 rh,
                 lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("mae"),
                 lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("mae"),
                 lambda r: ((r.get("stage2_refl") or {}).get("full_grid_advection") or {}).get("mae"),
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
             ),
             "stage2_full_grid_refl_rmse": _agg(
                 rh,
                 lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("rmse"),
                 lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("rmse"),
                 lambda r: ((r.get("stage2_refl") or {}).get("full_grid_advection") or {}).get("rmse"),
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
+            "stage2_grid_spatial": _agg_grid_spatial_skill(
+                rh,
+                min_n_paired=min_n_paired_for_skill,
             ),
         }
 
-    def block(rows):
-        res = {"scored": len(rows)}
+    def block(rows, *, window_basis: str | None = None):
+        res: dict = {"scored": len(rows)}
+        if window_basis:
+            res["window_basis"] = window_basis
         for h in HORIZONS:
             rh = [r for r in rows if r.get("horizon_min") == h]
             rh_wet = [r for r in rh if _is_wet_score(r)]
-            hm = horizon_metrics(rh, h)
-            hm["wet_only"] = horizon_metrics(rh_wet, h)
+            hm = horizon_metrics(rh, h, include_bootstrap=True)
+            hm["wet_only"] = horizon_metrics(rh_wet, h, include_bootstrap=True)
             hm["by_persistence_lag"] = {
-                "lag_0m": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") == 0], h),
-                "lag_10m": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") == 10], h),
-                "no_radar": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") is None], h),
+                "lag_0m": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") == 0], h, include_bootstrap=False),
+                "lag_10m": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") == 10], h, include_bootstrap=False),
+                "no_radar": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") is None], h, include_bootstrap=False),
+            }
+            hm["by_forecast_reason"] = {
+                "realtime": horizon_metrics([r for r in rh if _canonical_reason(r.get("forecast_reason")) == "realtime"], h, include_bootstrap=False),
+                "catchup": horizon_metrics([r for r in rh if _canonical_reason(r.get("forecast_reason")) == "catchup"], h, include_bootstrap=False),
             }
             res[f"h{h}"] = hm
         return res
+
+    # Group scores per model_version (most recently seen versions first) so checkpoint upgrades never blur together
+    mv_last_ts: dict[str, dt.datetime] = {}
+    mv_rows: dict[str, list[dict]] = {}
+    for r in scores:
+        mv = str(r.get("model_version") or "unknown")
+        mv_rows.setdefault(mv, []).append(r)
+        ts = _score_target_dt(r) or dt.datetime.min
+        if mv not in mv_last_ts or ts > mv_last_ts[mv]:
+            mv_last_ts[mv] = ts
+    ordered_mvs = sorted(mv_rows, key=lambda k: (mv_last_ts.get(k, dt.datetime.min), k), reverse=True)
+    scores_by_mv = {
+        mv: block(mv_rows[mv])
+        for mv in ordered_mvs[:MAX_MODEL_VERSIONS_IN_ROLLUP]
+    }
+    active_mv = ((extra.get("model") or {}).get("model_version")) if isinstance(extra.get("model"), dict) else None
+    active_mv_scores = block(mv_rows.get(active_mv, [])) if active_mv else None
 
     scored_keys = {(s.get("t0_utc"), s.get("horizon_min")) for s in scores}
     pending = sum(1 for f in forecasts for h in HORIZONS if (f.get("t0_utc"), h) not in scored_keys)
@@ -1182,6 +1850,8 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
                 "t0_utc",
                 "created_utc",
                 "reason",
+                "issue_delay_min",
+                "effective_lead_min",
                 "stage1",
                 "stage1_prob",
                 "stage1_absent_columns",
@@ -1204,20 +1874,25 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
         "last_run_local": dt.datetime.now().isoformat(timespec="seconds"),
         "last_run_utc": iso(now),
         "status": status,
+        "min_n_paired_for_skill": int(min_n_paired_for_skill),
         **extra,
         "forecasts_total": len(forecasts),
         "forecasts_last_24h": len(recent(forecasts, "created_utc")),
         "pending_unscored_horizon_records": pending,
         "latest_forecast": lf,
-        "scores_last_24h": block(s24),
+        "scores_last_24h": block(s24, window_basis="target_utc"),
         "scores_all_time": block(scores),
+        "active_model_version": active_mv,
+        "active_model_scores": active_mv_scores,
+        "scores_by_model_version": scores_by_mv,
         "anomalies_last_24h": len(a24),
         "anomalies_all_time": len(anomalies),
         "anomaly_counts_by_kind": kinds,
         "recent_anomalies": [{k: a.get(k) for k in ("timestamp_utc", "t0_utc", "horizon_min", "severity", "kind", "details")} for a in anomalies[-5:]][::-1],
-        "notes": "stage2_full_grid_refl reports MAE ('_rmse' block reports RMSE) of the resized (232x368) reflectivity map vs MRMS; "
-                 "skill is computed strictly over paired finite model & persistence_as_issued / advection_as_issued samples. "
-                 "wet_only subsets cases where actual or issued-persistence site reflectivity >= 20 dBZ.",
+        "notes": "scores_last_24h windows by target_utc; skill ratios and CSI/FSS are suppressed below min_n_paired_for_skill "
+                 "and accompanied by UTC day-block bootstrap 95% CIs once >= 3 day blocks accumulate. "
+                 "stage2_full_grid_refl reports MAE ('_rmse' reports RMSE) and stage2_grid_spatial reports pooled CSI/POD/FAR "
+                 "and multi-scale FSS (4, 20, 50 km) over paired finite coverage.",
     }
     write_json_atomic(ROLLUP, out)
     return out
@@ -1323,6 +1998,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--backfill-score-recent", action="store_true",
                     help="also forecast 1-2 live slots from 60-90 min ago so retrospective scoring can be verified immediately")
+    ap.add_argument("--catchup-minutes", type=int, default=None,
+                    help="optional cold-start catch-up window in minutes when no prior forecast watermark exists")
+    ap.add_argument("--max-catchup-slots", type=int, default=MAX_CATCHUP_SLOTS_PER_RUN,
+                    help=f"maximum missed 10-minute slots to catch up per run (default: {MAX_CATCHUP_SLOTS_PER_RUN})")
     ap.add_argument("--force", action="store_true", help="run even if train.lock exists")
     args = ap.parse_args()
     t_start = time.time()
@@ -1372,10 +2051,16 @@ def main() -> int:
     surf = tw.load_surface(surf_files)
     local = tw.load_local(local_files)
 
-    existing = {f.get("t0_utc") for f in read_jsonl(FORECASTS)}
+    existing = {f.get("t0_utc") for f in read_jsonl(FORECASTS) if f.get("t0_utc")}
     targets: list[tuple[dt.datetime, str]] = []
     if latest_goes is not None:
-        targets.append((latest_goes, "latest"))
+        targets = select_forecast_targets(
+            goes,
+            existing,
+            now,
+            max_catchup_slots=max(0, int(args.max_catchup_slots)),
+            cold_start_catchup_min=args.catchup_minutes,
+        )
     else:
         anomaly("missing_goes_sequence", "error", {"problem": "no live GOES frames found"}, None)
     if args.backfill_score_recent:
@@ -1389,9 +2074,11 @@ def main() -> int:
             pick.append(full[0])
             if len(full) > 1:
                 pick.append(full[-1])
+        scheduled_slots = {t for t, _ in targets}
         for s in pick:
-            if s != latest_goes:
+            if s not in scheduled_slots:
                 targets.append((s, "backfill_recent"))
+                scheduled_slots.add(s)
         log(f"backfill candidates {len(cands)}; picked {[iso(s) for s in pick]}")
 
     made = []
@@ -1401,7 +2088,7 @@ def main() -> int:
             log(f"t0 {iso(t0)} ({reason}) already forecast; skipping.")
             continue
         try:
-            rec = forecast_slot(t0, goes, mrms, surf, local, models, reason)
+            rec = forecast_slot(t0, goes, mrms, surf, local, models, reason, issued_now=utcnow())
         except Exception as e:
             forecast_exceptions += 1
             anomaly("model_error", "error", {"stage": "forecast", "error": repr(e), "traceback": traceback.format_exc()[-1500:]}, t0)
@@ -1414,7 +2101,8 @@ def main() -> int:
             s1p = rec.get("stage1_prob", {})
             s2 = rec.get("stage2", {})
             p_info = f" P20(+30)={fmt(s1p.get('prob_refl20_30'))} P35(+30)={fmt(s1p.get('prob_refl35_30'))}" if s1p else ""
-            log(f"forecast t0={iso(t0)} ({reason}): S1 refl +30={fmt(s1.get('y_refl_30'))} +60={fmt(s1.get('y_refl_60'))} dBZ, "
+            log(f"forecast t0={iso(t0)} ({reason}, delay={rec.get('issue_delay_min')}m): "
+                f"S1 refl +30={fmt(s1.get('y_refl_30'))} +60={fmt(s1.get('y_refl_60'))} dBZ, "
                 f"prate +30={fmt(s1.get('y_prate_30'))} +60={fmt(s1.get('y_prate_60'))}{p_info} | "
                 f"S2 site max +30={fmt((s2.get('refl_p30') or {}).get('site_max'))} +60={fmt((s2.get('refl_p60') or {}).get('site_max'))} dBZ | "
                 f"persistence t0 site={fmt((rec.get('persistence_as_issued') or {}).get('site_refl_max_t0'))}")
@@ -1422,7 +2110,11 @@ def main() -> int:
     new_scores = score_pending(mrms)
     pruned = prune_preds()
     elapsed = round(time.time() - t_start, 2)
-    latest_fc = next((m for m in made if m.get("reason") == "latest"), None)
+    latest_fc = next((m for m in made if m.get("reason") in ("realtime", "latest")), made[0] if made else None)
+    reason_counts: dict[str, int] = {}
+    for m in made:
+        rk = _canonical_reason(m.get("reason"))
+        reason_counts[rk] = reason_counts.get(rk, 0) + 1
 
     failed_reasons: list[str] = []
     degraded_reasons: list[str] = []
@@ -1472,6 +2164,7 @@ def main() -> int:
         "latest_goes_slot_utc": iso(latest_goes),
         "latest_mrms_slot_utc": iso(latest_mrms),
         "forecasts_added_this_run": [m["t0_utc"] for m in made],
+        "forecasts_by_reason_this_run": reason_counts,
         "scores_added_this_run": len(new_scores),
         "anomalies_added_this_run": len(_RUN_ANOMALIES),
         "model": models.meta,
@@ -1484,6 +2177,7 @@ def main() -> int:
             "latest_goes_slot_utc": iso(latest_goes),
             "latest_mrms_slot_utc": iso(latest_mrms),
             "forecasts_added": len(made),
+            "forecasts_by_reason": reason_counts,
             "scores_added": len(new_scores),
             "model_version": models.meta.get("model_version"),
         },

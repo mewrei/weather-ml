@@ -72,11 +72,11 @@ Design principles visible in the code:
                                  +--------------------------------------+
                                  | checkpoints/
                                  v
-   hourly at :15  -------------> +--------------------------------------+
+   every 10m (:04) -----------> +--------------------------------------+
                                  | trainer/src/run_hourly_inference.ps1 |
                                  |  infer_live.py (CPU only)            |
-                                 |  forecast -> score -> anomalies      |
-                                 |  -> rollup JSON                      |
+                                 |  forecast + catch-up -> verify       |
+                                 |  -> anomalies -> rollup JSON         |
                                  +--------------------------------------+
 ```
 
@@ -224,43 +224,66 @@ Reads raw Level II volume scans for historical events that predate MRMS and
 bins the column-maximum reflectivity onto the MRMS 0.01-degree grid (within
 300 km of the radar), one scan per 10-minute slot. Idempotent.
 
-### 4. Live inference and scoring (`trainer/src/infer_live.py`)
+### 4. Live inference and verification (`trainer/src/infer_live.py`)
 
-Runs on CPU (`CUDA_VISIBLE_DEVICES=""` before torch is imported) so it never
-competes with a local LLM on the GPU. Resolves the active promoted models from
-`checkpoints/current.json` and `checkpoints/active_summary.json` (falling back
-to legacy checkpoint paths). Each run:
+Runs on CPU (`CUDA_VISIBLE_DEVICES=""` before torch is imported) on a 10-minute
+cadence so it never competes with a local LLM on the GPU. Resolves the active
+promoted models from `checkpoints/current.json` and
+`checkpoints/active_summary.json` (falling back to legacy checkpoint paths).
+Each run:
 
-1. **Forecast** the latest live GOES sequence with both stages, once per unique
-   t0 slot (using the shared `select_persistence_radar` selector for a 10-minute
-   MRMS lag fallback when valid `t0` radar is behind GOES, anchoring the
-   30-minute radar trend baseline to `r0_slot - 30m` or rate-normalizing, or
-   using the direct Stage 1 fallback if no valid radar is available). Stores
-   `persistence_as_issued` and causal semi-Lagrangian `advection_as_issued` on
-   every forecast in `logs/inference_forecasts.jsonl`; Stage 2 and advected
-   baseline grids are cached atomically in `cache/live_preds/` (kept 48 h).
+1. **Forecast & bounded catch-up** (`select_forecast_targets`): forecasts the
+   newest live GOES sequence (`reason: "realtime"` when within `STALE_GOES_MIN`,
+   otherwise `"catchup"`) plus up to 12 missed 10-minute slots within the past
+   3 hours since the last recorded forecast watermark (for example, catching up
+   every missed 10-minute slot automatically after daily training releases
+   `train.lock`; `--catchup-minutes` and `--max-catchup-slots` tune cold-start
+   or per-run bounds). Records `issue_delay_min` (`created_utc - t0_utc`) and
+   `effective_lead_min` (`horizon - issue_delay_min`), uses the shared
+   `select_persistence_radar` selector for a 10-minute MRMS lag fallback when
+   valid `t0` radar trails GOES (anchoring the 30-minute radar trend baseline to
+   `r0_slot - 30m` or rate-normalizing, or falling back to direct Stage 1 models
+   when no valid radar is available), and stores `persistence_as_issued` and
+   causal semi-Lagrangian `advection_as_issued` on every forecast in
+   `logs/inference_forecasts.jsonl`. Stage 2 and advected baseline grids are
+   cached atomically in `cache/live_preds/` (kept 48 h).
 2. **Schema guard** separates true schema bugs (`stage1_absent_columns`) from
    normal empty sensor readings (`stage1_nan_columns`); if any expected Stage 1
    column is absent, inference logs a `feature_schema_mismatch` error anomaly
-   and skips Stage 1 rather than emitting corrupt predictions.
+   and skips Stage 1 rather than emitting corrupt predictions (supplying retired
+   `doy_sin`/`doy_cos` automatically only for older pre-retirement checkpoints).
 3. **Score** every forecast whose t+30 / t+60 MRMS frame now has valid
    reflectivity coverage (partial MRMS slots missing reflectivity are held until
    repaired rather than scored as `0 dBZ`): model vs actual vs
    `persistence_as_issued` and `advection_as_issued` (never substituting fresher
    `mrms[t0]` that arrived after forecast issue time, while recording true `t0`
-   reflectivity diagnostically). Appended to `logs/inference_scores.jsonl`.
+   reflectivity diagnostically). Records effective lead time, site errors,
+   pixel-level grid contingency counts (`hits`, `misses`, `false_alarms`, `CSI`,
+   `POD`, `FAR` at `20` and `35` dBZ), and multi-scale Fractions Skill Score
+   (`FSS` at `4`, `20`, and `50` km and `20` and `35` dBZ via `O(H*W)` 2D
+   integral images over the common finite pixel domain) in
+   `logs/inference_scores.jsonl`.
 4. **Anomalies** to `logs/inference_anomalies.jsonl` (deduplicated per slot, or
    bucketed hourly for run-level errors): stale GOES or MRMS, missing GOES
    sequence, feature-schema mismatch, model errors, non-finite or out-of-range
    predictions, large forecast error (> 15 dBZ), severe false alarms and missed
    storms.
-5. **Rollup & run status** to `logs/inference_latest_rollup.json` with
-   `status: "ok" | "degraded" | "failed"` (exiting non-zero on `"failed"`),
-   24-hour and all-time overall, wet-only (`>= 20 dBZ`), and
-   `by_persistence_lag` (`lag_0m`, `lag_10m`, `no_radar`) aggregates. Skill vs
-   persistence and vs advection (MAE, RMSE, Stage 1 Brier skill, and
-   advection-vs-persistence skill) is computed strictly over paired finite
-   intersections (`n_paired`, `n_paired_advection`).
+5. **Verification rollup & run status** to `logs/inference_latest_rollup.json`
+   with `status: "ok" | "degraded" | "failed"` (exiting non-zero on `"failed"`),
+   24-hour verification windowed by target valid time (`target_utc`,
+   `window_basis: "target_utc"`) and all-time rollups across overall, wet-only
+   (`>= 20 dBZ`), `by_persistence_lag` (`lag_0m`, `lag_10m`, `no_radar`),
+   `by_forecast_reason` (`realtime`, `catchup`), and per-checkpoint
+   `active_model_scores` / `scores_by_model_version` blocks so promoted model
+   upgrades never blur together. Reports `effective_lead_min` distributions,
+   paired MAE/RMSE skill vs persistence and advection, Stage 1 Brier skill vs
+   persistence, advection, and sample climatology (`brier_skill_vs_climatology`),
+   pooled site categorical (`stage1_site_categorical`) and grid spatial
+   (`stage2_grid_spatial`: pooled `CSI`/`POD`/`FAR` and `sum(MSE)/sum(MSE_ref)`
+   multi-scale `FSS` at `4`/`20`/`50` km), minimum paired sample skill
+   suppression (`min_n_paired_for_skill = 10`), and autocorrelation-safe UTC
+   day-block bootstrap 95% confidence intervals (`>= 3` UTC day blocks, `500`
+   resamples).
 
 Feature row construction, Stage 1 bundle prediction and the U-Net architecture
 are imported from `train_weather.py`, so inference cannot drift from training.
@@ -273,10 +296,11 @@ are imported from `train_weather.py`, so inference cannot drift from training.
   VRAM, runs `grid_nexrad.py` and `train_weather.py`, reloads the recorded
   models in `finally` (falling back to `WEATHER_ML_LMSTUDIO_FALLBACK_MODEL`),
   and propagates non-zero exit codes cleanly to Task Scheduler.
-- `run_hourly_inference.ps1` (hourly at :15): verifies the owner PID on
-  `train.lock` (recovering LM Studio and clearing orphaned locks immediately if
-  the training process died), checks the data root, and streams unbuffered
-  `infer_live.py` output on CPU.
+- `run_hourly_inference.ps1` (every 10 min starting at `00:04`; filename and
+  `WeatherML-HourlyInfer` task name retained for in-place re-registration):
+  verifies the owner PID on `train.lock` (recovering LM Studio and clearing
+  orphaned locks immediately if the training process died), checks the data
+  root, and streams unbuffered `infer_live.py` output on CPU.
 - `watchdog_training_lock.ps1` (every 15 min): inspects `cache/train.lock` and
   `cache/lmstudio_restore.json`; if daily training was terminated externally,
   reloads LM Studio and clears the orphaned lock within 15 minutes.
@@ -284,8 +308,8 @@ are imported from `train_weather.py`, so inference cannot drift from training.
   files and delivering optional failure/recovery alerts via HTTP (`ntfy` or JSON
   webhooks) and/or MQTT.
 - `tasks/register_tasks.ps1` registers `WeatherML-DailyTrain`,
-  `WeatherML-HourlyInfer`, and `WeatherML-LockWatchdog` as Windows scheduled
-  tasks.
+  `WeatherML-HourlyInfer` (10-minute repetition), and `WeatherML-LockWatchdog`
+  as Windows scheduled tasks.
 
 ## Repository structure
 
@@ -319,7 +343,7 @@ are imported from `train_weather.py`, so inference cannot drift from training.
     |   |-- wm_config.py         # loads .env; paths, site, domain, grid, radar site
     |   |-- advection.py         # pure-NumPy semi-Lagrangian radar advection baseline
     |   |-- train_weather.py     # Stage 1 LightGBM + Stage 2 U-Net + promotion gate
-    |   |-- infer_live.py        # hourly forecast, paired scoring, anomalies, rollup
+    |   |-- infer_live.py        # 10-min forecast + catch-up, verification, rollup
     |   |-- grid_nexrad.py       # Level II -> MRMS grid
     |   |-- notify.py            # atomic heartbeats + optional HTTP/MQTT failure alerts
     |   |-- verify_env.py        # environment and sample-data check
@@ -400,14 +424,12 @@ powershell -ExecutionPolicy Bypass -File trainer\tasks\register_tasks.ps1
 
 ## Roadmap
 
-Ideas for improving on persistence, in rough priority order:
+Ideas for improving on persistence and advection, in rough priority order:
 
+- GOES-to-MRMS spatial alignment, echo-weighted / FSS-aware losses, and
+  two-track Stage 2 spatial models (preserving an offline satellite-only track).
 - More convective-storm diversity in the historical catalog, with separate
   evaluation on stormy and dry windows.
-- Echo-weighted or detection-oriented losses to raise CSI at 20 and 35 dBZ.
-- Optical-flow / advection baselines, a stronger comparison than plain
-  persistence when storms are moving.
-- Motion and trend features for the Stage 1 model.
 - Offline GOES HRIT ingest so inference can run without internet access.
 
 ## License

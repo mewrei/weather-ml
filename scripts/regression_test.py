@@ -2279,6 +2279,291 @@ def test_trainer() -> None:
             str(bf_doc),
         )
 
+        # 21. Wave 2a.3 (R7): 10-minute catch-up, multi-scale FSS, live CSI/POD/FAR, min_n_paired, day-block bootstrap, target_utc windowing, per-model_version rollups
+        # 21a. select_forecast_targets: cold-start single-slot vs bounded watermark catch-up & stale tagging
+        t_latest = dt.datetime(2026, 6, 15, 16, 0)
+        now_rt = dt.datetime(2026, 6, 15, 16, 4)
+        goes_seq = {
+            t_latest - dt.timedelta(minutes=10 * k): Path(f"g_{k}.npz")
+            for k in range(10)  # -90m .. 0m so slots -60m..0m all have full (-30,-20,-10,0) history
+        }
+        cold_tgts = inf.select_forecast_targets(goes_seq, set(), now_rt)
+        check(
+            "Wave 2a.3 select_forecast_targets cold start (empty watermark) forecasts only newest realtime slot",
+            cold_tgts == [(t_latest, "realtime")],
+            str(cold_tgts),
+        )
+        cold_override_tgts = inf.select_forecast_targets(goes_seq, set(), now_rt, cold_start_catchup_min=30)
+        check(
+            "Wave 2a.3 select_forecast_targets --catchup-minutes cold-start override includes missed 10-min slots",
+            cold_override_tgts == [
+                (t_latest, "realtime"),
+                (t_latest - dt.timedelta(minutes=20), "catchup"),
+                (t_latest - dt.timedelta(minutes=10), "catchup"),
+            ],
+            str(cold_override_tgts),
+        )
+        wm_existing = {inf.iso(t_latest - dt.timedelta(minutes=40))}
+        wm_tgts = inf.select_forecast_targets(goes_seq, wm_existing, now_rt)
+        wm_bounded = inf.select_forecast_targets(goes_seq, wm_existing, now_rt, max_catchup_slots=2)
+        stale_tgts = inf.select_forecast_targets(
+            goes_seq,
+            set(),
+            t_latest + dt.timedelta(minutes=inf.STALE_GOES_MIN + 15),
+        )
+        check(
+            "Wave 2a.3 select_forecast_targets recovers missed 10-min slots after train.lock and enforces max_catchup_slots + stale tag",
+            wm_tgts == [
+                (t_latest, "realtime"),
+                (t_latest - dt.timedelta(minutes=30), "catchup"),
+                (t_latest - dt.timedelta(minutes=20), "catchup"),
+                (t_latest - dt.timedelta(minutes=10), "catchup"),
+            ]
+            and wm_bounded == [
+                (t_latest, "realtime"),
+                (t_latest - dt.timedelta(minutes=20), "catchup"),
+                (t_latest - dt.timedelta(minutes=10), "catchup"),
+            ]
+            and stale_tgts == [(t_latest, "catchup")],
+            f"wm={wm_tgts} bounded={wm_bounded} stale={stale_tgts}",
+        )
+
+        # 21b. Multi-scale FSS (4, 20, 50 km via 2D integral images) and pixel contingency + NaN range-mask parity
+        fss_obs = np.zeros((48, 64), dtype=np.float32)
+        fss_obs[20:24, 24:28] = 42.0  # 4x4 convective core (8x8 km at 2.0 km/px)
+        fss_exact = inf.compute_fss_multi_scale(fss_obs, fss_obs, km_per_px=2.0)
+        cont_exact = inf.compute_grid_contingency(fss_obs, fss_obs)
+        fss_disp_pred = np.zeros((48, 64), dtype=np.float32)
+        fss_disp_pred[20:24, 30:34] = 42.0  # displaced +6 px (+12 km east): zero pixel overlap!
+        cont_disp = inf.compute_grid_contingency(fss_disp_pred, fss_obs)
+        fss_disp = inf.compute_fss_multi_scale(fss_disp_pred, fss_obs, km_per_px=2.0)
+        f4 = fss_disp["thr_35"]["scale_4km"]["fss"]
+        f20 = fss_disp["thr_35"]["scale_20km"]["fss"]
+        f50 = fss_disp["thr_35"]["scale_50km"]["fss"]
+        check(
+            "Wave 2a.3 compute_fss_multi_scale gives 1.0 on exact storm match and monotonic scale growth (4km < 20km < 50km) on displaced cell",
+            abs(float(fss_exact["thr_35"]["scale_4km"]["fss"]) - 1.0) < 1e-9
+            and abs(float(cont_exact["thr_35"]["csi"]) - 1.0) < 1e-9
+            and float(cont_disp["thr_35"]["csi"]) == 0.0
+            and f4 is not None and f20 is not None and f50 is not None
+            and float(f4) < 0.05 < float(f20) < float(f50)
+            and float(f50) > 0.55,
+            f"exact={fss_exact['thr_35']} disp_csi={cont_disp['thr_35']} f4={f4} f20={f20} f50={f50}",
+        )
+        fss_masked_obs = fss_obs.copy()
+        fss_masked_obs[:4, :] = np.nan
+        cont_m = inf.compute_grid_contingency(fss_disp_pred, fss_masked_obs)
+        fss_m = inf.compute_fss_multi_scale(fss_disp_pred, fss_masked_obs, km_per_px=2.0)
+        expected_valid_px = int(np.isfinite(fss_masked_obs).sum())
+        check(
+            "Wave 2a.3 grid contingency and multi-scale FSS share identical NaN coverage pixel domain",
+            cont_m["thr_20"]["n_pixels"] == expected_valid_px
+            and fss_m["thr_20"]["scale_20km"]["n_pixels"] == expected_valid_px,
+            f"expected={expected_valid_px} cont={cont_m['thr_20']['n_pixels']} fss={fss_m['thr_20']['scale_20km']['n_pixels']}",
+        )
+
+        # 21c. min_n_paired skill suppression (n=4 < 10 suppresses ratios; n=12 >= 10 unlocks skill, Brier vs clim, CSI & pooled FSS)
+        def _make_synth_score_row(idx: int, day_offset: int, *, model_ver: str = "20260615_050000", reason: str = "realtime", delay_min: float = 4.0) -> dict:
+            t_base_d = dt.datetime(2026, 6, 10, 14, 0) + dt.timedelta(days=day_offset, minutes=10 * (idx % 6))
+            t_tgt = t_base_d + dt.timedelta(minutes=30)
+            t_cre = t_base_d + dt.timedelta(minutes=delay_min)
+            is_wet = (idx % 2 == 0)
+            act_v = 38.0 if is_wet else 4.0
+            mod_v = 36.0 if is_wet else 5.0
+            pers_v = 12.0 if is_wet else 14.0
+            adv_v = 30.0 if is_wet else 8.0
+            g_act = fss_obs if is_wet else np.zeros_like(fss_obs)
+            g_mod = fss_obs if is_wet else np.zeros_like(fss_obs)
+            g_pers = fss_disp_pred if is_wet else np.zeros_like(fss_obs)
+            g_adv = g_mod
+            return {
+                "scored_utc": inf.iso(dt.datetime(2026, 6, 15, 16, 5)),
+                "created_utc": inf.iso(t_cre),
+                "t0_utc": inf.iso(t_base_d),
+                "horizon_min": 30,
+                "target_utc": inf.iso(t_tgt),
+                "issue_delay_min": delay_min,
+                "effective_lead_min": round(30.0 - delay_min, 2),
+                "model_version": model_ver,
+                "forecast_reason": reason,
+                "actual_site_refl_max": act_v,
+                "persistence_site_refl_max_t0": pers_v,
+                "mrms_persistence_lag_min": 0,
+                "stage1_refl": inf.err_block(mod_v, act_v, pers_v, advect=adv_v),
+                "stage1_prob": {
+                    "prob_refl20_30": {
+                        "prob": 0.88 if is_wet else 0.08,
+                        "actual_exceeded": is_wet,
+                        "brier": (0.12 ** 2) if is_wet else (0.08 ** 2),
+                        "persist_brier": 0.45 if is_wet else 0.10,
+                        "advect_brier": 0.09 if is_wet else 0.04,
+                    },
+                    "prob_refl35_30": {
+                        "prob": 0.82 if is_wet else 0.04,
+                        "actual_exceeded": is_wet,
+                        "brier": (0.18 ** 2) if is_wet else (0.04 ** 2),
+                        "persist_brier": 0.55 if is_wet else 0.05,
+                        "advect_brier": 0.12 if is_wet else 0.02,
+                    },
+                },
+                "stage2_refl": {
+                    **inf.err_block(mod_v, act_v, pers_v, advect=adv_v),
+                    "full_grid": inf.grid_err(g_mod, g_act),
+                    "full_grid_persistence": inf.grid_err(g_pers, g_act),
+                    "full_grid_advection": inf.grid_err(g_adv, g_act),
+                },
+            }
+
+        rows_small = [_make_synth_score_row(i, day_offset=0) for i in range(4)]
+        agg_sup = inf._agg(
+            rows_small,
+            lambda r: r["stage1_refl"]["abs_err"],
+            lambda r: r["stage1_refl"]["persist_abs_err"],
+            lambda r: r["stage1_refl"]["advect_abs_err"],
+            min_n_paired=10,
+        )
+        prob_sup = inf._agg_prob(rows_small, "prob_refl20_30", min_n_paired=10)
+        cat_sup = inf._agg_site_categorical(rows_small, "stage1_refl", min_n_paired=10)
+        sp_sup = inf._agg_grid_spatial_skill(rows_small, min_n_paired=10)
+        check(
+            "Wave 2a.3 min_n_paired=10 suppresses small-sample skill ratios, Brier skill, CSI, and pooled FSS while keeping raw errors",
+            agg_sup["n_paired"] == 4
+            and agg_sup.get("mae") is not None
+            and agg_sup.get("mae_skill_vs_persistence") is None
+            and agg_sup.get("rmse_skill_vs_advection") is None
+            and agg_sup.get("skill_suppressed_min_n") == 10
+            and prob_sup.get("brier") is not None
+            and prob_sup.get("climatology_brier") == 0.25
+            and prob_sup.get("brier_skill_vs_persistence") is None
+            and prob_sup.get("brier_skill_vs_climatology") is None
+            and cat_sup["thr_20"]["model"] is None
+            and sp_sup["contingency"]["thr_35"]["model"] is None
+            and sp_sup["fss"]["thr_35"]["scale_20km"]["model"] is None,
+            f"agg={agg_sup} prob={prob_sup}",
+        )
+
+        # 21d. UTC day-block bootstrap 95% CIs (< 3 day blocks suppressed; >= 4 day blocks deterministic & positive skill CI)
+        rows_2days = [_make_synth_score_row(i, day_offset=(i // 6)) for i in range(12)]
+        agg_2days = inf._agg(
+            rows_2days,
+            lambda r: r["stage1_refl"]["abs_err"],
+            lambda r: r["stage1_refl"]["persist_abs_err"],
+            lambda r: r["stage1_refl"]["advect_abs_err"],
+            min_n_paired=10,
+            include_bootstrap=True,
+        )
+        rows_4days = [_make_synth_score_row(i, day_offset=(i // 4)) for i in range(16)]
+        agg_4days = inf._agg(
+            rows_4days,
+            lambda r: r["stage1_refl"]["abs_err"],
+            lambda r: r["stage1_refl"]["persist_abs_err"],
+            lambda r: r["stage1_refl"]["advect_abs_err"],
+            min_n_paired=10,
+            include_bootstrap=True,
+        )
+        prob_4days = inf._agg_prob(rows_4days, "prob_refl20_30", min_n_paired=10, include_bootstrap=True)
+        cat_4days = inf._agg_site_categorical(rows_4days, "stage1_refl", min_n_paired=10)
+        sp_4days = inf._agg_grid_spatial_skill(rows_4days, min_n_paired=10)
+        b_pers = agg_4days.get("bootstrap_vs_persistence") or {}
+        bp_pers = prob_4days.get("bootstrap_vs_persistence") or {}
+        check(
+            "Wave 2a.3 day-block bootstrap suppresses <3 UTC days and produces positive 95% skill CIs + pooled CSI/FSS across >=4 UTC days",
+            (agg_2days.get("bootstrap_vs_persistence") or {}).get("available") is False
+            and (agg_2days.get("bootstrap_vs_persistence") or {}).get("n_day_blocks") == 2
+            and b_pers.get("available") is True
+            and b_pers.get("n_day_blocks") == 4
+            and float(b_pers["rmse_diff_ci95"][1]) < 0.0
+            and float(b_pers["rmse_skill_ci95"][0]) > 0.5
+            and bp_pers.get("available") is True
+            and float(bp_pers["brier_diff_ci95"][1]) < 0.0
+            and float(prob_4days["brier_skill_vs_climatology"]) > 0.8
+            and float(cat_4days["thr_35"]["model"]["csi"]) == 1.0
+            and float(sp_4days["fss"]["thr_35"]["scale_20km"]["model"]) > float(sp_4days["fss"]["thr_35"]["scale_20km"]["persistence"]),
+            f"b_pers={b_pers} bp_pers={bp_pers} sp_fss={sp_4days['fss']['thr_35']['scale_20km']}",
+        )
+
+        # 21e. rollup() target_utc 24h windowing, effective_lead_min, by_forecast_reason, and scores_by_model_version isolation
+        r21_dir = tdir / "rollup_w2a3"
+        r21_dir.mkdir(parents=True, exist_ok=True)
+        orig_paths_21 = (inf.SCORES, inf.FORECASTS, inf.ANOMALIES, inf.ROLLUP)
+        try:
+            inf.SCORES = r21_dir / "scores.jsonl"
+            inf.FORECASTS = r21_dir / "forecasts.jsonl"
+            inf.ANOMALIES = r21_dir / "anomalies.jsonl"
+            inf.ROLLUP = r21_dir / "rollup.json"
+            now_rollup_ref = dt.datetime(2026, 6, 15, 18, 0)
+            # 10 scores within last 24h by target_utc under active model_v2 (5 realtime @ 4m delay, 5 catchup @ 24m delay)
+            v2_recent = [
+                _make_synth_score_row(
+                    i,
+                    day_offset=5,  # 2026-06-15T14:00..15:00Z -> target_utc ~3.5h before now_rollup_ref
+                    model_ver="20260615_050000",
+                    reason="realtime" if i < 5 else "catchup",
+                    delay_min=4.0 if i < 5 else 24.0,
+                )
+                for i in range(10)
+            ]
+            # 2 scores from older target_utc (2026-06-13, >48h old) under retired model_v1, BUT scored_utc is just 5 min ago!
+            v1_old_target_late_scored = [
+                _make_synth_score_row(
+                    i,
+                    day_offset=3,  # 2026-06-13 -> target_utc > 24h before now_rollup_ref
+                    model_ver="20260613_050000",
+                    reason="catchup",
+                    delay_min=50.0,
+                )
+                for i in range(2)
+            ]
+            for s_row in v1_old_target_late_scored:
+                s_row["scored_utc"] = inf.iso(now_rollup_ref - dt.timedelta(minutes=5))
+            for s_row in v2_recent + v1_old_target_late_scored:
+                inf.append_jsonl(inf.SCORES, s_row)
+            r_doc = inf.rollup(
+                "ok",
+                None,
+                {"model": {"model_version": "20260615_050000"}},
+                now_override=now_rollup_ref,
+            )
+        finally:
+            inf.SCORES, inf.FORECASTS, inf.ANOMALIES, inf.ROLLUP = orig_paths_21
+
+        s24_h30 = (r_doc.get("scores_last_24h") or {}).get("h30") or {}
+        eff_24 = s24_h30.get("effective_lead_min") or {}
+        by_rsn = s24_h30.get("by_forecast_reason") or {}
+        by_mv = r_doc.get("scores_by_model_version") or {}
+        check(
+            "Wave 2a.3 rollup windows 24h scores by target_utc, summarizes effective_lead_min by reason, and isolates scores_by_model_version",
+            (r_doc.get("scores_last_24h") or {}).get("window_basis") == "target_utc"
+            and (r_doc.get("scores_last_24h") or {}).get("scored") == 10
+            and (r_doc.get("scores_all_time") or {}).get("scored") == 12
+            and abs(float(eff_24.get("realtime_mean_min")) - 26.0) < 1e-6
+            and abs(float(eff_24.get("mean_min")) - 16.0) < 1e-6
+            and (by_rsn.get("realtime") or {}).get("n") == 5
+            and (by_rsn.get("catchup") or {}).get("n") == 5
+            and r_doc.get("active_model_version") == "20260615_050000"
+            and (r_doc.get("active_model_scores") or {}).get("scored") == 10
+            and (by_mv.get("20260615_050000") or {}).get("scored") == 10
+            and (by_mv.get("20260613_050000") or {}).get("scored") == 2
+            and (((by_mv.get("20260615_050000") or {}).get("h30") or {}).get("stage1_site_refl") or {}).get("mae_skill_vs_persistence") is not None
+            and (((by_mv.get("20260613_050000") or {}).get("h30") or {}).get("stage1_site_refl") or {}).get("mae_skill_vs_persistence") is None,
+            str({
+                "s24": (r_doc.get("scores_last_24h") or {}).get("scored"),
+                "eff": eff_24,
+                "active_mv": r_doc.get("active_model_version"),
+                "mvs": {k: v.get("scored") for k, v in by_mv.items()},
+            }),
+        )
+
+        # 21f. register_tasks.ps1 schedules WeatherML-HourlyInfer at 10-minute repetition starting at 00:04
+        reg_ps1_text = (REPO / "trainer" / "tasks" / "register_tasks.ps1").read_text(encoding="utf-8")
+        check(
+            "Wave 2a.3 register_tasks.ps1 schedules WeatherML-HourlyInfer every 10 minutes at :04",
+            "WeatherML-HourlyInfer" in reg_ps1_text
+            and "-RepetitionInterval (New-TimeSpan -Minutes 10)" in reg_ps1_text
+            and "-At '00:04'" in reg_ps1_text,
+            reg_ps1_text,
+        )
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
@@ -2458,6 +2743,20 @@ def test_end_to_end_pipeline() -> None:
             ((h30_all.get("stage1_site_refl") or {}).get("n_paired_advection") or 0) >= 1
             and ((h30_all.get("stage2_full_grid_refl") or {}).get("n_paired_advection") or 0) >= 1,
             str({"s1": h30_all.get("stage1_site_refl"), "s2": h30_all.get("stage2_full_grid_refl")}),
+        )
+        check(
+            "e2e Wave 2a.3 rollup includes target_utc window_basis, effective_lead_min, categorical/FSS blocks, by_forecast_reason, and scores_by_model_version",
+            lf.get("reason") in ("realtime", "catchup")
+            and isinstance(lf.get("issue_delay_min"), (int, float))
+            and isinstance(lf.get("effective_lead_min"), dict)
+            and (rollup.get("scores_last_24h") or {}).get("window_basis") == "target_utc"
+            and "effective_lead_min" in h30_all
+            and "stage1_site_categorical" in h30_all
+            and "stage2_grid_spatial" in h30_all
+            and "by_forecast_reason" in h30_all
+            and isinstance(rollup.get("scores_by_model_version"), dict)
+            and rollup.get("active_model_version") in (rollup.get("scores_by_model_version") or {}),
+            str(list(h30_all.keys())),
         )
         last_fc_line = json.loads((work_dir / "logs" / "inference_forecasts.jsonl").read_text(encoding="utf-8").splitlines()[0])
         check(

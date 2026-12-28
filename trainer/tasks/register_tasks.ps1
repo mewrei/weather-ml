@@ -15,18 +15,19 @@ Register-ScheduledTask -TaskName 'WeatherML-DailyTrain' -Action $dailyAction -Tr
     -Settings $dailySettings -Force `
     -Description 'Daily weather-ML training: NEXRAD gridding, Stage 1 LightGBM, Stage 2 U-Net, LM Studio VRAM handoff.'
 
-# Hourly live inference + scoring at :15 past each hour
+# 10-minute live inference + scoring at :04, :14, :24, :34, :44, :54 past each hour
+# (TaskName 'WeatherML-HourlyInfer' and run_hourly_inference.ps1 are kept for in-place re-registration)
 $inferAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
     -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Src\run_hourly_inference.ps1`"" `
     -WorkingDirectory $RepoTrainer
-$inferTrigger = New-ScheduledTaskTrigger -Daily -At '00:15'
-$inferTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:15' `
-    -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
+$inferTrigger = New-ScheduledTaskTrigger -Daily -At '00:04'
+$inferTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:04' `
+    -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
 $inferSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 8) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName 'WeatherML-HourlyInfer' -Action $inferAction -Trigger $inferTrigger `
     -Settings $inferSettings -Force `
-    -Description 'Hourly CPU live inference + retrospective scoring + anomaly logging for weather-ML (does not touch LM Studio).'
+    -Description '10-minute CPU live inference + bounded catch-up + retrospective verification for weather-ML (does not touch LM Studio).'
 
 # Orphaned train.lock + LM Studio reload watchdog every 15 minutes
 $watchdogAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
