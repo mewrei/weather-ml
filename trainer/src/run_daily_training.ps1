@@ -5,13 +5,15 @@
   Persists cache\lmstudio_restore.json before unload so watchdog_training_lock.ps1 / run_hourly_inference.ps1 can
   restore LM Studio even if this process is terminated externally.
   Paths and the data share come from .env (see .env.example).
-  Usage: powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\trainer\src\run_daily_training.ps1 [-SmokeTest] [-ForcePromote] [-NoPromote] [-ReseedBenchmark]
+  Usage: powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\trainer\src\run_daily_training.ps1 [-SmokeTest] [-ForcePromote] [-NoPromote] [-ReseedBenchmark] [-ForceRetrain] [-EvalConfirmation]
 #>
 param(
     [switch]$SmokeTest,
     [switch]$ForcePromote,
     [switch]$NoPromote,
-    [switch]$ReseedBenchmark
+    [switch]$ReseedBenchmark,
+    [switch]$ForceRetrain,
+    [switch]$EvalConfirmation
 )
 
 $ErrorActionPreference = 'Continue'
@@ -55,13 +57,14 @@ $exitCode = 0
 $failureReason = ''
 $haveLock = $false
 $lmsTouched = $false
+$skipNotNeeded = $false
 $modelsToRestore = @()
 $canProceed = $true
 
 # NOTE: Never use early `return` inside `try`: in PowerShell script scope, `return` inside `try` runs `finally`
 # and terminates the script before reaching `exit $exitCode`, masking non-zero exit codes as 0 in Task Scheduler.
 try {
-    Log "=== WeatherML daily training start (SmokeTest=$SmokeTest ForcePromote=$ForcePromote NoPromote=$NoPromote ReseedBenchmark=$ReseedBenchmark) ==="
+    Log "=== WeatherML daily training start (SmokeTest=$SmokeTest ForcePromote=$ForcePromote NoPromote=$NoPromote ReseedBenchmark=$ReseedBenchmark ForceRetrain=$ForceRetrain EvalConfirmation=$EvalConfirmation) ==="
 
     # ---- lockfile (check PID liveness + process name; restore LM Studio before clearing any orphaned lock/manifest)
     $lockState = Get-WeatherMlLockState -LockFile $LockFile -MaxHours 4.0
@@ -115,7 +118,20 @@ try {
         }
     }
 
-    if ($canProceed) {
+    # ---- Wave 2b (R6) retrain trigger check BEFORE unloading LM Studio (avoids 26-min daily LLM downtime on quiet days)
+    if ($canProceed -and -not ($SmokeTest -or $ForcePromote -or $ReseedBenchmark -or $ForceRetrain -or $EvalConfirmation)) {
+        Log "Checking retrain triggers (train_weather.py --check-retrain-needed) before touching LM Studio..."
+        & $Python -u -W ignore (Join-Path $Src 'train_weather.py') --check-retrain-needed 2>&1 | ForEach-Object { "$_" }
+        $chkRc = $LASTEXITCODE
+        if ($chkRc -eq 10) {
+            Log "Retrain trigger gate returned 10 (no new storm event, < min new wet samples, and age < max days); leaving LM Studio loaded."
+            $skipNotNeeded = $true
+        } elseif ($chkRc -ne 0) {
+            Log "WARNING: --check-retrain-needed exited with $chkRc; proceeding with training run."
+        }
+    }
+
+    if ($canProceed -and -not $skipNotNeeded) {
         # ---- LM Studio: record manifest to disk BEFORE unloading so external kills can recover
         LogGpu "before LM Studio unload"
         if (Test-Path -LiteralPath $Lms) {
@@ -168,6 +184,7 @@ try {
         if ($ForcePromote) { $trainArgs += '--force-promote' }
         if ($NoPromote) { $trainArgs += '--no-promote' }
         if ($ReseedBenchmark) { $trainArgs += '--reseed-benchmark' }
+        if ($EvalConfirmation) { $trainArgs += '--eval-confirmation' }
         Log "Running train_weather.py $trainArgs"
         & $Python -u -W ignore (Join-Path $Src 'train_weather.py') @trainArgs 2>&1 | ForEach-Object { "$_" }
         $trainRc = $LASTEXITCODE

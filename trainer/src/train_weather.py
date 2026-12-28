@@ -51,16 +51,19 @@ CKPT = ROOT / "checkpoints"
 CURRENT_PTR = CKPT / "current.json"
 ACTIVE_SUMMARY = CKPT / "active_summary.json"
 BENCHMARK_FILE = CKPT / "benchmark_groups.json"
+CONFIRMATION_FILE = CKPT / "confirmation_groups.json"
 LOGS = cfg.LOGS
 
 NLAT, NLON = cfg.NLAT, cfg.NLON
 LAT0, LON0, STEP = cfg.LAT0, cfg.LON0, cfg.STEP
 SITE_LAT, SITE_LON = cfg.SITE_LAT, cfg.SITE_LON
 BOX_KM = cfg.BOX_KM
+MULTISCALE_BOX_KM: tuple[tuple[str, float], ...] = (("5km", 5.0), ("25km", 25.0))
 OUT_H, OUT_W = 232, 368          # GOES native is (231, 364); pad to multiples of 8
 SLOT = dt.timedelta(minutes=10)
 HIST_OFFSETS = (-30, -20, -10, 0)  # stacked input frames
 LEADS = (0, 30, 60)
+RADAR_FWD_OFFSETS = (10, 20, 30, 40, 50, 60)
 BANDS = ["CMI_C02", "CMI_C07", "CMI_C08", "CMI_C09", "CMI_C13", "CMI_C14", "CMI_C15"]
 
 OUT_CH = ["refl_p30", "refl_p60", "prate_p30"]
@@ -68,14 +71,36 @@ REFL_SCALE = 70.0
 REFL_MAX_CLIP = 85.0
 PRATE_SCALE = 100.0
 WET_DBZ_THRESHOLD = 20.0
+RETRAIN_SKIP_EXIT_CODE = 10
 
 STAGE1_TARGETS = ("y_refl_30", "y_refl_60", "y_prate_30", "y_prate_60")
+STAGE1_MULTISCALE_TARGETS = ("y_refl_5km_30", "y_refl_5km_60", "y_refl_25km_30", "y_refl_25km_60")
 STAGE1_PROB_SPECS = (
     ("prob_refl20_30", "y_refl_30", 20.0),
     ("prob_refl35_30", "y_refl_30", 35.0),
     ("prob_refl20_60", "y_refl_60", 20.0),
     ("prob_refl35_60", "y_refl_60", 35.0),
+    ("prob_refl20_25km_30", "y_refl_25km_30", 20.0),
+    ("prob_refl35_25km_30", "y_refl_25km_30", 35.0),
+    ("prob_refl20_25km_60", "y_refl_25km_60", 20.0),
+    ("prob_refl35_25km_60", "y_refl_25km_60", 35.0),
+    ("prob_precip_site_60", "y_refl_5km_max60", 20.0),
 )
+
+PRIMARY_SUCCESS_METRIC = {
+    "id": "bss_25km_35dbz_mean_30_60_vs_advection",
+    "name": "Mean Brier Skill Score of P(>=35 dBZ within 25 km) at +30/+60 min vs semi-Lagrangian advection",
+    "probability_keys": ["prob_refl35_25km_30", "prob_refl35_25km_60"],
+    "fallback_probability_keys": ["prob_refl20_25km_30", "prob_refl20_25km_60"],
+    "companion_metrics": [
+        "bss_25km_35dbz_vs_persistence",
+        "prob_precip_site_60_bss_vs_advection",
+        "csi20_25km",
+        "csi35_25km",
+        "wet_only_rmse_25km",
+    ],
+    "stage2_status": "experimental_until_wave2c_online_track",
+}
 
 GOES_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})")
 RADAR_RE = re.compile(r"^(\d{8})_(\d{4})\.npz$")
@@ -191,7 +216,11 @@ def _resolve_ckpt_rel(ckpt_root: Path, rel_or_abs: str | None) -> Path | None:
 
 
 def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
-    """Resolve active Stage 1 directory and Stage 2 checkpoint via current.json (with legacy fallback)."""
+    """Resolve active Stage 1 directory and Stage 2 checkpoint via current.json (with legacy fallback).
+
+    Wave 2b (R6): supports decoupled per-stage pointers (`stage1_run_id`, `stage2_run_id`, and per-stage
+    split provenance) while remaining 100% compatible with pre-Wave-2b single-run `current.json` pointers.
+    """
     base = ckpt_root or CKPT
     ptr_file = base / "current.json"
     active_summ = base / "active_summary.json"
@@ -220,18 +249,42 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
                             bm_g = list(sp.get("benchmark_groups") or [])
                     except Exception:
                         pass
+                s1_tr = list(ptr.get("stage1_train_groups") or tr_g)
+                s1_va = list(ptr.get("stage1_val_groups") or va_g)
+                s1_bm = list(ptr.get("stage1_benchmark_groups") or bm_g)
+                s2_tr = list(ptr.get("stage2_train_groups") or tr_g)
+                s2_va = list(ptr.get("stage2_val_groups") or va_g)
+                s2_bm = list(ptr.get("stage2_benchmark_groups") or bm_g)
+                rid = ptr.get("run_id")
+                s1_rid = ptr.get("stage1_run_id") or rid
+                s2_rid = ptr.get("stage2_run_id") or rid
                 return {
                     "source": "current.json",
-                    "run_id": ptr.get("run_id"),
+                    "run_id": rid,
                     "previous_run_id": ptr.get("previous_run_id"),
                     "promoted_utc": ptr.get("promoted_utc"),
+                    "stage1_run_id": s1_rid,
+                    "previous_stage1_run_id": ptr.get("previous_stage1_run_id"),
+                    "stage1_promoted_utc": ptr.get("stage1_promoted_utc") or ptr.get("promoted_utc"),
+                    "stage2_run_id": s2_rid,
+                    "previous_stage2_run_id": ptr.get("previous_stage2_run_id"),
+                    "stage2_promoted_utc": ptr.get("stage2_promoted_utc") or ptr.get("promoted_utc"),
                     "stage1_dir": s1,
                     "stage2_best": s2,
                     "summary_path": summ_path,
                     "train_groups": tr_g,
                     "val_groups": va_g,
                     "benchmark_groups": bm_g,
+                    "stage1_train_groups": s1_tr,
+                    "stage1_val_groups": s1_va,
+                    "stage1_benchmark_groups": s1_bm,
+                    "stage2_train_groups": s2_tr,
+                    "stage2_val_groups": s2_va,
+                    "stage2_benchmark_groups": s2_bm,
                     "has_split_provenance": bool(tr_g or va_g or bm_g),
+                    "stage1_has_split_provenance": bool(s1_tr or s1_va or s1_bm),
+                    "stage2_has_split_provenance": bool(s2_tr or s2_va or s2_bm),
+                    "legacy_backup_dir": ptr.get("legacy_backup_dir"),
                 }
         except Exception:
             pass
@@ -242,13 +295,28 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
         "run_id": None,
         "previous_run_id": None,
         "promoted_utc": None,
+        "stage1_run_id": None,
+        "previous_stage1_run_id": None,
+        "stage1_promoted_utc": None,
+        "stage2_run_id": None,
+        "previous_stage2_run_id": None,
+        "stage2_promoted_utc": None,
         "stage1_dir": s1_legacy,
         "stage2_best": s2_legacy,
         "summary_path": active_summ if active_summ.is_file() else latest_summ,
         "train_groups": [],
         "val_groups": [],
         "benchmark_groups": [],
+        "stage1_train_groups": [],
+        "stage1_val_groups": [],
+        "stage1_benchmark_groups": [],
+        "stage2_train_groups": [],
+        "stage2_val_groups": [],
+        "stage2_benchmark_groups": [],
         "has_split_provenance": False,
+        "stage1_has_split_provenance": False,
+        "stage2_has_split_provenance": False,
+        "legacy_backup_dir": None,
     }
 
 
@@ -385,10 +453,10 @@ _GOES_CFG_HASH = hashlib.sha1(
     f"{OUT_H}x{OUT_W}|{cfg.LAT_MIN:.4f},{cfg.LAT_MAX:.4f},{cfg.LON_MIN:.4f},{cfg.LON_MAX:.4f}".encode()
 ).hexdigest()[:8]
 _RADAR_CFG_HASH = hashlib.sha1(
-    f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{SITE_LAT:.4f},{SITE_LON:.4f},{BOX_KM:.3f}".encode()
+    f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{SITE_LAT:.4f},{SITE_LON:.4f},{BOX_KM:.3f}|5km,25km".encode()
 ).hexdigest()[:8]
 GOES_CACHE_PREFIX = f"v2_{_GOES_CFG_HASH}_"
-RADAR_CACHE_PREFIX = f"v5_{_RADAR_CFG_HASH}_"
+RADAR_CACHE_PREFIX = f"v6_{_RADAR_CFG_HASH}_"
 MIN_SITE_REFL_VALID = 0.5
 
 
@@ -807,8 +875,8 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
         out["prate"] = np.clip(p, 0, None).astype(np.float16)
     if mesh is not None:
         out["mesh_max"] = np.float32(np.nanmax(mesh)) if np.isfinite(mesh).any() else np.float32(np.nan)
-    # Site box scalars on the native MRMS grid.
-    # Clamp sub-zero clear-air returns (e.g. -8 dBZ) to 0.0 dBZ ONLY when >= 50% of the site box has valid
+    # Site box scalars on the native MRMS grid (50 km default + Wave 2b R5 5 km & 25 km hyperlocal boxes).
+    # Clamp sub-zero clear-air returns (e.g. -8 dBZ) to 0.0 dBZ ONLY when >= 50% of the box has valid
     # radar coverage; when reflectivity is missing or coverage < 0.5, emit NaN so the slot is treated as absent.
     li, lj = site_box_indices()
     box = refl[np.ix_(li, lj)]
@@ -819,6 +887,16 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
     else:
         raw_site_max = float(np.nanmax(box)) if np.isfinite(box).any() else 0.0
         out["site_refl_max"] = np.float32(max(0.0, raw_site_max))
+    for tag, hkm in MULTISCALE_BOX_KM:
+        li_m, lj_m = site_box_indices_km(hkm)
+        sub_b = refl[np.ix_(li_m, lj_m)]
+        sub_cov = float(cov_mask[np.ix_(li_m, lj_m)].mean()) if sub_b.size else 0.0
+        out[f"site_{tag}_refl_valid"] = np.float32(sub_cov)
+        if refl_missing or sub_cov < MIN_SITE_REFL_VALID:
+            out[f"site_{tag}_refl_max"] = np.float32(np.nan)
+        else:
+            raw_sub_max = float(np.nanmax(sub_b)) if np.isfinite(sub_b).any() else 0.0
+            out[f"site_{tag}_refl_max"] = np.float32(max(0.0, raw_sub_max))
     if pr is not None and not refl_missing and box_cov >= MIN_SITE_REFL_VALID:
         pb = pr[np.ix_(li, lj)]
         pb_valid = float(np.isfinite(pb).mean()) if pb.size else 0.0
@@ -953,29 +1031,83 @@ def prune_stale_frame_cache(
     }
 
 
-_SITE_IDX = None
+_SITE_IDX_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 
 
-def site_box_indices():
-    global _SITE_IDX
-    if _SITE_IDX is None:
-        dlat = BOX_KM / 111.0
-        dlon = BOX_KM / (111.0 * math.cos(math.radians(SITE_LAT)))
+def site_box_indices_km(half_km: float) -> tuple[np.ndarray, np.ndarray]:
+    """Native radar grid indices within `half_km` of `(SITE_LAT, SITE_LON)` (always >=1 cell on coarse grids)."""
+    ckey = (
+        round(float(half_km), 3),
+        NLAT,
+        NLON,
+        round(float(LAT0), 5),
+        round(float(LON0), 5),
+        round(float(STEP), 5),
+        round(float(SITE_LAT), 5),
+        round(float(SITE_LON), 5),
+    )
+    if ckey not in _SITE_IDX_CACHE:
+        dlat = float(half_km) / 111.0
+        dlon = float(half_km) / (111.0 * max(0.1, math.cos(math.radians(SITE_LAT))))
         lats = LAT0 - STEP * np.arange(NLAT)
         lons = LON0 + STEP * np.arange(NLON)
         li = np.where(np.abs(lats - SITE_LAT) <= dlat)[0]
         lj = np.where(np.abs(lons - SITE_LON) <= dlon)[0]
-        _SITE_IDX = (li, lj)
-    return _SITE_IDX
+        if li.size == 0 and lats.size > 0:
+            li = np.array([int(np.argmin(np.abs(lats - SITE_LAT)))], dtype=np.intp)
+        if lj.size == 0 and lons.size > 0:
+            lj = np.array([int(np.argmin(np.abs(lons - SITE_LON)))], dtype=np.intp)
+        _SITE_IDX_CACHE[ckey] = (li, lj)
+    return _SITE_IDX_CACHE[ckey]
+
+
+def site_box_indices():
+    return site_box_indices_km(BOX_KM)
+
+
+def resized_box_slices_km(half_km: float) -> tuple[slice, slice]:
+    li, lj = site_box_indices_km(half_km)
+    r0 = max(0, min(OUT_H - 1, int(math.floor(li.min() * OUT_H / max(1, NLAT)))))
+    r1 = max(r0 + 1, min(OUT_H, int(math.ceil((li.max() + 1) * OUT_H / max(1, NLAT)))))
+    c0 = max(0, min(OUT_W - 1, int(math.floor(lj.min() * OUT_W / max(1, NLON)))))
+    c1 = max(c0 + 1, min(OUT_W, int(math.ceil((lj.max() + 1) * OUT_W / max(1, NLON)))))
+    return slice(r0, r1), slice(c0, c1)
 
 
 def resized_site_box_slices() -> tuple[slice, slice]:
-    li, lj = site_box_indices()
-    r0 = int(math.floor(li.min() * OUT_H / NLAT))
-    r1 = int(math.ceil((li.max() + 1) * OUT_H / NLAT))
-    c0 = int(math.floor(lj.min() * OUT_W / NLON))
-    c1 = int(math.ceil((lj.max() + 1) * OUT_W / NLON))
-    return slice(max(r0, 0), min(r1, OUT_H)), slice(max(c0, 0), min(c1, OUT_W))
+    return resized_box_slices_km(BOX_KM)
+
+
+def extra_site_box_slices() -> dict[str, tuple[slice, slice]]:
+    return {tag: resized_box_slices_km(hkm) for tag, hkm in MULTISCALE_BOX_KM}
+
+
+def _radar_box_max_dbz(r: dict | None, tag: str | None = None) -> float:
+    """Resolve clipped >=0 dBZ site-box max (50 km default, or '5km'/'25km' multi-scale) from cached or synthetic radar dict."""
+    if not is_site_radar_valid(r) or r is None:
+        return np.nan
+    if tag is None:
+        if "site_refl_max" in r and math.isfinite(float(r["site_refl_max"])):
+            return max(0.0, min(REFL_MAX_CLIP, float(r["site_refl_max"])))
+        rs, cs = resized_site_box_slices()
+    else:
+        vk = f"site_{tag}_refl_valid"
+        mk = f"site_{tag}_refl_max"
+        if vk in r and (not math.isfinite(float(r[vk])) or float(r[vk]) < MIN_SITE_REFL_VALID):
+            return np.nan
+        if mk in r and math.isfinite(float(r[mk])):
+            return max(0.0, min(REFL_MAX_CLIP, float(r[mk])))
+        hkm = dict(MULTISCALE_BOX_KM).get(tag, BOX_KM)
+        rs, cs = resized_box_slices_km(hkm)
+    if "refl" in r:
+        arr = np.asarray(r["refl"], dtype=np.float32)
+        if arr.shape == (OUT_H, OUT_W):
+            sub = arr[rs, cs]
+            if np.isfinite(sub).any():
+                return max(0.0, min(REFL_MAX_CLIP, float(np.nanmax(sub))))
+    if tag is not None and "site_refl_max" in r and math.isfinite(float(r["site_refl_max"])):
+        return max(0.0, min(REFL_MAX_CLIP, float(r["site_refl_max"])))
+    return np.nan
 
 
 def radar_km_per_pixel() -> tuple[float, float]:
@@ -1580,6 +1712,36 @@ def build_feature_row(
     return row
 
 
+def build_stage1_anchor_helpers(r0: dict | None, adv_fc: dict | None) -> dict[str, float]:
+    """Shared multi-scale persistence & semi-Lagrangian advection helper columns (prefixed with `_` so schema_hash is untouched)."""
+    r0_ok = is_site_radar_valid(r0) and r0 is not None
+    p_prate = (
+        max(0.0, float(r0["site_prate_max"]))
+        if (r0_ok and r0 is not None and "site_prate_max" in r0 and math.isfinite(float(r0["site_prate_max"])))
+        else np.nan
+    )
+    helpers: dict[str, float] = {
+        "_persist_prate_t0": p_prate,
+        "_persist_refl_5km_t0": _radar_box_max_dbz(r0, "5km") if r0_ok else np.nan,
+        "_persist_refl_25km_t0": _radar_box_max_dbz(r0, "25km") if r0_ok else np.nan,
+    }
+    adv_avail = isinstance(adv_fc, dict) and bool(adv_fc.get("available"))
+    adv_site = (adv_fc.get("site") or {}) if adv_avail and isinstance(adv_fc, dict) else {}
+    for lead in (30, 60):
+        ar = adv_site.get(f"site_refl_max_{lead}")
+        ap = adv_site.get(f"site_prate_max_{lead}")
+        helpers[f"_advect_refl_{lead}"] = float(ar) if (ar is not None and math.isfinite(float(ar))) else np.nan
+        helpers[f"_advect_prate_{lead}"] = float(ap) if (ap is not None and math.isfinite(float(ap))) else np.nan
+        for tag, _hkm in MULTISCALE_BOX_KM:
+            ax = adv_site.get(f"site_{tag}_refl_max_{lead}")
+            helpers[f"_advect_refl_{tag}_{lead}"] = float(ax) if (ax is not None and math.isfinite(float(ax))) else np.nan
+    a5_30 = helpers["_advect_refl_5km_30"]
+    a5_60 = helpers["_advect_refl_5km_60"]
+    fin_a5 = [v for v in (a5_30, a5_60) if math.isfinite(v)]
+    helpers["_advect_refl_5km_max60"] = float(max(fin_a5)) if fin_a5 else np.nan
+    return helpers
+
+
 def featurize_samples(
     lst: list[dict],
     goes_arr: dict,
@@ -1598,6 +1760,8 @@ def featurize_samples(
             columns=[
                 *STAGE1_FEATURE_COLUMNS,
                 "_persist_prate_t0",
+                "_persist_refl_5km_t0",
+                "_persist_refl_25km_t0",
                 "_radar_lag_min",
                 "_legacy_doy_sin",
                 "_legacy_doy_cos",
@@ -1605,7 +1769,14 @@ def featurize_samples(
                 "_advect_refl_60",
                 "_advect_prate_30",
                 "_advect_prate_60",
+                "_advect_refl_5km_30",
+                "_advect_refl_5km_60",
+                "_advect_refl_25km_30",
+                "_advect_refl_25km_60",
+                "_advect_refl_5km_max60",
                 *STAGE1_TARGETS,
+                *STAGE1_MULTISCALE_TARGETS,
+                "y_refl_5km_max60",
                 "group",
             ]
         )
@@ -1619,6 +1790,7 @@ def featurize_samples(
 
     km_y, km_x = radar_km_per_pixel()
     rs_box, cs_box = resized_site_box_slices()
+    extra_boxes = extra_site_box_slices()
     spatial_memo: dict[int, dict[str, tuple[float, float, float, float]]] = {}
     rows = []
     for s in lst:
@@ -1643,6 +1815,7 @@ def featurize_samples(
             lag_min=sel["lag_min"],
             horizons=(30, 60),
             site_box_slices=(rs_box, cs_box),
+            extra_box_slices=extra_boxes,
             km_per_px_y=km_y,
             km_per_px_x=km_x,
             refl_max_clip=REFL_MAX_CLIP,
@@ -1659,17 +1832,12 @@ def featurize_samples(
             adv_forecast=adv_fc,
             spatial_memo=spatial_memo,
         )
-        f["_persist_prate_t0"] = f["radar_site_prate_max_t0"]
+        f.update(build_stage1_anchor_helpers(sel["r0"], adv_fc))
         f["_radar_lag_min"] = float(sel["lag_min"]) if sel["lag_min"] is not None else np.nan
         legacy_doy = compute_legacy_doy_features(s["t"])
         f["_legacy_doy_sin"] = legacy_doy["doy_sin"]
         f["_legacy_doy_cos"] = legacy_doy["doy_cos"]
-        adv_site = adv_fc.get("site") or {}
         for lead in (30, 60):
-            ar = adv_site.get(f"site_refl_max_{lead}")
-            ap = adv_site.get(f"site_prate_max_{lead}")
-            f[f"_advect_refl_{lead}"] = float(ar) if (ar is not None and math.isfinite(float(ar))) else np.nan
-            f[f"_advect_prate_{lead}"] = float(ap) if (ap is not None and math.isfinite(float(ap))) else np.nan
             r = _radar_of(s, lead)
             f[f"y_refl_{lead}"] = max(0.0, float(r["site_refl_max"])) if r is not None else np.nan
             f[f"y_prate_{lead}"] = (
@@ -1677,6 +1845,14 @@ def featurize_samples(
                 if (r is not None and "site_prate_max" in r and math.isfinite(float(r["site_prate_max"])))
                 else np.nan
             )
+            f[f"y_refl_5km_{lead}"] = _radar_box_max_dbz(r, "5km") if r is not None else np.nan
+            f[f"y_refl_25km_{lead}"] = _radar_box_max_dbz(r, "25km") if r is not None else np.nan
+        fwd_5km = [
+            v
+            for fwd_lead in RADAR_FWD_OFFSETS
+            if math.isfinite(v := _radar_box_max_dbz(_radar_of(s, fwd_lead), "5km"))
+        ]
+        f["y_refl_5km_max60"] = float(max(fwd_5km)) if fwd_5km else np.nan
         f["group"] = s["group"]
         rows.append(f)
     return pd.DataFrame(rows)
@@ -1700,7 +1876,7 @@ def apply_platt_calibration(raw_prob: np.ndarray, cal: dict | None) -> np.ndarra
 
 
 def load_stage1_bundle(s1_dir: Path) -> dict:
-    """Load Stage 1 regressors, direct fallbacks, exceedance classifiers, and schema metadata."""
+    """Load Stage 1 regressors, multi-scale regressors, direct fallbacks, exceedance classifiers, and schema metadata."""
     import lightgbm as lgb
 
     fc_path = s1_dir / "feature_columns.json"
@@ -1715,6 +1891,8 @@ def load_stage1_bundle(s1_dir: Path) -> dict:
     )
     models = {}
     direct_models = {}
+    multiscale_models = {}
+    direct_multiscale_models = {}
     prob_models = {}
     for tgt in STAGE1_TARGETS:
         p = s1_dir / f"{tgt}.txt"
@@ -1723,6 +1901,13 @@ def load_stage1_bundle(s1_dir: Path) -> dict:
         dp = s1_dir / f"direct_{tgt}.txt"
         if dp.is_file():
             direct_models[tgt] = lgb.Booster(model_file=str(dp))
+    for tgt in STAGE1_MULTISCALE_TARGETS:
+        p = s1_dir / f"{tgt}.txt"
+        if p.is_file():
+            multiscale_models[tgt] = lgb.Booster(model_file=str(p))
+        dp = s1_dir / f"direct_{tgt}.txt"
+        if dp.is_file():
+            direct_multiscale_models[tgt] = lgb.Booster(model_file=str(dp))
     for pname, _tgt, _thr in STAGE1_PROB_SPECS:
         pp = s1_dir / f"{pname}.txt"
         if pp.is_file():
@@ -1737,6 +1922,8 @@ def load_stage1_bundle(s1_dir: Path) -> dict:
         "prob_calibrators": meta.get("prob_calibrators", {}),
         "models": models,
         "direct_models": direct_models,
+        "multiscale_models": multiscale_models,
+        "direct_multiscale_models": direct_multiscale_models,
         "prob_models": prob_models,
         "meta": meta,
     }
@@ -1756,6 +1943,16 @@ def check_stage1_schema(bundle: dict, available_columns) -> list[str]:
 
 
 def _persist_series_for_target(df, tgt: str) -> np.ndarray:
+    if "5km" in tgt:
+        for col in ("_persist_refl_5km_t0", "radar_ring_0_25km_max_t0", "radar_site_max_t0"):
+            if col in df.columns:
+                return df[col].to_numpy(dtype=float)
+        return np.full(len(df), np.nan)
+    if "25km" in tgt:
+        for col in ("_persist_refl_25km_t0", "radar_ring_0_25km_max_t0", "radar_site_max_t0"):
+            if col in df.columns:
+                return df[col].to_numpy(dtype=float)
+        return np.full(len(df), np.nan)
     if "refl" in tgt:
         return df["radar_site_max_t0"].to_numpy(dtype=float) if "radar_site_max_t0" in df.columns else np.full(len(df), np.nan)
     for col in ("radar_site_prate_max_t0", "_persist_prate_t0"):
@@ -1766,7 +1963,13 @@ def _persist_series_for_target(df, tgt: str) -> np.ndarray:
 
 def _advect_series_for_target(df, tgt: str) -> np.ndarray:
     suffix = tgt[2:] if tgt.startswith("y_") else tgt
-    for col in (f"_advect_{suffix}", f"radar_advect_site_{suffix}"):
+    cands = [f"_advect_{suffix}", f"radar_advect_site_{suffix}"]
+    if suffix == "refl_5km_max60":
+        cands.extend(["_advect_refl_5km_60", "radar_advect_site_refl_60"])
+    elif suffix.startswith(("refl_5km_", "refl_25km_")):
+        lead_part = suffix.rsplit("_", 1)[-1]
+        cands.append(f"radar_advect_site_refl_{lead_part}")
+    for col in cands:
         if col in df.columns:
             return df[col].to_numpy(dtype=float)
     return np.full(len(df), np.nan)
@@ -1781,8 +1984,35 @@ def _stage1_anchor_series(df, tgt: str, target_mode: str) -> np.ndarray:
     return p0
 
 
+def _predict_stage1_reg_map(
+    df_prep,
+    X,
+    Xd,
+    tmode: str,
+    model_map: dict,
+    direct_map: dict,
+) -> dict[str, np.ndarray]:
+    preds: dict[str, np.ndarray] = {}
+    for tgt, booster in model_map.items():
+        raw = np.asarray(booster.predict(X), dtype=float)
+        if tmode in ("residual", "advection_residual"):
+            anchor = _stage1_anchor_series(df_prep, tgt, tmode)
+            out = anchor + raw
+            miss = ~np.isfinite(anchor)
+            if miss.any():
+                if tgt in direct_map and Xd is not None:
+                    out[miss] = np.asarray(direct_map[tgt].predict(Xd.loc[miss]), dtype=float)
+                else:
+                    out[miss] = np.nan
+        else:
+            out = raw
+        hi = REFL_MAX_CLIP if "refl" in tgt else None
+        preds[tgt] = np.clip(out, 0.0, hi)
+    return preds
+
+
 def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Predict Stage 1 clipped targets (and calibrated exceedance probabilities) for a DataFrame of feature rows."""
+    """Predict canonical 4-key Stage 1 clipped targets (and all calibrated exceedance probabilities) for a DataFrame."""
     df_prep = prepare_df_for_stage1_bundle(bundle, df)
     absent = check_stage1_schema(bundle, df_prep.columns)
     if absent:
@@ -1792,22 +2022,7 @@ def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str
     X = df_prep.reindex(columns=bundle["feat_cols"]).astype(float)
     Xd = df_prep.reindex(columns=bundle["direct_feat_cols"]).astype(float) if bundle["direct_feat_cols"] else None
     tmode = bundle.get("target_mode", "direct")
-    preds: dict[str, np.ndarray] = {}
-    for tgt, booster in bundle["models"].items():
-        raw = np.asarray(booster.predict(X), dtype=float)
-        if tmode in ("residual", "advection_residual"):
-            anchor = _stage1_anchor_series(df_prep, tgt, tmode)
-            out = anchor + raw
-            miss = ~np.isfinite(anchor)
-            if miss.any():
-                if tgt in bundle["direct_models"] and Xd is not None:
-                    out[miss] = np.asarray(bundle["direct_models"][tgt].predict(Xd.loc[miss]), dtype=float)
-                else:
-                    out[miss] = np.nan
-        else:
-            out = raw
-        hi = REFL_MAX_CLIP if "refl" in tgt else None
-        preds[tgt] = np.clip(out, 0.0, hi)
+    preds = _predict_stage1_reg_map(df_prep, X, Xd, tmode, bundle.get("models") or {}, bundle.get("direct_models") or {})
 
     probs: dict[str, np.ndarray] = {}
     calibrators = bundle.get("prob_calibrators") or {}
@@ -1815,6 +2030,23 @@ def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str
         raw_p = np.asarray(pbooster.predict(X), dtype=float)
         probs[pname] = apply_platt_calibration(raw_p, calibrators.get(pname))
     return preds, probs
+
+
+def predict_stage1_multiscale_df(bundle: dict, df) -> dict[str, np.ndarray]:
+    """Predict Wave 2b (R5) hyperlocal 5 km & 25 km Stage 1 targets without altering canonical 4-key `stage1` output."""
+    ms_models = bundle.get("multiscale_models") or {}
+    if not ms_models:
+        return {}
+    df_prep = prepare_df_for_stage1_bundle(bundle, df)
+    absent = check_stage1_schema(bundle, df_prep.columns)
+    if absent:
+        raise ValueError(f"Stage 1 feature schema mismatch; absent columns: {absent}")
+    if len(df_prep) == 0:
+        return {k: np.empty(0, dtype=float) for k in ms_models}
+    X = df_prep.reindex(columns=bundle["feat_cols"]).astype(float)
+    Xd = df_prep.reindex(columns=bundle["direct_feat_cols"]).astype(float) if bundle["direct_feat_cols"] else None
+    tmode = bundle.get("target_mode", "direct")
+    return _predict_stage1_reg_map(df_prep, X, Xd, tmode, ms_models, bundle.get("direct_multiscale_models") or {})
 
 
 # ---------------------------------------------------------------- sample index & stratified split
@@ -1826,7 +2058,7 @@ def build_samples(groups: list[Group], smoke: bool):
         for t in sorted(g.goes):
             if not all((t + dt.timedelta(minutes=o)) in g.goes for o in HIST_OFFSETS):
                 continue
-            tgts = {lead: g.radar.get(t + dt.timedelta(minutes=lead)) for lead in (*RADAR_HIST_OFFSETS, 30, 60)}
+            tgts = {lead: g.radar.get(t + dt.timedelta(minutes=lead)) for lead in (*RADAR_HIST_OFFSETS, *RADAR_FWD_OFFSETS)}
             if tgts[30] is None and tgts[60] is None:
                 continue
             n_seq += 1
@@ -1873,6 +2105,89 @@ def _group_storm_stats(by_group: dict[str, list], radar_arr: dict | None) -> dic
     return stats
 
 
+def _pick_quantile_groups(ordered_pool: list[str], k: int) -> list[str]:
+    """Deterministically select `k` interior quantile representatives across an ordered group list."""
+    n = len(ordered_pool)
+    if k <= 0 or n == 0:
+        return []
+    if k >= n:
+        return list(ordered_pool)
+    if k == 1:
+        return [ordered_pool[n // 2]]
+    out: list[str] = []
+    for i in range(k):
+        idx = min(n - 1, max(0, int(round((i + 0.5) * n / k - 0.5))))
+        cand = ordered_pool[idx]
+        if cand not in out:
+            out.append(cand)
+    if len(out) < k:
+        for cand in ordered_pool:
+            if cand not in out:
+                out.append(cand)
+                if len(out) == k:
+                    break
+    return out
+
+
+def resolve_confirmation_groups(
+    samples: list[dict],
+    radar_arr: dict | None = None,
+    ckpt_dir: Path | None = None,
+    *,
+    persist_confirmation: bool = False,
+    exclude_groups: set[str] | None = None,
+) -> set[str]:
+    """Resolve rarely-scored quarterly confirmation holdout groups (`R6`), kept strictly disjoint from train/val/benchmark."""
+    by_group: dict[str, list] = {}
+    for s in samples:
+        by_group.setdefault(s["group"], []).append(s)
+    if len(by_group) < 6:
+        env_c = [x.strip() for x in (cfg.env("WEATHER_ML_CONFIRMATION_GROUPS", "") or "").split(",") if x.strip()]
+        return {n for n in env_c if n in by_group and len(by_group) - len(env_c) >= 3}
+
+    gstats = _group_storm_stats(by_group, radar_arr)
+    names = sorted(by_group, key=lambda n: (gstats[n]["t_min"], n))
+    excl = set(exclude_groups or ())
+    env_conf = [x.strip() for x in (cfg.env("WEATHER_ML_CONFIRMATION_GROUPS", "") or "").split(",") if x.strip()]
+    conf_file = (ckpt_dir / "confirmation_groups.json") if ckpt_dir is not None else None
+
+    if env_conf:
+        return {n for n in env_conf if n in by_group and n not in excl}
+    if conf_file is not None and conf_file.is_file():
+        try:
+            saved = json.loads(conf_file.read_text(encoding="utf-8"))
+            cand = [n for n in (saved.get("groups") or []) if n in by_group and n not in excl]
+            if cand and len(cand) < len(names) - 3:
+                return set(cand)
+        except Exception as exc:
+            log(f"WARNING: failed to read {conf_file}: {exc!r}")
+
+    # Auto-create confirmation holdout once the catalog reaches >=24 total groups & >=12 stormy historical events
+    avail = [n for n in names if n not in excl]
+    stormy_hist = sorted(
+        [n for n in avail if gstats[n]["kind"] == "historical" and gstats[n]["is_stormy"]],
+        key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
+    )
+    live_avail = [n for n in avail if gstats[n]["kind"] == "live"]
+    if len(avail) >= 24 and len(stormy_hist) >= 12:
+        picked = set(_pick_quantile_groups(stormy_hist, 3))
+        interior_live = live_avail[1:-1] if len(live_avail) >= 4 else live_avail
+        picked.update(_pick_quantile_groups(interior_live, min(2, len(interior_live))))
+        if persist_confirmation and conf_file is not None and picked:
+            atomic_write_json(
+                conf_file,
+                {
+                    "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                    "purpose": "quarterly_confirmation_holdout_never_used_for_daily_promotion",
+                    "groups": sorted(picked),
+                    "group_stats": {n: gstats[n] for n in sorted(picked)},
+                },
+                default=str,
+            )
+        return picked
+    return set()
+
+
 def split_samples(
     samples: list[dict],
     radar_arr: dict | None = None,
@@ -1880,14 +2195,14 @@ def split_samples(
     persist_benchmark: bool = False,
     reseed_benchmark: bool = False,
 ):
-    """Stratified 3-way split: train, val (early stopping / epoch choice), and fixed storm+dry benchmark."""
+    """Stratified split: train, val (early stopping / epoch choice), and frozen multi-storm+live benchmark (`R6`)."""
     by_group: dict[str, list] = {}
     for s in samples:
         by_group.setdefault(s["group"], []).append(s)
     gstats = _group_storm_stats(by_group, radar_arr)
-    names = sorted(by_group, key=lambda n: (gstats[n]["t_min"], n))
+    all_names = sorted(by_group, key=lambda n: (gstats[n]["t_min"], n))
 
-    if len(names) < 2:
+    if len(all_names) < 2:
         ordered = sorted(samples, key=lambda s: s["t"])
         n = len(ordered)
         if n >= 24:
@@ -1896,21 +2211,42 @@ def split_samples(
             train = ordered[:k1]
             val = ordered[min(n, k1 + 6):k2]
             bench = ordered[min(n, k2 + 6):]
-            note = f"single group ({names}); chronological 70/15/15 split with 1-hour gaps"
+            note = f"single group ({all_names}); chronological 70/15/15 split with 1-hour gaps"
             return train, val, bench, note, "chronological_70_15_15"
         k = int(round(0.8 * n))
-        note = f"fewer than 2 events/days have paired frames ({names}); falling back to chronological 80/20 split with a 1-hour gap"
+        note = f"fewer than 2 events/days have paired frames ({all_names}); falling back to chronological 80/20 split with a 1-hour gap"
         return ordered[:k], ordered[min(n, k + 6):], [], note, "chronological_80_20"
 
-    # 1. Fixed benchmark selection (storm event + complete live day when available)
-    bench_names: set[str] = set()
-    bench_file = (ckpt_dir / "benchmark_groups.json") if ckpt_dir is not None else None
+    # 0. Reserve explicit/existing confirmation groups first so they never leak into train, val, or benchmark
     env_bench = [x.strip() for x in (cfg.env("WEATHER_ML_BENCHMARK_GROUPS", "") or "").split(",") if x.strip()]
+    bench_file = (ckpt_dir / "benchmark_groups.json") if ckpt_dir is not None else None
+    preexisting_bench: set[str] = set()
+    if env_bench:
+        preexisting_bench = {n for n in env_bench if n in by_group}
+    elif bench_file is not None and bench_file.is_file() and not reseed_benchmark:
+        try:
+            preexisting_bench = {
+                n for n in (json.loads(bench_file.read_text(encoding="utf-8")).get("groups") or []) if n in by_group
+            }
+        except Exception:
+            preexisting_bench = set()
+
+    confirm_names = resolve_confirmation_groups(
+        samples,
+        radar_arr=radar_arr,
+        ckpt_dir=ckpt_dir,
+        persist_confirmation=persist_benchmark,
+        exclude_groups=preexisting_bench,
+    )
+    names = [n for n in all_names if n not in confirm_names]
+
+    # 1. Fixed benchmark selection (scales to 3-5 stratified storm events + up to 3 live days as catalog grows)
+    bench_names: set[str] = set()
     total_stormy = sum(1 for n in names if gstats[n]["is_stormy"])
     previous_saved_groups: list[str] | None = None
 
     if env_bench:
-        bench_names = {n for n in env_bench if n in by_group}
+        bench_names = {n for n in env_bench if n in by_group and n not in confirm_names}
     elif bench_file is not None and bench_file.is_file():
         try:
             saved = json.loads(bench_file.read_text(encoding="utf-8"))
@@ -1922,7 +2258,7 @@ def split_samples(
                 missing_saved = [n for n in saved_groups if n not in by_group]
                 if missing_saved:
                     log(f"WARNING: benchmark_groups.json references missing group(s): {missing_saved}")
-                cand = [n for n in saved_groups if n in by_group]
+                cand = [n for n in saved_groups if n in by_group and n not in confirm_names]
                 if cand and len(cand) < len(names) - 1:
                     bench_names = set(cand)
                     has_storm = any(gstats[n]["is_stormy"] for n in cand)
@@ -1938,11 +2274,26 @@ def split_samples(
             [n for n in hist_names if gstats[n]["is_stormy"]],
             key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
         )
-        if len(stormy_hist) >= 3:
-            bench_names.add(stormy_hist[len(stormy_hist) // 2])
+        if len(stormy_hist) >= 15:
+            n_bh = 5
+        elif len(stormy_hist) >= 8:
+            n_bh = 3
+        elif len(stormy_hist) >= 3:
+            n_bh = 1
+        else:
+            n_bh = 0
+        if n_bh > 0:
+            bench_names.update(_pick_quantile_groups(stormy_hist, n_bh))
         elif len(hist_names) >= 3:
             bench_names.add(hist_names[len(hist_names) // 2])
-        if len(live_names) >= 3:
+
+        if len(live_names) >= 10:
+            interior_live = live_names[1:-1]
+            bench_names.update(_pick_quantile_groups(interior_live, 3))
+        elif len(live_names) >= 6:
+            interior_live = live_names[1:-1]
+            bench_names.update(_pick_quantile_groups(interior_live, 2))
+        elif len(live_names) >= 3:
             # pick an early full UTC day (avoid index -1 partial current day and index 0 partial first day)
             bench_names.add(live_names[1])
         if not bench_names:
@@ -1995,12 +2346,14 @@ def split_samples(
     if not val_names and len(rem) >= 2:
         val_names.add(rem[-1])
 
-    train = [s for s in samples if s["group"] not in val_names and s["group"] not in bench_names]
+    excluded_train = val_names | bench_names | confirm_names
+    train = [s for s in samples if s["group"] not in excluded_train]
     val = [s for s in samples if s["group"] in val_names]
     bench = [s for s in samples if s["group"] in bench_names]
     if not train:
         train, val = val, []
-    note = f"stratified event/day split: val={sorted(val_names)} benchmark={sorted(bench_names)}"
+    conf_suffix = f" confirmation={sorted(confirm_names)}" if confirm_names else ""
+    note = f"stratified event/day split: val={sorted(val_names)} benchmark={sorted(bench_names)}{conf_suffix}"
     return train, val, bench, note, "stratified_event_day"
 
 
@@ -2109,16 +2462,24 @@ def prob_metrics(
         "pod": float(hits / (hits + miss)) if (hits + miss) else None,
         "far": float(fa / (hits + fa)) if (hits + fa) else None,
     }
+    if clim_brier > 1e-12:
+        res["brier_skill_vs_climatology"] = float(1.0 - brier / clim_brier)
     if persist_bin is not None:
         pm = persist_bin[m]
         fin_p = np.isfinite(pm)
         if fin_p.any():
-            res["persistence_brier"] = float(np.mean((pm[fin_p].astype(float) - yf[fin_p]) ** 2))
+            p_brier = float(np.mean((pm[fin_p].astype(float) - yf[fin_p]) ** 2))
+            m_on_p = float(np.mean((pb[fin_p] - yf[fin_p]) ** 2))
+            res["persistence_brier"] = p_brier
+            res["brier_skill_vs_persistence"] = float(1.0 - m_on_p / p_brier) if p_brier > 1e-12 else None
     if advect_bin is not None:
         am = advect_bin[m]
         fin_a = np.isfinite(am)
         if fin_a.any():
-            res["advection_brier"] = float(np.mean((am[fin_a].astype(float) - yf[fin_a]) ** 2))
+            a_brier = float(np.mean((am[fin_a].astype(float) - yf[fin_a]) ** 2))
+            m_on_a = float(np.mean((pb[fin_a] - yf[fin_a]) ** 2))
+            res["advection_brier"] = a_brier
+            res["brier_skill_vs_advection"] = float(1.0 - m_on_a / a_brier) if a_brier > 1e-12 else None
     return res
 
 
@@ -2316,6 +2677,7 @@ def evaluate_stage2_model(
     P = [[] for _ in OUT_CH]
     Y = [[] for _ in OUT_CH]
     P0 = [[] for _ in OUT_CH]
+    by_group_p30: dict[str, dict[str, float]] = {}
     sample_imgs = None
     finite_all = True
     offset = 0
@@ -2333,6 +2695,22 @@ def evaluate_stage2_model(
             batch_samples = samples_subset[offset:offset + bsz]
             offset += bsz
             p0_batch = np.stack([_sample_persistence_refl_grid(s, radar_arr) for s in batch_samples], axis=0)
+            for bi, s_item in enumerate(batch_samples):
+                ok_0 = m_np[bi, 0] > 0
+                if not ok_0.any():
+                    continue
+                pp_b = np.clip(p_np[bi, 0][ok_0] * refl_scale, 0.0, REFL_MAX_CLIP)
+                yy_b = np.clip(y_np[bi, 0][ok_0] * refl_scale, 0.0, REFL_MAX_CLIP)
+                p0_b = p0_batch[bi][ok_0]
+                paired_b = np.isfinite(p0_b)
+                em_b = paired_b if paired_b.any() else np.ones_like(yy_b, dtype=bool)
+                fin_b = em_b & np.isfinite(pp_b) & np.isfinite(yy_b)
+                if fin_b.any():
+                    gname = str(s_item.get("group", "unknown"))
+                    rec_g = by_group_p30.setdefault(gname, {"n_pixels": 0.0, "sum_sq_err": 0.0})
+                    diff_b = pp_b[fin_b].astype(np.float64) - yy_b[fin_b].astype(np.float64)
+                    rec_g["n_pixels"] += float(fin_b.sum())
+                    rec_g["sum_sq_err"] += float(np.sum(diff_b * diff_b))
             for ci in range(3):
                 ok = m_np[:, ci] > 0
                 P[ci].append(p_np[:, ci][ok])
@@ -2341,7 +2719,7 @@ def evaluate_stage2_model(
                     P0[ci].append(p0_batch[ok])
             if sample_imgs is None:
                 sample_imgs = (x.float().cpu().numpy()[0], p_np[0], y_np[0], m_np[0])
-    res: dict = {"finite": finite_all}
+    res: dict = {"finite": finite_all, "by_group_refl_p30": by_group_p30}
     for ci, name in enumerate(OUT_CH):
         if not P[ci] or sum(len(a) for a in P[ci]) == 0:
             res[name] = {"n_pixels": 0}
@@ -2527,33 +2905,36 @@ def stage2_advection_baselines(samples_subset: list[dict], radar_of_fn) -> dict:
     return out
 
 
-# ---------------------------------------------------------------- promotion & safe pruning
+# ---------------------------------------------------------------- promotion, scorecard & safe pruning
 def evaluate_stage1_split(bundle: dict, df) -> dict:
     if len(df) == 0:
         return {}
     preds, probs = predict_stage1_df(bundle, df)
-    out: dict = {"targets": {}, "exceedance": {}}
-    for tgt, pred in preds.items():
-        mask = np.isfinite(df[tgt].to_numpy(dtype=float)) & np.isfinite(pred)
-        if not mask.any():
-            out["targets"][tgt] = {"n": 0}
-            continue
-        y = df[tgt].to_numpy(dtype=float)[mask]
-        p = pred[mask]
-        p0_all = _persist_series_for_target(df, tgt)
-        p0 = p0_all[mask]
-        adv_all = _advect_series_for_target(df, tgt)
-        adv_p = adv_all[mask]
-        if "refl" in tgt:
-            res = full_refl_eval(y, p, p0, advect=adv_p)
-        else:
-            res = reg_metrics(y, p)
-            if np.isfinite(p0).any():
-                res["persistence_baseline"] = reg_metrics(y, p0)
-            if np.isfinite(adv_p).any():
-                res["advection_baseline"] = reg_metrics(y, adv_p)
-        out["targets"][tgt] = res
-    p0_refl_all = _persist_series_for_target(df, "y_refl_30")
+    ms_preds = predict_stage1_multiscale_df(bundle, df)
+    out: dict = {"targets": {}, "multiscale_targets": {}, "exceedance": {}}
+    for bucket, pred_map in (("targets", preds), ("multiscale_targets", ms_preds)):
+        for tgt, pred in pred_map.items():
+            if tgt not in df.columns:
+                continue
+            mask = np.isfinite(df[tgt].to_numpy(dtype=float)) & np.isfinite(pred)
+            if not mask.any():
+                out[bucket][tgt] = {"n": 0}
+                continue
+            y = df[tgt].to_numpy(dtype=float)[mask]
+            p = pred[mask]
+            p0_all = _persist_series_for_target(df, tgt)
+            p0 = p0_all[mask]
+            adv_all = _advect_series_for_target(df, tgt)
+            adv_p = adv_all[mask]
+            if "refl" in tgt:
+                res = full_refl_eval(y, p, p0, advect=adv_p)
+            else:
+                res = reg_metrics(y, p)
+                if np.isfinite(p0).any():
+                    res["persistence_baseline"] = reg_metrics(y, p0)
+                if np.isfinite(adv_p).any():
+                    res["advection_baseline"] = reg_metrics(y, adv_p)
+            out[bucket][tgt] = res
     for pname, tgt, thr_dbz in STAGE1_PROB_SPECS:
         if pname not in probs or tgt not in df.columns:
             continue
@@ -2562,7 +2943,8 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
         if not ok.any():
             continue
         pthr = float(bundle.get("prob_thresholds", {}).get(pname, 0.5))
-        p0_bin = np.where(np.isfinite(p0_refl_all[ok]), (p0_refl_all[ok] >= thr_dbz).astype(float), np.nan)
+        p0_tgt = _persist_series_for_target(df, tgt)[ok]
+        p0_bin = np.where(np.isfinite(p0_tgt), (p0_tgt >= thr_dbz).astype(float), np.nan)
         adv_tgt = _advect_series_for_target(df, tgt)[ok]
         adv_bin = np.where(np.isfinite(adv_tgt), (adv_tgt >= thr_dbz).astype(float), np.nan)
         out["exceedance"][pname] = prob_metrics(
@@ -2575,6 +2957,163 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
     return out
 
 
+def load_group_regimes(root: Path) -> dict[str, str]:
+    """Map historical event names to meteorological regimes from discovered_events.json or event metadata.json."""
+    regimes: dict[str, str] = {}
+    hist = root / "historical"
+    if not hist.is_dir():
+        return regimes
+    disc = hist / "discovered_events.json"
+    if disc.is_file():
+        try:
+            raw = json.loads(disc.read_text(encoding="utf-8"))
+            ev_list = raw.get("events", []) if isinstance(raw, dict) else raw
+            if isinstance(ev_list, list):
+                for ev in ev_list:
+                    if isinstance(ev, dict) and ev.get("name") and ev.get("regime"):
+                        regimes[str(ev["name"])] = str(ev["regime"])
+        except Exception:
+            pass
+    for ev_dir in hist.iterdir():
+        if not ev_dir.is_dir():
+            continue
+        meta_p = ev_dir / "metadata.json"
+        if meta_p.is_file():
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8"))
+                if isinstance(m, dict) and m.get("regime"):
+                    regimes[ev_dir.name] = str(m["regime"])
+            except Exception:
+                pass
+    return regimes
+
+
+def evaluate_by_regime(bundle: dict, df, group_regimes: dict[str, str] | None = None) -> dict[str, dict]:
+    """Evaluate Stage 1 split broken out by storm regime / live background (`R4`/`R5`)."""
+    if len(df) == 0 or "group" not in df.columns:
+        return {}
+    reg_map = group_regimes or {}
+    g_series = df["group"].astype(str)
+    r_labels = g_series.map(
+        lambda g: reg_map.get(g, "live" if g.startswith("live_") else "historical_unclassified")
+    )
+    out: dict[str, dict] = {}
+    for reg_name in sorted(set(r_labels.tolist())):
+        sub = df.loc[r_labels == reg_name]
+        if len(sub) == 0:
+            continue
+        ev = evaluate_stage1_split(bundle, sub)
+        ev["n_rows"] = int(len(sub))
+        ev["groups"] = sorted(set(sub["group"].astype(str).tolist()))
+        out[str(reg_name)] = ev
+    return out
+
+
+def build_primary_scorecard(
+    s1_eval: dict,
+    *,
+    s2_metrics: dict | None = None,
+    s2_persist: dict | None = None,
+    s2_advect: dict | None = None,
+) -> dict:
+    """Build the locked-in Wave 2b (R5) primary scorecard centered on 25 km exceedance BSS vs advection."""
+    exc = (s1_eval or {}).get("exceedance") or {}
+    ms = (s1_eval or {}).get("multiscale_targets") or {}
+    tgts = (s1_eval or {}).get("targets") or {}
+
+    tiers = (
+        ("25km_35dbz", ("prob_refl35_25km_30", "prob_refl35_25km_60")),
+        ("25km_20dbz_fallback", ("prob_refl20_25km_30", "prob_refl20_25km_60")),
+        ("50km_35dbz_fallback", ("prob_refl35_30", "prob_refl35_60")),
+        ("50km_20dbz_fallback", ("prob_refl20_30", "prob_refl20_60")),
+    )
+    active_tier = "unavailable"
+    chosen_keys: tuple[str, ...] = ()
+    for tname, pkeys in tiers:
+        if any(((exc.get(k) or {}).get("positives") or 0) > 0 for k in pkeys):
+            active_tier = tname
+            chosen_keys = pkeys
+            break
+    if not chosen_keys:
+        for tname, pkeys in tiers:
+            if any(k in exc for k in pkeys):
+                active_tier = tname
+                chosen_keys = pkeys
+                break
+
+    bss_adv_vals = [
+        float(v)
+        for k in chosen_keys
+        if (v := (exc.get(k) or {}).get("brier_skill_vs_advection")) is not None and math.isfinite(float(v))
+    ]
+    bss_pers_vals = [
+        float(v)
+        for k in chosen_keys
+        if (v := (exc.get(k) or {}).get("brier_skill_vs_persistence")) is not None and math.isfinite(float(v))
+    ]
+    brier_vals = [
+        float(v)
+        for k in chosen_keys
+        if (v := (exc.get(k) or {}).get("brier")) is not None and math.isfinite(float(v))
+    ]
+    precip60 = exc.get("prob_precip_site_60") or {}
+    ms25_30 = ms.get("y_refl_25km_30") or tgts.get("y_refl_30") or {}
+    ms25_60 = ms.get("y_refl_25km_60") or tgts.get("y_refl_60") or {}
+    ms5_30 = ms.get("y_refl_5km_30") or {}
+
+    s2_p30 = (s2_metrics or {}).get("refl_p30") or {}
+    s2_pers_p30 = (s2_persist or {}).get("persistence_baseline_refl_p30") or {}
+    s2_adv_p30 = (s2_advect or {}).get("advection_baseline_refl_p30") or {}
+
+    return {
+        "spec": PRIMARY_SUCCESS_METRIC,
+        "active_tier": active_tier,
+        "active_probability_keys": list(chosen_keys),
+        "primary_bss_vs_advection": float(np.mean(bss_adv_vals)) if bss_adv_vals else None,
+        "primary_bss_vs_persistence": float(np.mean(bss_pers_vals)) if bss_pers_vals else None,
+        "primary_mean_brier": float(np.mean(brier_vals)) if brier_vals else None,
+        "prob_precip_site_60": {
+            "brier": precip60.get("brier"),
+            "bss_vs_advection": precip60.get("brier_skill_vs_advection"),
+            "bss_vs_persistence": precip60.get("brier_skill_vs_persistence"),
+            "csi": precip60.get("csi"),
+        },
+        "site_25km_p30": {
+            "rmse": ms25_30.get("rmse"),
+            "wet_only_rmse": (ms25_30.get("wet_only") or {}).get("rmse"),
+            "csi20": (ms25_30.get("csi20") or {}).get("csi"),
+            "csi35": (ms25_30.get("csi35") or {}).get("csi"),
+            "advection_rmse": (ms25_30.get("advection_baseline") or {}).get("rmse"),
+            "persistence_rmse": (ms25_30.get("persistence_baseline") or {}).get("rmse"),
+        },
+        "site_25km_p60": {
+            "rmse": ms25_60.get("rmse"),
+            "wet_only_rmse": (ms25_60.get("wet_only") or {}).get("rmse"),
+            "csi20": (ms25_60.get("csi20") or {}).get("csi"),
+            "csi35": (ms25_60.get("csi35") or {}).get("csi"),
+            "advection_rmse": (ms25_60.get("advection_baseline") or {}).get("rmse"),
+            "persistence_rmse": (ms25_60.get("persistence_baseline") or {}).get("rmse"),
+        },
+        "site_5km_p30": {
+            "rmse": ms5_30.get("rmse"),
+            "wet_only_rmse": (ms5_30.get("wet_only") or {}).get("rmse"),
+            "csi20": (ms5_30.get("csi20") or {}).get("csi"),
+            "csi35": (ms5_30.get("csi35") or {}).get("csi"),
+            "advection_rmse": (ms5_30.get("advection_baseline") or {}).get("rmse"),
+            "persistence_rmse": (ms5_30.get("persistence_baseline") or {}).get("rmse"),
+        },
+        "stage2_experimental": {
+            "experimental": True,
+            "refl_p30_rmse": s2_p30.get("rmse"),
+            "refl_p30_wet_rmse": (s2_p30.get("wet_only") or {}).get("rmse"),
+            "refl_p30_csi35": (s2_p30.get("csi35") or {}).get("csi"),
+            "persistence_refl_p30_rmse": s2_pers_p30.get("rmse"),
+            "advection_refl_p30_rmse": s2_adv_p30.get("rmse"),
+            "advection_refl_p30_csi35": (s2_adv_p30.get("csi35") or {}).get("csi"),
+        },
+    }
+
+
 def _composite_s1_rmse(eval_dict: dict) -> float | None:
     vals = []
     for tgt in ("y_refl_30", "y_refl_60"):
@@ -2582,6 +3121,26 @@ def _composite_s1_rmse(eval_dict: dict) -> float | None:
         if v is not None and math.isfinite(float(v)):
             vals.append(float(v))
     return float(np.mean(vals)) if vals else None
+
+
+def _composite_s1_wet_rmse(eval_dict: dict, min_wet: int = 5) -> float | None:
+    vals = []
+    for tgt in ("y_refl_30", "y_refl_60"):
+        wo = ((eval_dict.get("targets", {}).get(tgt) or {}).get("wet_only")) or {}
+        if int(wo.get("n") or 0) >= min_wet and wo.get("rmse") is not None and math.isfinite(float(wo["rmse"])):
+            vals.append(float(wo["rmse"]))
+    return float(np.mean(vals)) if vals else None
+
+
+def _extract_s1_storm_csi(eval_dict: dict, min_positives: int = 3) -> tuple[str | None, float | None]:
+    t30 = (eval_dict.get("targets", {}) or {}).get("y_refl_30") or {}
+    for key in ("csi35", "csi20"):
+        blk = t30.get(key) or {}
+        obs_pos = int(blk.get("hits") or 0) + int(blk.get("misses") or 0)
+        val = blk.get("csi")
+        if obs_pos >= min_positives and val is not None and math.isfinite(float(val)):
+            return key, float(val)
+    return None, None
 
 
 def _composite_s1_persistence_rmse(eval_dict: dict) -> float | None:
@@ -2604,9 +3163,135 @@ def _composite_s1_advection_rmse(eval_dict: dict) -> float | None:
     return float(np.mean(vals)) if vals else None
 
 
-STAGE2_BOOTSTRAP_MAX_RMSE = 12.0
-STAGE2_BOOTSTRAP_PERSIST_FACTOR = 1.35
-STAGE2_BOOTSTRAP_PERSIST_MARGIN = 4.5
+PROMOTION_BOOTSTRAP_MIN_GROUPS = 4
+PROMOTION_BOOTSTRAP_SAMPLES = 500
+PROMOTION_BOOTSTRAP_SEED = 20261228
+
+# Wave 2b (R6): tighten Stage 2 bootstrap bounds (was 12.0 / 1.35*persist + 4.5, which passed 6.239 vs 5.361 in Step 0)
+STAGE2_BOOTSTRAP_MAX_RMSE = 10.5
+STAGE2_BOOTSTRAP_PERSIST_FACTOR = 1.05
+STAGE2_BOOTSTRAP_PERSIST_MARGIN = 0.50
+
+
+def paired_group_bootstrap_rmse_ci(
+    group_weights: dict[str, float],
+    group_sq_cand: dict[str, float],
+    group_sq_ref: dict[str, float],
+    *,
+    min_groups: int = PROMOTION_BOOTSTRAP_MIN_GROUPS,
+    n_boot: int = PROMOTION_BOOTSTRAP_SAMPLES,
+    seed: int = PROMOTION_BOOTSTRAP_SEED,
+) -> dict:
+    """Paired event/day block-bootstrap 95% CI on `(RMSE_cand - RMSE_ref)` (`R6`)."""
+    common = sorted(
+        g
+        for g, w in group_weights.items()
+        if w > 0 and g in group_sq_cand and g in group_sq_ref
+    )
+    n_g = len(common)
+    if n_g < max(2, int(min_groups)):
+        return {
+            "available": False,
+            "n_groups": n_g,
+            "suppressed_reason": f"requires >={min_groups} paired evaluation event/day groups",
+        }
+    w_arr = np.asarray([float(group_weights[g]) for g in common], dtype=np.float64)
+    sc_arr = np.asarray([float(group_sq_cand[g]) for g in common], dtype=np.float64)
+    sr_arr = np.asarray([float(group_sq_ref[g]) for g in common], dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, n_g, size=(int(n_boot), n_g))
+    w_b = np.maximum(w_arr[picks].sum(axis=1), 1.0)
+    rc_b = np.sqrt(sc_arr[picks].sum(axis=1) / w_b)
+    rr_b = np.sqrt(sr_arr[picks].sum(axis=1) / w_b)
+    diff_b = rc_b - rr_b
+    w_tot = max(float(w_arr.sum()), 1.0)
+    return {
+        "available": True,
+        "n_groups": n_g,
+        "groups": common,
+        "n_boot": int(n_boot),
+        "point_cand_rmse": float(np.sqrt(sc_arr.sum() / w_tot)),
+        "point_ref_rmse": float(np.sqrt(sr_arr.sum() / w_tot)),
+        "rmse_diff_mean": float(np.mean(diff_b)),
+        "rmse_diff_ci95": [float(np.percentile(diff_b, 2.5)), float(np.percentile(diff_b, 97.5))],
+    }
+
+
+def _stage1_paired_group_bootstrap(
+    cand_bundle: dict,
+    inc_bundle: dict,
+    eval_df,
+    inc_eval_df,
+    *,
+    min_groups: int = PROMOTION_BOOTSTRAP_MIN_GROUPS,
+) -> dict:
+    if len(eval_df) == 0 or "group" not in eval_df.columns:
+        return {"available": False, "n_groups": 0, "suppressed_reason": "missing_group_column"}
+    c_preds, _ = predict_stage1_df(cand_bundle, eval_df)
+    i_preds, _ = predict_stage1_df(inc_bundle, inc_eval_df)
+    g_col = eval_df["group"].astype(str).to_numpy()
+    g_w: dict[str, float] = {}
+    g_sc: dict[str, float] = {}
+    g_sr: dict[str, float] = {}
+    for tgt in ("y_refl_30", "y_refl_60"):
+        if tgt not in eval_df.columns or tgt not in c_preds or tgt not in i_preds:
+            continue
+        yv = eval_df[tgt].to_numpy(dtype=float)
+        cp = np.asarray(c_preds[tgt], dtype=float)
+        ip = np.asarray(i_preds[tgt], dtype=float)
+        ok = np.isfinite(yv) & np.isfinite(cp) & np.isfinite(ip)
+        if not ok.any():
+            continue
+        ec2 = (cp[ok] - yv[ok]) ** 2
+        er2 = (ip[ok] - yv[ok]) ** 2
+        for gname, sc_v, sr_v in zip(g_col[ok], ec2, er2):
+            g_w[gname] = g_w.get(gname, 0.0) + 1.0
+            g_sc[gname] = g_sc.get(gname, 0.0) + float(sc_v)
+            g_sr[gname] = g_sr.get(gname, 0.0) + float(sr_v)
+    return paired_group_bootstrap_rmse_ci(g_w, g_sc, g_sr, min_groups=min_groups)
+
+
+def _stage2_paired_group_bootstrap(
+    cand_s2_metrics: dict,
+    inc_s2_metrics: dict,
+    *,
+    min_groups: int = PROMOTION_BOOTSTRAP_MIN_GROUPS,
+) -> dict:
+    cg = (cand_s2_metrics or {}).get("by_group_refl_p30") or {}
+    ig = (inc_s2_metrics or {}).get("by_group_refl_p30") or {}
+    if not cg or not ig:
+        return {"available": False, "n_groups": 0, "suppressed_reason": "missing_by_group_refl_p30"}
+    g_w: dict[str, float] = {}
+    g_sc: dict[str, float] = {}
+    g_sr: dict[str, float] = {}
+    for gname, crec in cg.items():
+        irec = ig.get(gname)
+        if not isinstance(crec, dict) or not isinstance(irec, dict):
+            continue
+        nc = float(crec.get("n_pixels") or 0.0)
+        ni = float(irec.get("n_pixels") or 0.0)
+        if nc > 0 and abs(nc - ni) < 1e-3:
+            g_w[gname] = nc
+            g_sc[gname] = float(crec.get("sum_sq_err") or 0.0)
+            g_sr[gname] = float(irec.get("sum_sq_err") or 0.0)
+    return paired_group_bootstrap_rmse_ci(g_w, g_sc, g_sr, min_groups=min_groups)
+
+
+def _extract_s2_wet_and_csi(s2_metrics: dict, min_wet_px: int = 50, min_pos_px: int = 20) -> tuple[float | None, str | None, float | None]:
+    p30 = (s2_metrics or {}).get("refl_p30") or {}
+    wo = p30.get("wet_only") or {}
+    wet_rmse = (
+        float(wo["rmse"])
+        if (int(wo.get("n_pixels") or 0) >= min_wet_px and wo.get("rmse") is not None and math.isfinite(float(wo["rmse"])))
+        else None
+    )
+    for key in ("csi35", "csi20"):
+        blk = p30.get(key) or {}
+        obs_pos = int(blk.get("hits") or 0) + int(blk.get("misses") or 0)
+        val = blk.get("csi")
+        if obs_pos >= min_pos_px and val is not None and math.isfinite(float(val)):
+            return wet_rmse, key, float(val)
+    return wet_rmse, None, None
 
 
 def decide_promotion(
@@ -2626,15 +3311,15 @@ def decide_promotion(
     eval_groups: list[str] | None = None,
     eval_split: str = "benchmark",
 ) -> dict:
-    """Compare staged candidate models against incumbent production models on the exact same split."""
+    """Compare staged candidate Stage 1 and Stage 2 independently against incumbent & baselines (`R6`)."""
     if smoke:
-        return {"promoted": False, "reason": "smoke_test_never_promotes"}
+        return {"promoted": False, "stage1_promoted": False, "stage2_promoted": False, "all_stages_promoted": False, "reason": "smoke_test_never_promotes"}
     if no_promote:
-        return {"promoted": False, "reason": "no_promote_flag"}
+        return {"promoted": False, "stage1_promoted": False, "stage2_promoted": False, "all_stages_promoted": False, "reason": "no_promote_flag"}
     if not cand_s1_bundle.get("models"):
-        return {"promoted": False, "reason": "sanity_failed_no_stage1_models"}
+        return {"promoted": False, "stage1_promoted": False, "stage2_promoted": False, "all_stages_promoted": False, "reason": "sanity_failed_no_stage1_models"}
     if not cand_s2_metrics.get("finite", True):
-        return {"promoted": False, "reason": "sanity_failed_stage2_non_finite"}
+        return {"promoted": False, "stage1_promoted": False, "stage2_promoted": False, "all_stages_promoted": False, "reason": "sanity_failed_stage2_non_finite"}
 
     def _eval_radar_of(s: dict, lead: int) -> dict | None:
         p = s["radar"].get(lead)
@@ -2645,24 +3330,43 @@ def decide_promotion(
 
     cand_s1_eval = evaluate_stage1_split(cand_s1_bundle, eval_df) if len(eval_df) else {}
     cand_s1_rmse = _composite_s1_rmse(cand_s1_eval)
+    cand_s1_wet_rmse = _composite_s1_wet_rmse(cand_s1_eval)
+    cand_s1_csi_key, cand_s1_csi = _extract_s1_storm_csi(cand_s1_eval)
     persist_s1_rmse = _composite_s1_persistence_rmse(cand_s1_eval)
     advect_s1_rmse = _composite_s1_advection_rmse(cand_s1_eval)
-    cand_s2_rmse = (cand_s2_metrics.get("refl_p30") or {}).get("rmse")
+
+    cand_s2_p30 = cand_s2_metrics.get("refl_p30") or {}
+    cand_s2_rmse = cand_s2_p30.get("rmse")
+    cand_s2_csi35 = (cand_s2_p30.get("csi35") or {}).get("csi")
+    cand_s2_wet_rmse, cand_s2_csi_key, cand_s2_csi = _extract_s2_wet_and_csi(cand_s2_metrics)
     s2_pers_eval = stage2_persistence_baselines(eval_samples, _eval_radar_of) if eval_samples else {}
     persist_s2_rmse = (s2_pers_eval.get("persistence_baseline_refl_p30") or {}).get("rmse")
     s2_adv_eval = stage2_advection_baselines(eval_samples, _eval_radar_of) if eval_samples else {}
-    advect_s2_rmse = (s2_adv_eval.get("advection_baseline_refl_p30") or {}).get("rmse")
+    advect_s2_p30 = s2_adv_eval.get("advection_baseline_refl_p30") or {}
+    advect_s2_rmse = advect_s2_p30.get("rmse")
+    advect_s2_csi35 = (advect_s2_p30.get("csi35") or {}).get("csi")
+
+    base_metrics = {
+        "persistence_stage1_refl_rmse": persist_s1_rmse,
+        "advection_stage1_refl_rmse": advect_s1_rmse,
+        "candidate_stage1_refl_rmse": cand_s1_rmse,
+        "candidate_stage1_wet_refl_rmse": cand_s1_wet_rmse,
+        "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+        "advection_stage2_refl_p30_rmse": advect_s2_rmse,
+        "advection_stage2_refl_p30_csi35": advect_s2_csi35,
+        "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        "candidate_stage2_wet_refl_p30_rmse": cand_s2_wet_rmse,
+        "candidate_stage2_refl_p30_csi35": cand_s2_csi35,
+    }
 
     if force_promote:
         return {
             "promoted": True,
+            "stage1_promoted": True,
+            "stage2_promoted": True,
+            "all_stages_promoted": True,
             "reason": "force_promote",
-            "persistence_stage1_refl_rmse": persist_s1_rmse,
-            "advection_stage1_refl_rmse": advect_s1_rmse,
-            "candidate_stage1_refl_rmse": cand_s1_rmse,
-            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
-            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
-            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+            **base_metrics,
         }
 
     if eval_samples and (
@@ -2673,13 +3377,11 @@ def decide_promotion(
     ):
         return {
             "promoted": False,
+            "stage1_promoted": False,
+            "stage2_promoted": False,
+            "all_stages_promoted": False,
             "reason": "sanity_failed_missing_candidate_metrics",
-            "persistence_stage1_refl_rmse": persist_s1_rmse,
-            "advection_stage1_refl_rmse": advect_s1_rmse,
-            "candidate_stage1_refl_rmse": cand_s1_rmse,
-            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
-            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
-            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+            **base_metrics,
         }
 
     inc_s1_dir: Path = active_info["stage1_dir"]
@@ -2687,56 +3389,77 @@ def decide_promotion(
     if not inc_s1_dir.is_dir() or not inc_s2_best.is_file():
         return {
             "promoted": True,
+            "stage1_promoted": True,
+            "stage2_promoted": True,
+            "all_stages_promoted": True,
             "reason": "initial_promotion_no_incumbent",
-            "persistence_stage1_refl_rmse": persist_s1_rmse,
-            "advection_stage1_refl_rmse": advect_s1_rmse,
-            "candidate_stage1_refl_rmse": cand_s1_rmse,
-            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
-            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
-            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+            **base_metrics,
         }
 
     if not eval_samples:
         return {
             "promoted": False,
+            "stage1_promoted": False,
+            "stage2_promoted": False,
+            "all_stages_promoted": False,
             "reason": "no_holdout_samples_require_force_promote",
-            "persistence_stage1_refl_rmse": persist_s1_rmse,
-            "advection_stage1_refl_rmse": advect_s1_rmse,
-            "candidate_stage1_refl_rmse": cand_s1_rmse,
-            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
-            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
-            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+            **base_metrics,
         }
 
-    # Check whether incumbent has clean out-of-sample provenance on the evaluation groups
+    # Per-stage out-of-sample split provenance checks
     eval_group_set = set(eval_groups or {s["group"] for s in eval_samples})
-    inc_train = set(active_info.get("train_groups") or [])
-    inc_val = set(active_info.get("val_groups") or [])
-    inc_used = (inc_train | inc_val) if eval_split == "benchmark" else inc_train
-    leaked_groups = sorted(eval_group_set & inc_used)
-    bootstrap_reason: str | None = None
-    if active_info.get("source") != "current.json" or not active_info.get("has_split_provenance"):
-        bootstrap_reason = "legacy_incumbent_without_split_provenance"
-    elif leaked_groups:
-        bootstrap_reason = f"incumbent_in_sample_on_eval_groups:{','.join(leaked_groups)}"
+
+    def _stage_bootstrap_reason(prefix: str) -> str | None:
+        s_tr = set(active_info.get(f"{prefix}_train_groups") or active_info.get("train_groups") or [])
+        s_va = set(active_info.get(f"{prefix}_val_groups") or active_info.get("val_groups") or [])
+        s_used = (s_tr | s_va) if eval_split == "benchmark" else s_tr
+        leaked = sorted(eval_group_set & s_used)
+        has_prov = bool(active_info.get(f"{prefix}_has_split_provenance", active_info.get("has_split_provenance")))
+        if active_info.get("source") != "current.json" or not has_prov:
+            return "legacy_incumbent_without_split_provenance"
+        if leaked:
+            return f"incumbent_in_sample_on_eval_groups:{','.join(leaked)}"
+        return None
+
+    s1_boot_reason = _stage_bootstrap_reason("stage1")
+    s2_boot_reason = _stage_bootstrap_reason("stage2")
 
     # Evaluate incumbent Stage 1 & Stage 2 on the identical evaluation split (logged even during bootstrap)
+    inc_bundle = None
+    inc_eval_df = eval_df
+    inc_s1_eval: dict = {}
     inc_s1_rmse = None
+    inc_s1_wet_rmse = None
+    inc_s1_loadable = False
+    inc_s2_ev: dict = {}
     inc_s2_rmse = None
-    compat_notes = []
+    inc_s2_wet_rmse = None
+    inc_s2_csi_key = None
+    inc_s2_csi = None
+    inc_s2_loadable = False
+    compat_notes: list[str] = []
+    s1_compat_notes: list[str] = []
+    s2_compat_notes: list[str] = []
+
     try:
         inc_bundle = load_stage1_bundle(inc_s1_dir)
+        inc_s1_loadable = bool(inc_bundle.get("models"))
         inc_eval_df = prepare_df_for_stage1_bundle(inc_bundle, eval_df)
         absent = check_stage1_schema(inc_bundle, inc_eval_df.columns)
         if absent:
-            compat_notes.append(f"incumbent_stage1_schema_incompatible:{len(absent)}")
-        else:
+            note = f"incumbent_stage1_schema_incompatible:{len(absent)}"
+            compat_notes.append(note)
+            s1_compat_notes.append(note)
+        elif inc_s1_loadable:
             if inc_eval_df is not eval_df:
                 compat_notes.append("incumbent_stage1_evaluated_with_retired_doy_compat")
             inc_s1_eval = evaluate_stage1_split(inc_bundle, inc_eval_df)
             inc_s1_rmse = _composite_s1_rmse(inc_s1_eval)
+            inc_s1_wet_rmse = _composite_s1_wet_rmse(inc_s1_eval)
     except Exception as exc:
-        compat_notes.append(f"incumbent_stage1_error:{type(exc).__name__}")
+        note = f"incumbent_stage1_error:{type(exc).__name__}"
+        compat_notes.append(note)
+        s1_compat_notes.append(note)
 
     try:
         import torch
@@ -2753,94 +3476,202 @@ def decide_promotion(
             device=device, workers=workers, refl_scale=inc_refl_scale, prate_scale=inc_prate_scale,
         )
         if not inc_s2_ev.get("finite", True):
-            compat_notes.append("incumbent_stage2_non_finite")
+            note = "incumbent_stage2_non_finite"
+            compat_notes.append(note)
+            s2_compat_notes.append(note)
         else:
+            inc_s2_loadable = True
             inc_s2_rmse = (inc_s2_ev.get("refl_p30") or {}).get("rmse")
+            inc_s2_wet_rmse, inc_s2_csi_key, inc_s2_csi = _extract_s2_wet_and_csi(inc_s2_ev)
         del inc_m
     except Exception as exc:
-        compat_notes.append(f"incumbent_stage2_error:{type(exc).__name__}")
+        note = f"incumbent_stage2_error:{type(exc).__name__}"
+        compat_notes.append(note)
+        s2_compat_notes.append(note)
 
-    if bootstrap_reason is not None:
-        boot_failures = []
+    # ---- Independent Stage 1 Gate
+    s1_reasons: list[str] = []
+    s1_boot_ci: dict = {"available": False, "n_groups": len(eval_group_set)}
+    if s1_boot_reason is not None:
         if persist_s1_rmse is None or not math.isfinite(float(persist_s1_rmse)):
-            boot_failures.append("missing_stage1_persistence_baseline_require_force_promote")
-        elif cand_s1_rmse > persist_s1_rmse * 1.03 + 0.05:
-            boot_failures.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > persistence {persist_s1_rmse:.3f}")
-        if persist_s2_rmse is None or not math.isfinite(float(persist_s2_rmse)):
-            boot_failures.append("missing_stage2_persistence_baseline_require_force_promote")
-            s2_boot_limit = STAGE2_BOOTSTRAP_MAX_RMSE
+            s1_reasons.append("missing_stage1_persistence_baseline_require_force_promote")
+        elif float(cand_s1_rmse) > float(persist_s1_rmse) * 1.03 + 0.05:
+            s1_reasons.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > persistence {persist_s1_rmse:.3f}")
+        elif inc_s1_rmse is not None and math.isfinite(float(inc_s1_rmse)) and float(cand_s1_rmse) > float(inc_s1_rmse) * 1.03 + 0.05:
+            s1_reasons.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
+    else:
+        if inc_s1_rmse is None or inc_bundle is None:
+            s1_reasons.append(f"incumbent_stage1_unavailable:{','.join(s1_compat_notes) or 'missing_metric'}")
         else:
-            s2_boot_limit = min(
-                STAGE2_BOOTSTRAP_MAX_RMSE,
-                float(persist_s2_rmse) * STAGE2_BOOTSTRAP_PERSIST_FACTOR + STAGE2_BOOTSTRAP_PERSIST_MARGIN,
+            s1_boot_ci = _stage1_paired_group_bootstrap(cand_s1_bundle, inc_bundle, eval_df, inc_eval_df)
+            if s1_boot_ci.get("available"):
+                hi95 = float(s1_boot_ci["rmse_diff_ci95"][1])
+                if hi95 > 0.0:
+                    s1_reasons.append(
+                        f"stage1_block_bootstrap_upper_ci95 {hi95:+.3f} > 0.000 "
+                        f"(cand {cand_s1_rmse:.3f} vs incumbent {inc_s1_rmse:.3f})"
+                    )
+            elif float(cand_s1_rmse) > float(inc_s1_rmse) + 0.02:
+                s1_reasons.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
+            if (
+                cand_s1_wet_rmse is not None
+                and inc_s1_wet_rmse is not None
+                and float(cand_s1_wet_rmse) > float(inc_s1_wet_rmse) + 0.15
+            ):
+                s1_reasons.append(f"stage1_wet_refl_rmse {cand_s1_wet_rmse:.3f} > incumbent {inc_s1_wet_rmse:.3f} + 0.150")
+            if cand_s1_csi_key is not None and cand_s1_csi is not None:
+                inc_blk = ((inc_s1_eval.get("targets") or {}).get("y_refl_30") or {}).get(cand_s1_csi_key) or {}
+                inc_csi_v = inc_blk.get("csi")
+                if inc_csi_v is not None and math.isfinite(float(inc_csi_v)) and float(cand_s1_csi) < float(inc_csi_v) - 0.02:
+                    s1_reasons.append(f"stage1_{cand_s1_csi_key} {cand_s1_csi:.3f} < incumbent {float(inc_csi_v):.3f} - 0.020")
+
+    # ---- Independent Stage 2 Gate (tightened vs persistence/advection + incumbent + wet-only + CSI35)
+    s2_reasons: list[str] = []
+    s2_boot_ci: dict = {"available": False, "n_groups": len(eval_group_set)}
+    s2_boot_limit = STAGE2_BOOTSTRAP_MAX_RMSE
+    if persist_s2_rmse is not None and math.isfinite(float(persist_s2_rmse)):
+        s2_boot_limit = min(
+            STAGE2_BOOTSTRAP_MAX_RMSE,
+            float(persist_s2_rmse) * STAGE2_BOOTSTRAP_PERSIST_FACTOR + STAGE2_BOOTSTRAP_PERSIST_MARGIN,
+        )
+    if s2_boot_reason is not None:
+        if persist_s2_rmse is None or not math.isfinite(float(persist_s2_rmse)):
+            s2_reasons.append("missing_stage2_persistence_baseline_require_force_promote")
+        elif float(cand_s2_rmse) > float(s2_boot_limit):
+            s2_reasons.append(
+                f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > bootstrap_limit {s2_boot_limit:.3f} "
+                f"(persistence {persist_s2_rmse:.3f}, ceiling {STAGE2_BOOTSTRAP_MAX_RMSE:.1f})"
             )
-            if cand_s2_rmse > s2_boot_limit:
-                boot_failures.append(
-                    f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > bootstrap_limit {s2_boot_limit:.3f} "
-                    f"(persistence {persist_s2_rmse:.3f}, ceiling {STAGE2_BOOTSTRAP_MAX_RMSE:.1f})"
-                )
-        return {
-            "promoted": len(boot_failures) == 0,
-            "reason": (
-                f"bootstrap_promoted:{bootstrap_reason}"
-                if not boot_failures
-                else f"rejected_bootstrap({bootstrap_reason}): " + "; ".join(boot_failures)
-            ),
-            "bootstrap_mode": True,
-            "bootstrap_trigger": bootstrap_reason,
-            "incumbent_run_id": active_info.get("run_id"),
-            "incumbent_stage1_refl_rmse": inc_s1_rmse,
-            "persistence_stage1_refl_rmse": persist_s1_rmse,
-            "advection_stage1_refl_rmse": advect_s1_rmse,
-            "candidate_stage1_refl_rmse": cand_s1_rmse,
-            "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
-            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
-            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
-            "stage2_bootstrap_rmse_limit": round(float(s2_boot_limit), 4),
-            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
-            "notes": [*compat_notes, f"incumbent_comparison_bypassed:{bootstrap_reason}"],
-        }
+        elif inc_s2_rmse is not None and math.isfinite(float(inc_s2_rmse)) and float(cand_s2_rmse) > float(inc_s2_rmse) + 0.05:
+            s2_reasons.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > incumbent {inc_s2_rmse:.3f} + 0.050")
+    else:
+        if inc_s2_rmse is None:
+            s2_reasons.append(f"incumbent_stage2_unavailable:{','.join(s2_compat_notes) or 'missing_metric'}")
+        else:
+            s2_boot_ci = _stage2_paired_group_bootstrap(cand_s2_metrics, inc_s2_ev)
+            if s2_boot_ci.get("available"):
+                hi95_s2 = float(s2_boot_ci["rmse_diff_ci95"][1])
+                if hi95_s2 > 0.0:
+                    s2_reasons.append(
+                        f"stage2_block_bootstrap_upper_ci95 {hi95_s2:+.3f} > 0.000 "
+                        f"(cand {cand_s2_rmse:.3f} vs incumbent {inc_s2_rmse:.3f})"
+                    )
+            elif float(cand_s2_rmse) > float(inc_s2_rmse) + 0.02:
+                s2_reasons.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > incumbent {inc_s2_rmse:.3f}")
+            ref_bars = [
+                float(x)
+                for x in (persist_s2_rmse, advect_s2_rmse)
+                if x is not None and math.isfinite(float(x))
+            ]
+            if ref_bars:
+                s2_base_limit = min(STAGE2_BOOTSTRAP_MAX_RMSE, max(ref_bars) * STAGE2_BOOTSTRAP_PERSIST_FACTOR + STAGE2_BOOTSTRAP_PERSIST_MARGIN)
+                if float(cand_s2_rmse) > s2_base_limit:
+                    s2_reasons.append(
+                        f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > baseline_limit {s2_base_limit:.3f} "
+                        f"(advection {advect_s2_rmse}, persistence {persist_s2_rmse})"
+                    )
+            if (
+                cand_s2_wet_rmse is not None
+                and inc_s2_wet_rmse is not None
+                and float(cand_s2_wet_rmse) > float(inc_s2_wet_rmse) + 0.15
+            ):
+                s2_reasons.append(f"stage2_wet_refl_p30_rmse {cand_s2_wet_rmse:.3f} > incumbent {inc_s2_wet_rmse:.3f} + 0.150")
+            if cand_s2_csi_key is not None and cand_s2_csi is not None:
+                inc_s2_blk = ((inc_s2_ev.get("refl_p30") or {}).get(cand_s2_csi_key)) or {}
+                inc_s2_csi_v = inc_s2_blk.get("csi")
+                if inc_s2_csi_v is not None and math.isfinite(float(inc_s2_csi_v)) and float(cand_s2_csi) < float(inc_s2_csi_v) - 0.01:
+                    s2_reasons.append(f"stage2_{cand_s2_csi_key} {cand_s2_csi:.3f} < incumbent {float(inc_s2_csi_v):.3f} - 0.010")
 
-    # Strict comparability: when a valid current.json incumbent exists, never silently skip a stage
-    if inc_s1_rmse is None or inc_s2_rmse is None:
-        why = ",".join(compat_notes) or "missing_incumbent_metric"
-        return {
-            "promoted": False,
-            "reason": f"incumbent_comparison_unavailable_require_force_promote:{why}",
-            "incumbent_run_id": active_info.get("run_id"),
-            "incumbent_stage1_refl_rmse": inc_s1_rmse,
-            "persistence_stage1_refl_rmse": persist_s1_rmse,
-            "advection_stage1_refl_rmse": advect_s1_rmse,
-            "candidate_stage1_refl_rmse": cand_s1_rmse,
-            "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
-            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
-            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
-            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
-            "notes": compat_notes,
-        }
+    s1_gate_ok = len(s1_reasons) == 0
+    s2_gate_ok = len(s2_reasons) == 0
 
-    # Promotion gate: allow small 3% + 0.05 dBZ statistical tolerance on each stage
-    regressions = []
-    if cand_s1_rmse > inc_s1_rmse * 1.03 + 0.05:
-        regressions.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
-    if cand_s2_rmse > inc_s2_rmse * 1.03 + 0.05:
-        regressions.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > incumbent {inc_s2_rmse:.3f}")
+    # Decoupled promotion: a winning stage promotes on its own whenever the other stage has a valid loadable incumbent to retain
+    if s1_gate_ok and s2_gate_ok:
+        stage1_promoted = True
+        stage2_promoted = True
+    elif s1_gate_ok and not s2_gate_ok:
+        if inc_s2_loadable:
+            stage1_promoted = True
+            stage2_promoted = False
+        else:
+            stage1_promoted = False
+            stage2_promoted = False
+            compat_notes.append("stage1_passed_but_blocked_by_unloadable_incumbent_stage2")
+    elif s2_gate_ok and not s1_gate_ok:
+        if inc_s1_loadable:
+            stage1_promoted = False
+            stage2_promoted = True
+        else:
+            stage1_promoted = False
+            stage2_promoted = False
+            compat_notes.append("stage2_passed_but_blocked_by_unloadable_incumbent_stage1")
+    else:
+        stage1_promoted = False
+        stage2_promoted = False
+
+    promoted = bool(stage1_promoted or stage2_promoted)
+    all_stages_promoted = bool(stage1_promoted and stage2_promoted)
+    any_bootstrap = (s1_boot_reason is not None) or (s2_boot_reason is not None)
+    b_trig = s1_boot_reason or s2_boot_reason
+
+    if stage1_promoted and stage2_promoted:
+        reason = f"bootstrap_promoted:{b_trig}" if any_bootstrap else "passed_promotion_gate"
+    elif stage1_promoted and not stage2_promoted:
+        prefix = f"bootstrap_promoted_stage1_only:{b_trig}" if any_bootstrap else "partial_promotion:stage1_only"
+        reason = f"{prefix} (stage2_held_incumbent: {'; '.join(s2_reasons)})"
+    elif stage2_promoted and not stage1_promoted:
+        prefix = f"bootstrap_promoted_stage2_only:{b_trig}" if any_bootstrap else "partial_promotion:stage2_only"
+        reason = f"{prefix} (stage1_held_incumbent: {'; '.join(s1_reasons)})"
+    else:
+        all_reasons = [*s1_reasons, *s2_reasons]
+        if any_bootstrap:
+            reason = f"rejected_bootstrap({b_trig}): " + "; ".join(all_reasons)
+        elif any("_unavailable:" in r for r in all_reasons):
+            why = ",".join(compat_notes) or "missing_incumbent_metric"
+            reason = f"incumbent_comparison_unavailable_require_force_promote:{why}"
+        else:
+            reason = "rejected_regression: " + "; ".join(all_reasons)
+
+    if any_bootstrap:
+        compat_notes = [*compat_notes, f"incumbent_comparison_bypassed:{b_trig}"]
 
     return {
-        "promoted": len(regressions) == 0,
-        "reason": "passed_promotion_gate" if not regressions else ("rejected_regression: " + "; ".join(regressions)),
-        "bootstrap_mode": False,
+        "promoted": promoted,
+        "stage1_promoted": stage1_promoted,
+        "stage2_promoted": stage2_promoted,
+        "all_stages_promoted": all_stages_promoted,
+        "stage1_gate_passed": s1_gate_ok,
+        "stage2_gate_passed": s2_gate_ok,
+        "stage1_rejection_reasons": s1_reasons,
+        "stage2_rejection_reasons": s2_reasons,
+        "reason": reason,
+        "bootstrap_mode": any_bootstrap,
+        "bootstrap_trigger": b_trig,
+        "stage1_bootstrap_trigger": s1_boot_reason,
+        "stage2_bootstrap_trigger": s2_boot_reason,
         "incumbent_run_id": active_info.get("run_id"),
+        "incumbent_stage1_run_id": active_info.get("stage1_run_id") or active_info.get("run_id"),
+        "incumbent_stage2_run_id": active_info.get("stage2_run_id") or active_info.get("run_id"),
         "incumbent_stage1_refl_rmse": inc_s1_rmse,
-        "persistence_stage1_refl_rmse": persist_s1_rmse,
-        "advection_stage1_refl_rmse": advect_s1_rmse,
-        "candidate_stage1_refl_rmse": cand_s1_rmse,
+        "incumbent_stage1_wet_refl_rmse": inc_s1_wet_rmse,
         "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
-        "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
-        "advection_stage2_refl_p30_rmse": advect_s2_rmse,
-        "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        "incumbent_stage2_wet_refl_p30_rmse": inc_s2_wet_rmse,
+        "stage2_bootstrap_rmse_limit": round(float(s2_boot_limit), 4),
+        "stage1_block_bootstrap": s1_boot_ci,
+        "stage2_block_bootstrap": s2_boot_ci,
+        **base_metrics,
         "notes": compat_notes,
     }
+
+
+def _ckpt_rel_str(base: Path, p: Path) -> str:
+    try:
+        return p.resolve().relative_to(base.resolve()).as_posix()
+    except Exception:
+        try:
+            return p.relative_to(base).as_posix()
+        except Exception:
+            return str(p)
 
 
 def promote_staged_run(
@@ -2848,11 +3679,14 @@ def promote_staged_run(
     run_dir: Path,
     prev_run_id: str | None,
     *,
+    promote_stage1: bool = True,
+    promote_stage2: bool = True,
+    active_before: dict | None = None,
     split_info: dict | None = None,
     summary_obj: dict | None = None,
     ckpt_root: Path | None = None,
 ) -> dict:
-    """Atomically switch checkpoints/current.json FIRST, then best-effort mirror legacy directories."""
+    """Atomically switch checkpoints/current.json FIRST (supporting decoupled Stage 1 vs Stage 2), then mirror legacy dirs."""
     base = ckpt_root or CKPT
     ptr_path = base / "current.json"
     active_summ_path = base / "active_summary.json"
@@ -2861,11 +3695,13 @@ def promote_staged_run(
     s1_legacy = base / "stage1_lgbm"
     s2_legacy = base / "stage2_unet"
     sp = split_info or {}
+    prev_act = active_before if active_before is not None else resolve_active_checkpoints(base)
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
     # Preserve pre-current.json legacy weights on first bootstrap promotion so rollback never loses them.
     # Require an explicit `_backup_complete.json` marker so an interrupted partial copy is retried cleanly,
     # while preserving complete pre-PR-#7 backups by backfilling the marker rather than overwriting them.
-    legacy_backup_rel: str | None = None
+    legacy_backup_rel: str | None = prev_act.get("legacy_backup_dir")
     need_s1_b = s1_legacy.is_dir() and any(p.is_file() for p in s1_legacy.iterdir())
     need_s2_b = (s2_legacy / "best.pt").is_file()
     if prev_run_id is None and not ptr_path.is_file() and (need_s1_b or need_s2_b):
@@ -2893,7 +3729,7 @@ def promote_staged_run(
                 atomic_write_json(
                     backup_marker,
                     {
-                        "completed_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                        "completed_utc": now_iso,
                         "run_id": run_id,
                         "backfilled_marker": True,
                         "files": existing_files,
@@ -2930,7 +3766,7 @@ def promote_staged_run(
                     atomic_write_json(
                         backup_marker,
                         {
-                            "completed_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                            "completed_utc": now_iso,
                             "run_id": run_id,
                             "files": sorted(copied_files),
                         },
@@ -2943,16 +3779,77 @@ def promote_staged_run(
                 except OSError:
                     pass
 
+    new_tr = list(sp.get("train_groups") or [])
+    new_va = list(sp.get("val_groups") or [])
+    new_bm = list(sp.get("benchmark_groups") or [])
+
+    prev_s1_rid = prev_act.get("stage1_run_id") or prev_act.get("run_id")
+    prev_s2_rid = prev_act.get("stage2_run_id") or prev_act.get("run_id")
+
+    if promote_stage1:
+        s1_rel = f"runs/{run_id}/stage1_lgbm"
+        s1_rid = run_id
+        s1_prev_rid = prev_s1_rid if prev_s1_rid != run_id else None
+        s1_p_utc = now_iso
+        s1_tr, s1_va, s1_bm = new_tr, new_va, new_bm
+    else:
+        inc_s1_p = prev_act.get("stage1_dir")
+        if prev_act.get("source") == "legacy" and legacy_backup_rel and (base / legacy_backup_rel / "stage1_lgbm").is_dir():
+            s1_rel = f"{legacy_backup_rel}/stage1_lgbm"
+        elif isinstance(inc_s1_p, Path):
+            s1_rel = _ckpt_rel_str(base, inc_s1_p)
+        else:
+            s1_rel = "stage1_lgbm"
+        s1_rid = prev_s1_rid
+        s1_prev_rid = prev_act.get("previous_stage1_run_id")
+        s1_p_utc = prev_act.get("stage1_promoted_utc")
+        s1_tr = list(prev_act.get("stage1_train_groups") or prev_act.get("train_groups") or [])
+        s1_va = list(prev_act.get("stage1_val_groups") or prev_act.get("val_groups") or [])
+        s1_bm = list(prev_act.get("stage1_benchmark_groups") or prev_act.get("benchmark_groups") or [])
+
+    if promote_stage2:
+        s2_rel = f"runs/{run_id}/stage2_unet/best.pt"
+        s2_rid = run_id
+        s2_prev_rid = prev_s2_rid if prev_s2_rid != run_id else None
+        s2_p_utc = now_iso
+        s2_tr, s2_va, s2_bm = new_tr, new_va, new_bm
+    else:
+        inc_s2_p = prev_act.get("stage2_best")
+        if prev_act.get("source") == "legacy" and legacy_backup_rel and (base / legacy_backup_rel / "stage2_unet" / "best.pt").is_file():
+            s2_rel = f"{legacy_backup_rel}/stage2_unet/best.pt"
+        elif isinstance(inc_s2_p, Path):
+            s2_rel = _ckpt_rel_str(base, inc_s2_p)
+        else:
+            s2_rel = "stage2_unet/best.pt"
+        s2_rid = prev_s2_rid
+        s2_prev_rid = prev_act.get("previous_stage2_run_id")
+        s2_p_utc = prev_act.get("stage2_promoted_utc")
+        s2_tr = list(prev_act.get("stage2_train_groups") or prev_act.get("train_groups") or [])
+        s2_va = list(prev_act.get("stage2_val_groups") or prev_act.get("val_groups") or [])
+        s2_bm = list(prev_act.get("stage2_benchmark_groups") or prev_act.get("benchmark_groups") or [])
+
     ptr = {
         "run_id": run_id,
         "previous_run_id": prev_run_id if prev_run_id != run_id else None,
-        "promoted_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "stage1_dir": f"runs/{run_id}/stage1_lgbm",
-        "stage2_best": f"runs/{run_id}/stage2_unet/best.pt",
+        "promoted_utc": now_iso,
+        "stage1_run_id": s1_rid,
+        "previous_stage1_run_id": s1_prev_rid,
+        "stage1_promoted_utc": s1_p_utc,
+        "stage2_run_id": s2_rid,
+        "previous_stage2_run_id": s2_prev_rid,
+        "stage2_promoted_utc": s2_p_utc,
+        "stage1_dir": s1_rel,
+        "stage2_best": s2_rel,
         "summary": f"runs/{run_id}/summary.json",
-        "train_groups": list(sp.get("train_groups") or []),
-        "val_groups": list(sp.get("val_groups") or []),
-        "benchmark_groups": list(sp.get("benchmark_groups") or []),
+        "train_groups": new_tr,
+        "val_groups": new_va,
+        "benchmark_groups": new_bm,
+        "stage1_train_groups": s1_tr,
+        "stage1_val_groups": s1_va,
+        "stage1_benchmark_groups": s1_bm,
+        "stage2_train_groups": s2_tr,
+        "stage2_val_groups": s2_va,
+        "stage2_benchmark_groups": s2_bm,
     }
     if legacy_backup_rel:
         ptr["legacy_backup_dir"] = legacy_backup_rel
@@ -2966,11 +3863,10 @@ def promote_staged_run(
     elif (run_dir / "summary.json").is_file():
         _best_effort_atomic_copy(run_dir / "summary.json", active_summ_path)
 
-    # 2. Mirror into legacy compatibility directories best-effort (boosters before schema_meta.json)
+    # 2. Mirror ONLY promoted stage(s) into legacy compatibility directories best-effort (boosters before schema_meta.json)
     mirror_warnings: list[str] = []
-    s1_legacy.mkdir(parents=True, exist_ok=True)
-    s2_legacy.mkdir(parents=True, exist_ok=True)
-    if s1_src.is_dir():
+    if promote_stage1 and s1_src.is_dir():
+        s1_legacy.mkdir(parents=True, exist_ok=True)
         txt_files = sorted(f for f in s1_src.iterdir() if f.is_file() and f.suffix == ".txt")
         other_files = sorted(
             (f for f in s1_src.iterdir() if f.is_file() and f.suffix != ".txt"),
@@ -2987,12 +3883,14 @@ def promote_staged_run(
                     old_txt.unlink(missing_ok=True)
                 except OSError:
                     pass
-    for name in ("best.pt", "last.pt", "latest_metrics.json", "val_sample.png"):
-        src_f = s2_src / name
-        if src_f.is_file():
-            err = _best_effort_atomic_copy(src_f, s2_legacy / name)
-            if err:
-                mirror_warnings.append(f"stage2_unet/{err}")
+    if promote_stage2 and s2_src.is_dir():
+        s2_legacy.mkdir(parents=True, exist_ok=True)
+        for name in ("best.pt", "last.pt", "latest_metrics.json", "val_sample.png"):
+            src_f = s2_src / name
+            if src_f.is_file():
+                err = _best_effort_atomic_copy(src_f, s2_legacy / name)
+                if err:
+                    mirror_warnings.append(f"stage2_unet/{err}")
     if mirror_warnings:
         log(f"WARNING: legacy checkpoint mirror had lock/copy warnings (current.json is active): {mirror_warnings}")
         ptr["mirror_warnings"] = mirror_warnings
@@ -3000,7 +3898,7 @@ def promote_staged_run(
 
 
 def prune_run_dirs(ckpt_root: Path, keep_full: int = 5, keep_smoke: int = 2) -> list[str]:
-    """Prune old checkpoints/runs/* directories while NEVER deleting active or rollback targets."""
+    """Prune old checkpoints/runs/* directories while NEVER deleting active or rollback targets for EITHER stage."""
     runs_root = ckpt_root / "runs"
     if not runs_root.is_dir():
         return []
@@ -3009,9 +3907,22 @@ def prune_run_dirs(ckpt_root: Path, keep_full: int = 5, keep_smoke: int = 2) -> 
     if ptr_file.is_file():
         try:
             ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
-            for k in ("run_id", "previous_run_id"):
+            for k in (
+                "run_id",
+                "previous_run_id",
+                "stage1_run_id",
+                "previous_stage1_run_id",
+                "stage2_run_id",
+                "previous_stage2_run_id",
+            ):
                 if ptr.get(k):
                     protected.add(str(ptr[k]))
+            for pk in ("stage1_dir", "stage2_best", "summary"):
+                pval = ptr.get(pk)
+                if isinstance(pval, str):
+                    parts = Path(pval).parts
+                    if len(parts) >= 2 and parts[0] == "runs":
+                        protected.add(parts[1])
         except Exception:
             pass
 
@@ -3028,6 +3939,100 @@ def prune_run_dirs(ckpt_root: Path, keep_full: int = 5, keep_smoke: int = 2) -> 
     return removed
 
 
+def check_retrain_needed(
+    root: Path,
+    ckpt_root: Path | None = None,
+    *,
+    now_utc: dt.datetime | None = None,
+) -> dict:
+    """Fast pre-LM-Studio-unload retrain gate (`R6`): weekly max age, new storm event, or >=N new wet live samples."""
+    base_ckpt = ckpt_root or CKPT
+    ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+
+    mode = cfg.RETRAIN_TRIGGER_MODE
+    if mode == "always":
+        return {"needed": True, "mode": mode, "reasons": ["trigger_mode_always"]}
+
+    active = resolve_active_checkpoints(base_ckpt)
+    s1_ok = active["stage1_dir"].is_dir() and (active["stage1_dir"] / "feature_columns.json").is_file()
+    s2_ok = active["stage2_best"].is_file()
+    if not s1_ok or not s2_ok:
+        return {"needed": True, "mode": mode, "reasons": ["no_active_checkpoints"]}
+
+    ref_summary = None
+    for cand_p in (base_ckpt / "latest_summary.json", active.get("summary_path")):
+        if isinstance(cand_p, Path) and cand_p.is_file():
+            try:
+                doc = json.loads(cand_p.read_text(encoding="utf-8"))
+                reason_s = str(((doc.get("promotion") or {}).get("reason")) or "")
+                if not doc.get("smoke_test") and not reason_s.startswith("sanity_failed") and doc.get("timestamp_utc"):
+                    ref_summary = doc
+                    break
+            except Exception:
+                continue
+
+    if ref_summary is None:
+        return {"needed": True, "mode": mode, "reasons": ["no_prior_training_summary"]}
+
+    try:
+        last_dt = dt.datetime.fromisoformat(str(ref_summary["timestamp_utc"]).replace("Z", "+00:00"))
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=dt.timezone.utc)
+    except Exception:
+        return {"needed": True, "mode": mode, "reasons": ["unparseable_summary_timestamp"]}
+
+    age_days = max(0.0, (ref_now - last_dt).total_seconds() / 86400.0)
+    reasons: list[str] = []
+    if age_days >= float(cfg.RETRAIN_MAX_DAYS):
+        reasons.append(f"max_age_exceeded:{age_days:.2f}d>={cfg.RETRAIN_MAX_DAYS:g}d")
+
+    groups = discover(root)
+    prev_groups = ref_summary.get("groups") or {}
+    prev_hist = {k for k, v in prev_groups.items() if isinstance(v, dict) and v.get("kind") == "historical"}
+    curr_hist = {g.name for g in groups if g.kind == "historical" and len(g.goes) >= 4 and len(g.radar) >= 1}
+    new_hist = sorted(curr_hist - prev_hist)
+    if cfg.RETRAIN_ON_NEW_HIST_EVENT and new_hist:
+        reasons.append(f"new_historical_events:{len(new_hist)}")
+
+    # Count new wet paired live samples added strictly after last_dt (reads only post-last_dt live MRMS slots)
+    cutoff_naive = last_dt.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    new_wet_samples = 0
+    for g in groups:
+        if g.kind != "live":
+            continue
+        for slot_t, rpath in sorted(g.radar.items()):
+            if slot_t <= cutoff_naive:
+                continue
+            if not all((slot_t - dt.timedelta(minutes=30) + dt.timedelta(minutes=o)) in g.goes for o in HIST_OFFSETS):
+                # Check either as target (+30m) or as t0 with valid 4-frame GOES sequence
+                if not all((slot_t + dt.timedelta(minutes=o)) in g.goes for o in HIST_OFFSETS):
+                    continue
+            try:
+                r = cached_radar(rpath, g.radar_src)
+                if is_site_radar_valid(r) and float(r.get("site_refl_max", 0.0)) >= WET_DBZ_THRESHOLD:
+                    new_wet_samples += 1
+            except Exception:
+                continue
+
+    if new_wet_samples >= int(cfg.RETRAIN_MIN_NEW_WET_SAMPLES):
+        reasons.append(f"new_wet_samples:{new_wet_samples}>={cfg.RETRAIN_MIN_NEW_WET_SAMPLES}")
+
+    return {
+        "needed": len(reasons) > 0,
+        "mode": mode,
+        "reasons": reasons,
+        "reference_run_id": ref_summary.get("run_id"),
+        "reference_timestamp_utc": ref_summary.get("timestamp_utc"),
+        "age_days": round(age_days, 3),
+        "max_days": float(cfg.RETRAIN_MAX_DAYS),
+        "new_historical_events": new_hist,
+        "new_wet_samples": new_wet_samples,
+        "min_new_wet_samples": int(cfg.RETRAIN_MIN_NEW_WET_SAMPLES),
+    }
+
+
 # ---------------------------------------------------------------- main
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -3042,7 +4047,29 @@ def main() -> int:
                     help=f"override bounded GOES RAM LRU frame cap (default: {cfg.GOES_RAM_CACHE_FRAMES}; 0 = pure SSD)")
     ap.add_argument("--quiet-stride", type=int, default=None,
                     help="optional stride >=1 to downsample completely quiet clear-air training samples (val/benchmark untouched)")
+    ap.add_argument("--check-retrain-needed", action="store_true",
+                    help=f"fast pre-LM-Studio-unload trigger check (exits 0 if retrain needed, {RETRAIN_SKIP_EXIT_CODE} if not)")
+    ap.add_argument("--eval-confirmation", action="store_true",
+                    help="also score the rarely-used quarterly confirmation holdout set (never used for promotion gating)")
     args = ap.parse_args()
+
+    root = data_root()
+    if args.check_retrain_needed:
+        info = check_retrain_needed(root, CKPT)
+        log(f"retrain_check: {json.dumps(info, sort_keys=True)}")
+        if info["needed"]:
+            return 0
+        try:
+            import notify as wm_notify
+            wm_notify.record_heartbeat(
+                "training",
+                status="ok",
+                exit_code=0,
+                details={"skipped_not_needed": True, **info},
+            )
+        except Exception:
+            pass
+        return RETRAIN_SKIP_EXIT_CODE
 
     smoke = args.smoke_test
     set_seed(args.seed)
@@ -3054,9 +4081,12 @@ def main() -> int:
     s1_dir.mkdir(parents=True, exist_ok=True)
     s2_dir.mkdir(parents=True, exist_ok=True)
 
-    root = data_root()
     active_before = resolve_active_checkpoints(CKPT)
-    log(f"data root: {root}  run_id={run_id}  smoke={smoke}  seed={args.seed}  incumbent={active_before.get('run_id') or active_before.get('source')}")
+    log(
+        f"data root: {root}  run_id={run_id}  smoke={smoke}  seed={args.seed}  "
+        f"incumbent={active_before.get('run_id') or active_before.get('source')} "
+        f"(s1={active_before.get('stage1_run_id')}, s2={active_before.get('stage2_run_id')})"
+    )
 
     groups = discover(root)
     samples, counts = build_samples(groups, smoke)
@@ -3105,6 +4135,8 @@ def main() -> int:
         persist_benchmark=not smoke,
         reseed_benchmark=args.reseed_benchmark and not smoke,
     )
+    used_split_groups = {s["group"] for s in (*train_s, *val_s, *bench_s)}
+    confirm_s = [s for s in samples if s["group"] not in used_split_groups]
     eff_quiet_stride = (
         max(1, int(args.quiet_stride))
         if args.quiet_stride is not None
@@ -3121,10 +4153,10 @@ def main() -> int:
             f"train {quiet_ds_info['before']} -> {quiet_ds_info['after']} "
             f"(dropped {quiet_ds_info['quiet_dropped']} clear-air rows; preserved {quiet_ds_info['active_preserved']} active rows)"
         )
-    log(split_note + f" | train={len(train_s)} val={len(val_s)} benchmark={len(bench_s)}")
+    log(split_note + f" | train={len(train_s)} val={len(val_s)} benchmark={len(bench_s)} confirmation={len(confirm_s)}")
 
     # ---- warm resized GOES frames onto local SSD via bounded-RAM LazyGoesFrameStore (R10: caps RAM at O(max_ram_frames))
-    active_samples = [*train_s, *val_s, *bench_s]
+    active_samples = [*train_s, *val_s, *bench_s, *(confirm_s if args.eval_confirmation else [])]
     goes_paths = sorted({p for s in active_samples for p in s["goes"].values()})
     goes_arr = LazyGoesFrameStore(goes_paths, max_ram_frames=args.goes_ram_frames)
     goes_arr.warm_ssd(workers=8)
@@ -3190,6 +4222,7 @@ def main() -> int:
             "no_radar_rows": int(df_tr["_radar_lag_min"].isna().sum()) if len(df_tr) else 0,
         },
         "targets": {},
+        "multiscale_targets": {},
         "exceedance_classifiers": {},
     }
     importances: dict = {}
@@ -3209,52 +4242,57 @@ def main() -> int:
         verbose=-1,
     )
 
-    for tgt in STAGE1_TARGETS:
-        anchor_tr_all = _stage1_anchor_series(df_tr, tgt, stage1_target_mode)
-        ok_tr_res = np.isfinite(df_tr[tgt].to_numpy(dtype=float)) & np.isfinite(anchor_tr_all)
-        tr_res = df_tr.loc[ok_tr_res]
-        tr_dir = df_tr[np.isfinite(df_tr[tgt])]
-        if len(tr_res) < 10:
-            stage1["targets"][tgt] = {"skipped": f"only {len(tr_res)} paired anchor->target training rows"}
-            continue
+    for bucket_key, tgt_list in (("targets", STAGE1_TARGETS), ("multiscale_targets", STAGE1_MULTISCALE_TARGETS)):
+        for tgt in tgt_list:
+            anchor_tr_all = _stage1_anchor_series(df_tr, tgt, stage1_target_mode)
+            ok_tr_res = np.isfinite(df_tr[tgt].to_numpy(dtype=float)) & np.isfinite(anchor_tr_all)
+            tr_res = df_tr.loc[ok_tr_res]
+            tr_dir = df_tr[np.isfinite(df_tr[tgt])]
+            if len(tr_res) < 10:
+                stage1[bucket_key][tgt] = {"skipped": f"only {len(tr_res)} paired anchor->target training rows"}
+                continue
 
-        # 1. Primary residual-over-advection regressor: learns (y - advection_or_persistence_anchor)
-        y_tr_delta = tr_res[tgt].to_numpy(dtype=float) - anchor_tr_all[ok_tr_res]
-        model = lgb.LGBMRegressor(**lgb_reg_kw)
-        if len(df_va):
-            anchor_va_all = _stage1_anchor_series(df_va, tgt, stage1_target_mode)
-            ok_va_res = np.isfinite(df_va[tgt].to_numpy(dtype=float)) & np.isfinite(anchor_va_all)
-            va_res = df_va.loc[ok_va_res]
-        else:
-            anchor_va_all = np.empty(0, dtype=float)
-            ok_va_res = np.zeros(0, dtype=bool)
-            va_res = df_va
-        fit_kw = {}
-        if len(va_res) >= 5 and not smoke:
-            fit_kw = {
-                "eval_set": [(va_res[feat_cols], va_res[tgt].to_numpy(dtype=float) - anchor_va_all[ok_va_res])],
-                "callbacks": [lgb.early_stopping(50, verbose=False)],
-            }
-        model.fit(tr_res[feat_cols], y_tr_delta, **fit_kw)
-        atomic_lgb_save(model.booster_, s1_dir / f"{tgt}.txt")
-        importances[tgt] = dict(sorted(zip(feat_cols, map(int, model.feature_importances_)), key=lambda kv: -kv[1])[:25])
-
-        # 2. Satellite + surface direct fallback regressor (used when t0 radar is unavailable/offline)
-        if len(tr_dir) >= 10:
-            dmodel = lgb.LGBMRegressor(**lgb_reg_kw)
-            va_dir = df_va[np.isfinite(df_va[tgt])] if len(df_va) else df_va
-            dfit_kw = {}
-            if len(va_dir) >= 5 and not smoke:
-                dfit_kw = {
-                    "eval_set": [(va_dir[direct_feat_cols], va_dir[tgt])],
+            # 1. Primary residual-over-advection regressor: learns (y - advection_or_persistence_anchor)
+            y_tr_delta = tr_res[tgt].to_numpy(dtype=float) - anchor_tr_all[ok_tr_res]
+            model = lgb.LGBMRegressor(**lgb_reg_kw)
+            if len(df_va):
+                anchor_va_all = _stage1_anchor_series(df_va, tgt, stage1_target_mode)
+                ok_va_res = np.isfinite(df_va[tgt].to_numpy(dtype=float)) & np.isfinite(anchor_va_all)
+                va_res = df_va.loc[ok_va_res]
+            else:
+                anchor_va_all = np.empty(0, dtype=float)
+                ok_va_res = np.zeros(0, dtype=bool)
+                va_res = df_va
+            fit_kw = {}
+            if len(va_res) >= 5 and not smoke:
+                fit_kw = {
+                    "eval_set": [(va_res[feat_cols], va_res[tgt].to_numpy(dtype=float) - anchor_va_all[ok_va_res])],
                     "callbacks": [lgb.early_stopping(50, verbose=False)],
                 }
-            dmodel.fit(tr_dir[direct_feat_cols], tr_dir[tgt], **dfit_kw)
-            atomic_lgb_save(dmodel.booster_, s1_dir / f"direct_{tgt}.txt")
+            model.fit(tr_res[feat_cols], y_tr_delta, **fit_kw)
+            atomic_lgb_save(model.booster_, s1_dir / f"{tgt}.txt")
+            importances[tgt] = dict(sorted(zip(feat_cols, map(int, model.feature_importances_)), key=lambda kv: -kv[1])[:25])
 
-        stage1["targets"][tgt] = {"train_rows": int(len(tr_res)), "val_rows": int(len(va_res)), "benchmark_rows": int(np.isfinite(df_bm[tgt]).sum()) if len(df_bm) else 0}
+            # 2. Satellite + surface direct fallback regressor (used when t0 radar is unavailable/offline)
+            if len(tr_dir) >= 10:
+                dmodel = lgb.LGBMRegressor(**lgb_reg_kw)
+                va_dir = df_va[np.isfinite(df_va[tgt])] if len(df_va) else df_va
+                dfit_kw = {}
+                if len(va_dir) >= 5 and not smoke:
+                    dfit_kw = {
+                        "eval_set": [(va_dir[direct_feat_cols], va_dir[tgt])],
+                        "callbacks": [lgb.early_stopping(50, verbose=False)],
+                    }
+                dmodel.fit(tr_dir[direct_feat_cols], tr_dir[tgt], **dfit_kw)
+                atomic_lgb_save(dmodel.booster_, s1_dir / f"direct_{tgt}.txt")
 
-    # 3. Binary storm-exceedance classifiers: P(>=20 dBZ) and P(>=35 dBZ) at +30/+60 min
+            stage1[bucket_key][tgt] = {
+                "train_rows": int(len(tr_res)),
+                "val_rows": int(len(va_res)),
+                "benchmark_rows": int(np.isfinite(df_bm[tgt]).sum()) if len(df_bm) else 0,
+            }
+
+    # 3. Binary storm-exceedance classifiers: 50 km, 25 km, and 5 km 60-min site precipitation window (`R5`)
     # Unweighted binary log-loss preserves true empirical base rates; grouped OOF Platt scaling
     # refines probability calibration without pickling sklearn objects.
     prob_calibrators: dict[str, dict] = {}
@@ -3327,6 +4365,7 @@ def main() -> int:
         "refl_max_clip": REFL_MAX_CLIP,
         "feature_count": len(feat_cols),
         "direct_feature_columns": direct_feat_cols,
+        "multiscale_targets": list(STAGE1_MULTISCALE_TARGETS),
         "prob_thresholds": prob_thresholds,
         "prob_calibrators": prob_calibrators,
         "run_id": run_id,
@@ -3343,6 +4382,12 @@ def main() -> int:
     if len(df_bm_lag10) and np.isfinite(df_bm_lag10["_radar_lag_min"].to_numpy(dtype=float)).any():
         stage1["lag10_benchmark"] = evaluate_stage1_split(cand_s1_bundle, df_bm_lag10)
 
+    group_regimes = load_group_regimes(root)
+    stage1["by_regime"] = {
+        "val": evaluate_by_regime(cand_s1_bundle, df_va, group_regimes),
+        "benchmark": evaluate_by_regime(cand_s1_bundle, df_bm, group_regimes),
+    }
+
     for tgt in STAGE1_TARGETS:
         if tgt not in cand_s1_bundle["models"]:
             continue
@@ -3358,6 +4403,17 @@ def main() -> int:
             res["benchmark"] = bm_s1_eval["targets"][tgt]
         stage1["targets"][tgt] = res
         log(f"stage1 {tgt}: {json.dumps({k: v for k, v in res.items() if not isinstance(v, dict)})}")
+
+    for tgt in STAGE1_MULTISCALE_TARGETS:
+        if tgt not in cand_s1_bundle.get("multiscale_models", {}):
+            continue
+        res = dict(stage1["multiscale_targets"].get(tgt, {}))
+        if tgt in va_s1_eval.get("multiscale_targets", {}):
+            res.update(va_s1_eval["multiscale_targets"][tgt])
+        if tgt in bm_s1_eval.get("multiscale_targets", {}):
+            res["benchmark"] = bm_s1_eval["multiscale_targets"][tgt]
+        stage1["multiscale_targets"][tgt] = res
+        log(f"stage1 multiscale {tgt}: {json.dumps({k: v for k, v in res.items() if not isinstance(v, dict)})}")
 
     for pname, _tgt, _thr in STAGE1_PROB_SPECS:
         if pname not in cand_s1_bundle["prob_models"]:
@@ -3479,6 +4535,7 @@ def main() -> int:
 
     peak_vram = torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None
     stage2: dict = {
+        "experimental": True,
         "device": str(device),
         "params": n_params,
         "epochs": epochs,
@@ -3500,6 +4557,27 @@ def main() -> int:
     if bench_s:
         stage2["benchmark_persistence"] = stage2_persistence_baselines(bench_s, radar_of)
         stage2["benchmark_advection"] = stage2_advection_baselines(bench_s, radar_of)
+
+    confirmation_eval = None
+    if args.eval_confirmation and confirm_s:
+        df_conf = featurize(confirm_s)
+        conf_s1 = evaluate_stage1_split(cand_s1_bundle, df_conf)
+        conf_s2, _ = evaluate_stage2_model(
+            model, confirm_s, goes_arr, radar_arr, g_mean, g_std, device=device, batch_size=batch, workers=args.workers
+        )
+        conf_s2_pers = stage2_persistence_baselines(confirm_s, radar_of)
+        conf_s2_adv = stage2_advection_baselines(confirm_s, radar_of)
+        confirmation_eval = {
+            "groups": sorted({s["group"] for s in confirm_s}),
+            "samples": len(confirm_s),
+            "stage1": conf_s1,
+            "stage2": conf_s2,
+            "stage2_persistence": conf_s2_pers,
+            "stage2_advection": conf_s2_adv,
+            "primary_scorecard": build_primary_scorecard(
+                conf_s1, s2_metrics=conf_s2, s2_persist=conf_s2_pers, s2_advect=conf_s2_adv
+            ),
+        }
 
     if sample_imgs is not None:
         try:
@@ -3535,9 +4613,11 @@ def main() -> int:
         "train_samples": len(train_s),
         "val_samples": len(val_s),
         "benchmark_samples": len(bench_s),
+        "confirmation_samples": len(confirm_s),
         "train_groups": sorted({s["group"] for s in train_s}),
         "val_groups": sorted({s["group"] for s in val_s}),
         "benchmark_groups": sorted({s["group"] for s in bench_s}),
+        "confirmation_groups": sorted({s["group"] for s in confirm_s}),
         "quiet_downsampling": quiet_ds_info,
     }
     eval_split_name = "benchmark" if bench_s else "val"
@@ -3562,6 +4642,22 @@ def main() -> int:
         eval_split=eval_split_name,
     )
     promotion["eval_split"] = eval_split_name
+
+    primary_scorecard = {
+        "eval_split": eval_split_name,
+        "benchmark": build_primary_scorecard(
+            bm_s1_eval,
+            s2_metrics=bench_metrics,
+            s2_persist=stage2.get("benchmark_persistence"),
+            s2_advect=stage2.get("benchmark_advection"),
+        ) if bench_s else None,
+        "val": build_primary_scorecard(
+            va_s1_eval,
+            s2_metrics=val_metrics,
+            s2_persist=stage2,
+            s2_advect=stage2,
+        ) if val_s else None,
+    }
 
     goes_store_telemetry = {
         "unique_frames": len(goes_arr),
@@ -3594,17 +4690,23 @@ def main() -> int:
             log(f"pruned stale frame-cache files: {cache_cleanup}")
 
     will_promote = bool(promotion.get("promoted"))
+    s1_will_promote = bool(promotion.get("stage1_promoted", will_promote))
+    s2_will_promote = bool(promotion.get("stage2_promoted", will_promote))
     if will_promote:
         expected_active = {
             "run_id": run_id,
             "source": "current.json",
-            "stage1_dir": str(s1_dir),
-            "stage2_best": str(best_path),
+            "stage1_run_id": run_id if s1_will_promote else (active_before.get("stage1_run_id") or active_before.get("run_id")),
+            "stage2_run_id": run_id if s2_will_promote else (active_before.get("stage2_run_id") or active_before.get("run_id")),
+            "stage1_dir": str(s1_dir) if s1_will_promote else str(active_before.get("stage1_dir")),
+            "stage2_best": str(best_path) if s2_will_promote else str(active_before.get("stage2_best")),
         }
     else:
         expected_active = {
             "run_id": active_before.get("run_id"),
             "source": active_before.get("source"),
+            "stage1_run_id": active_before.get("stage1_run_id") or active_before.get("run_id"),
+            "stage2_run_id": active_before.get("stage2_run_id") or active_before.get("run_id"),
             "stage1_dir": str(active_before.get("stage1_dir")),
             "stage2_best": str(active_before.get("stage2_best")),
         }
@@ -3621,6 +4723,7 @@ def main() -> int:
         "samples_used": len(samples),
         "split": split_info,
         "goes_frame_store": goes_store_telemetry,
+        "primary_scorecard": primary_scorecard,
         "stage1_lgbm": stage1,
         "stage2_unet": stage2,
         "promotion": promotion,
@@ -3632,6 +4735,8 @@ def main() -> int:
         "frame_cache_pruned": cache_cleanup,
         "elapsed_s": round(time.time() - t_start, 1),
     }
+    if confirmation_eval is not None:
+        summary["confirmation_evaluation"] = confirmation_eval
     # Write run_dir/summary.json BEFORE flipping current.json so current.json never points at a missing summary
     atomic_write_json(run_dir / "summary.json", summary, default=float)
 
@@ -3640,6 +4745,9 @@ def main() -> int:
             run_id,
             run_dir,
             active_before.get("run_id"),
+            promote_stage1=s1_will_promote,
+            promote_stage2=s2_will_promote,
+            active_before=active_before,
             split_info=split_info,
             summary_obj=summary,
             ckpt_root=CKPT,
@@ -3647,7 +4755,10 @@ def main() -> int:
         promotion["pointer"] = ptr_written
         atomic_write_json(run_dir / "summary.json", summary, default=float)
         atomic_write_json(ACTIVE_SUMMARY, summary, default=float)
-        log(f"PROMOTED run {run_id} -> {CURRENT_PTR} & {ACTIVE_SUMMARY.name} ({promotion.get('reason')})")
+        log(
+            f"PROMOTED run {run_id} (stage1={s1_will_promote}, stage2={s2_will_promote}) "
+            f"-> {CURRENT_PTR} & {ACTIVE_SUMMARY.name} ({promotion.get('reason')})"
+        )
     else:
         log(f"NOT PROMOTED run {run_id}: {promotion.get('reason')}")
 
@@ -3664,7 +4775,14 @@ def main() -> int:
                 "training",
                 status="failed" if sanity_fail else "ok",
                 exit_code=1 if sanity_fail else 0,
-                details={"run_id": run_id, "promoted": will_promote, "reason": reason_str, "elapsed_s": summary["elapsed_s"]},
+                details={
+                    "run_id": run_id,
+                    "promoted": will_promote,
+                    "stage1_promoted": s1_will_promote,
+                    "stage2_promoted": s2_will_promote,
+                    "reason": reason_str,
+                    "elapsed_s": summary["elapsed_s"],
+                },
             )
             if sanity_fail:
                 wm_notify.send_alert(
@@ -3689,7 +4807,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except SystemExit as exc:
-        if exc.code not in (None, 0):
+        if exc.code not in (None, 0, RETRAIN_SKIP_EXIT_CODE):
             try:
                 import notify as wm_notify
 
