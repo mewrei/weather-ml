@@ -2,7 +2,7 @@
 """weather-ml collector: GOES-16/19 ABI crops (regional box around the local site)
 + IEM ASOS surface + MRMS radar labels + LibreWXR snapshots + local station via MQTT.
 
-Usage: collector.py live | backfill | mrms-backfill
+Usage: collector.py live | backfill | mrms-backfill | healthcheck
 
 Site, domain, stations and service endpoints are configured with environment
 variables; see .env.example.
@@ -28,6 +28,14 @@ DATA = Path(os.environ.get("DATA_DIR", "/data"))
 LIBREWXR = os.environ.get("LIBREWXR_URL", "").rstrip("/")  # e.g. http://librewxr:8080; empty disables LibreWXR snapshots
 EVENTS = Path(os.environ.get("EVENTS_FILE", "/app/events.json"))
 LIVE_INTERVAL = int(os.environ.get("LIVE_INTERVAL_SEC", "600"))
+GOES_KEY_MAX_RETRIES = max(1, int(os.environ.get("GOES_KEY_MAX_RETRIES", "3")))
+HEALTHCHECK_MAX_AGE_SEC = max(120, int(os.environ.get("HEALTHCHECK_MAX_AGE_SEC", str(max(1800, LIVE_INTERVAL * 3)))))
+HEALTHCHECK_MAX_CONSECUTIVE_ERRORS = max(1, int(os.environ.get("HEALTHCHECK_MAX_CONSECUTIVE_ERRORS", "3")))
+NOTIFY_URL = os.environ.get("WEATHER_ML_NOTIFY_URL", "").strip()
+NOTIFY_TOKEN = os.environ.get("WEATHER_ML_NOTIFY_TOKEN", "").strip()
+NOTIFY_FORMAT = os.environ.get("WEATHER_ML_NOTIFY_FORMAT", "auto").strip().lower()
+ALERT_TOPIC = os.environ.get("WEATHER_ML_ALERT_TOPIC", "weather-ml/alerts/collector").strip()
+HEARTBEAT_TOPIC = os.environ.get("WEATHER_ML_HEARTBEAT_TOPIC", "weather-ml/heartbeat/collector").strip()
 
 
 def _req_float(name):
@@ -156,31 +164,39 @@ def crop_and_save(s3_key, out_file):
     import xarray as xr
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_file.with_name("." + out_file.stem + ".tmp.npz")
+    tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
     with fs().open(s3_key, "rb") as f:
         raw = f.read()
-    with xr.open_dataset(io.BytesIO(raw), engine="h5netcdf") as ds:
-        proj = ds["goes_imager_projection"]
-        corners = [
-            latlon_to_abi_xy(lat, lon, proj)
-            for lat in (LAT_MIN, LAT_MAX)
-            for lon in (LON_MIN, LON_MAX)
-        ]
-        xs, ys = [c[0] for c in corners], [c[1] for c in corners]
-        # ABI y runs north->south (descending), x runs west->east (ascending)
-        sub = ds[HRIT_BANDS].sel(x=slice(min(xs), max(xs)), y=slice(max(ys), min(ys)))
-        stack = np.stack([sub[b].values.astype(np.float16) for b in HRIT_BANDS], axis=0)
-        np.savez_compressed(
-            tmp,
-            bands=stack,  # (7, H, W)
-            band_names=np.array(HRIT_BANDS),
-            time_utc=str(ds["t"].values),
-            x=sub["x"].values,
-            y=sub["y"].values,
-            satellite=np.array(s3_key.split("/")[0]),
-            source=np.array(s3_key),
-        )
-    os.replace(tmp, out_file)
+    try:
+        with xr.open_dataset(io.BytesIO(raw), engine="h5netcdf") as ds:
+            proj = ds["goes_imager_projection"]
+            corners = [
+                latlon_to_abi_xy(lat, lon, proj)
+                for lat in (LAT_MIN, LAT_MAX)
+                for lon in (LON_MIN, LON_MAX)
+            ]
+            xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+            # ABI y runs north->south (descending), x runs west->east (ascending)
+            sub = ds[HRIT_BANDS].sel(x=slice(min(xs), max(xs)), y=slice(max(ys), min(ys)))
+            stack = np.stack([sub[b].values.astype(np.float16) for b in HRIT_BANDS], axis=0)
+            with open(tmp, "wb") as fh:
+                np.savez_compressed(
+                    fh,
+                    bands=stack,  # (7, H, W)
+                    band_names=np.array(HRIT_BANDS),
+                    time_utc=str(ds["t"].values),
+                    x=sub["x"].values,
+                    y=sub["y"].values,
+                    satellite=np.array(s3_key.split("/")[0]),
+                    source=np.array(s3_key),
+                )
+        os.replace(tmp, out_file)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return stack.shape
 
 
@@ -251,11 +267,28 @@ def enrich_asos(body):
     return out.getvalue(), len(rows) - 1
 
 
+def _os_replace_retry(src, dst, retries=5, delay_s=0.05):
+    last_err = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_s * (2 ** attempt))
+    try:
+        Path(src).unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise last_err
+
+
 def atomic_write_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name("." + path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    _os_replace_retry(tmp, path)
 
 
 def nonempty(path):
@@ -318,6 +351,10 @@ def librewxr_snapshot():
 
 
 # ---------------------------------------------------------------- live
+_goes_bad_keys: dict[str, int] = {}
+_last_cycle_details: dict[str, dict] = {}
+
+
 def live_goes(now):
     keys = []
     for back in (2, 1, 0):
@@ -325,18 +362,44 @@ def live_goes(now):
         if ks:
             keys += ks
     keys = [k for k in keys if is_ten_minute(k)]
-    # only consider scans from the last 3 hours
-    saved = 0
-    for k in keys[-18:]:
+    # Process newest scans FIRST so a bad older object never delays real-time t0 frames,
+    # and cap retries per bad S3 key so corrupt upstream objects cannot stall the loop for 3 hours.
+    saved = already = failed = quarantined = 0
+    last_err = None
+    for k in reversed(keys[-18:]):
         t = scan_start(k) or now
         out = DATA / "live" / f"{t:%Y/%m/%d}" / "goes" / (Path(k).stem + ".npz")
-        if out.exists():
+        if nonempty(out):
+            already += 1
             continue
-        shape = crop_and_save(k, out)
-        saved += 1
-        log(f"  GOES saved {out.relative_to(DATA)} {shape}")
+        if _goes_bad_keys.get(k, 0) >= GOES_KEY_MAX_RETRIES:
+            quarantined += 1
+            continue
+        try:
+            shape = crop_and_save(k, out)
+            _goes_bad_keys.pop(k, None)
+            saved += 1
+            log(f"  GOES saved {out.relative_to(DATA)} {shape}")
+        except Exception as e:
+            cnt = _goes_bad_keys.get(k, 0) + 1
+            if len(_goes_bad_keys) >= 256 and k not in _goes_bad_keys:
+                _goes_bad_keys.pop(next(iter(_goes_bad_keys)))
+            _goes_bad_keys[k] = cnt
+            failed += 1
+            last_err = f"{Path(k).name}: {type(e).__name__}: {e}"
+            log(f"  GOES ERROR ({cnt}/{GOES_KEY_MAX_RETRIES}) {Path(k).name}: {type(e).__name__}: {e}")
+    _last_cycle_details["goes"] = {
+        "listed": len(keys),
+        "saved": saved,
+        "already": already,
+        "failed_keys": failed,
+        "quarantined_keys": quarantined,
+        "last_key_error": last_err,
+    }
     if not keys:
         log("  GOES: no scans listed for the last 3 hours")
+    elif saved == 0 and failed > 0:
+        raise RuntimeError(f"GOES failed on {failed} scan(s) ({last_err})")
     elif saved == 0:
         log(f"  GOES: latest {Path(keys[-1]).stem} already saved")
     return saved
@@ -370,11 +433,15 @@ def live_asos(now):
         for key in sorted(merged, key=lambda k: (k[1], k[0])):
             w.writerow(merged[key])
         atomic_write_text(daily, out.getvalue())
+    _last_cycle_details["asos"] = {"rows": n, "daily_rows": len(merged)}
     log(f"  ASOS saved {snap.relative_to(DATA)} rows={n}; daily rows={len(merged)}")
     return n
 
 
 def live_librewxr(now):
+    if not LIBREWXR:
+        _last_cycle_details["librewxr"] = {"enabled": False}
+        return 0
     snap, ok = librewxr_snapshot()
     out = DATA / "live" / f"{now:%Y/%m/%d}" / "librewxr" / f"{now:%Y%m%d_%H%M}.json"
     atomic_write_text(out, json.dumps(snap, indent=1))
@@ -382,7 +449,10 @@ def live_librewxr(now):
     for name, e in snap["endpoints"].items():
         d = e.get("data")
         counts[name] = len(d["features"]) if isinstance(d, dict) and "features" in d else ("ok" if "data" in e else "ERR")
+    _last_cycle_details["librewxr"] = {"enabled": True, "ok_endpoints": ok, "total_endpoints": 4}
     log(f"  LibreWXR saved {out.relative_to(DATA)} ok={ok}/4 {counts}")
+    if ok == 0:
+        raise RuntimeError("LibreWXR failed all 4 endpoints")
     return ok
 
 
@@ -591,10 +661,65 @@ def read_mrms_crop(key):
             pass
 
 
+def mrms_slot_missing(path: Path) -> set[str] | None:
+    """Return set of missing MRMS product names in an existing .npz, or None if absent/unreadable."""
+    if not path.exists():
+        return None
+    try:
+        if path.stat().st_size == 0:
+            return None
+        with np.load(path) as z:
+            files = set(z.files)
+            if "reflectivity" not in files:
+                return None
+            miss = {str(x) for x in z["missing"]} if "missing" in files else set()
+            for prod in MRMS_PRODUCTS:
+                if prod not in files:
+                    miss.add(prod)
+            return miss
+    except Exception:
+        return None
+
+
+def mrms_slot_needs_refetch(path: Path) -> bool:
+    """True when an MRMS slot file is absent, corrupt, or missing one or more products."""
+    miss = mrms_slot_missing(path)
+    return miss is None or len(miss) > 0
+
+
 def mrms_slot_save(slot, out_file, refresh=False):
-    """Save one 10-minute MRMS slot (4 products) cropped to the regional box. Returns dict of stats or None if nothing available."""
-    arrays, lat, lon, used, missing = {}, None, None, {}, []
+    """Save or repair one 10-minute MRMS slot (4 products) cropped to the regional box.
+
+    When out_file already exists with a non-empty `missing` product list, existing valid
+    product arrays are preserved and only the previously missing products are re-queried.
+    Returns dict of stats or None if nothing is available.
+    """
+    prev_missing = mrms_slot_missing(out_file)
+    prev_arrays, prev_lat, prev_lon, prev_used = {}, None, None, {}
+    if prev_missing is not None and len(prev_missing) > 0:
+        try:
+            with np.load(out_file) as z:
+                prev_lat = z["lat"].astype(np.float32) if "lat" in z.files else None
+                prev_lon = z["lon"].astype(np.float32) if "lon" in z.files else None
+                if "products" in z.files:
+                    for item in z["products"]:
+                        s_item = str(item)
+                        if "=" in s_item:
+                            pk, pv = s_item.split("=", 1)
+                            prev_used[pk] = pv
+                for prod in MRMS_PRODUCTS:
+                    if prod not in prev_missing and prod in z.files:
+                        prev_arrays[prod] = z[prod].copy()
+        except Exception:
+            prev_missing = None
+            prev_arrays, prev_lat, prev_lon, prev_used = {}, None, None, {}
+
+    arrays, lat, lon, used, missing = {}, prev_lat, prev_lon, {}, []
     for name, product in MRMS_PRODUCTS.items():
+        if prev_missing is not None and name not in prev_missing and name in prev_arrays and lat is not None:
+            arrays[name] = prev_arrays[name]
+            used[name] = prev_used.get(name, product)
+            continue
         t, key = mrms_nearest(product, slot, refresh=refresh)
         if key is None:
             missing.append(name)
@@ -607,6 +732,10 @@ def mrms_slot_save(slot, out_file, refresh=False):
             continue
         if lat is None:
             lat, lon = la, lo
+        elif (len(la), len(lo)) != (len(lat), len(lon)):
+            # Shape mismatch against existing partial slot: discard cached partial arrays
+            lat, lon = la, lo
+            arrays = {k: v for k, v in arrays.items() if v.shape == (len(lat), len(lon))}
         if name == "precip_flag":
             a = np.rint(sub)
             a[~np.isfinite(a)] = -3
@@ -620,6 +749,8 @@ def mrms_slot_save(slot, out_file, refresh=False):
     if lat is None:
         return None
     shape = (len(lat), len(lon))
+    if prev_missing is not None and set(missing) >= prev_missing:
+        return {"shape": shape, "missing": missing, "updated": False}
     for name in MRMS_PRODUCTS:
         if name not in arrays:
             if name == "precip_flag":
@@ -627,25 +758,33 @@ def mrms_slot_save(slot, out_file, refresh=False):
             else:
                 arrays[name] = np.full(shape, np.nan, dtype=np.float16)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_file.with_name("." + out_file.stem + ".tmp.npz")
-    np.savez_compressed(
-        tmp,
-        reflectivity=arrays["reflectivity"],
-        precip_rate=arrays["precip_rate"],
-        precip_flag=arrays["precip_flag"],
-        mesh=arrays["mesh"],
-        lat=lat,
-        lon=lon,
-        time_utc=np.array(slot.strftime("%Y-%m-%dT%H:%M:%SZ")),
-        products=np.array([f"{k}={v}" for k, v in used.items()]),
-        missing=np.array(missing),
-        missing_values=np.array(
-            "reflectivity/precip_rate/mesh: NaN = missing or no coverage (source -99/-999, and -3 for precip_rate/mesh); "
-            "precip_flag: int8, -3 = missing/unavailable"
-        ),
-    )
-    os.replace(tmp, out_file)
-    return {"shape": shape, "missing": missing}
+    tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez_compressed(
+                fh,
+                reflectivity=arrays["reflectivity"],
+                precip_rate=arrays["precip_rate"],
+                precip_flag=arrays["precip_flag"],
+                mesh=arrays["mesh"],
+                lat=lat,
+                lon=lon,
+                time_utc=np.array(slot.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                products=np.array([f"{k}={v}" for k, v in used.items()]),
+                missing=np.array(missing),
+                missing_values=np.array(
+                    "reflectivity/precip_rate/mesh: NaN = missing or no coverage (source -99/-999, and -3 for precip_rate/mesh); "
+                    "precip_flag: int8, -3 = missing/unavailable"
+                ),
+            )
+        _os_replace_retry(tmp, out_file)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return {"shape": shape, "missing": missing, "updated": True}
 
 
 def ten_minute_slots(start, end):
@@ -659,24 +798,49 @@ def ten_minute_slots(start, end):
 
 
 def live_mrms(now):
-    # latest completed 10-min slot, plus up to 3 h catch-up
+    # latest completed 10-min slot FIRST, plus up to 3 h catch-up and partial-slot repair
     latest = now.replace(second=0, microsecond=0)
     latest -= timedelta(minutes=latest.minute % 10)
     if now - latest < timedelta(minutes=3):
         latest -= timedelta(minutes=10)  # give MRMS time to land on S3
-    saved = 0
-    slot = latest - timedelta(hours=3)
-    while slot <= latest:
+    slots = []
+    s = latest - timedelta(hours=3)
+    while s <= latest:
+        slots.append(s)
+        s += timedelta(minutes=10)
+    saved = repaired = already = failed = 0
+    last_err = None
+    for slot in reversed(slots):
         out = DATA / "live" / f"{slot:%Y/%m/%d}" / "mrms" / f"{slot:%Y%m%d_%H%M}.npz"
-        if not out.exists():
+        if not mrms_slot_needs_refetch(out):
+            already += 1
+            continue
+        was_partial = out.exists()
+        try:
             res = mrms_slot_save(slot, out, refresh=True)
-            if res:
+            if res and res.get("updated", True):
                 saved += 1
-                log(f"  MRMS saved {out.relative_to(DATA)} {res['shape']}"
+                if was_partial:
+                    repaired += 1
+                verb = "repaired" if was_partial else "saved"
+                log(f"  MRMS {verb} {out.relative_to(DATA)} {res['shape']}"
                     + (f" missing={res['missing']}" if res["missing"] else ""))
-        slot += timedelta(minutes=10)
+        except Exception as e:
+            failed += 1
+            last_err = f"{slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}"
+            log(f"  MRMS ERROR {slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}")
+    _last_cycle_details["mrms"] = {
+        "saved": saved,
+        "repaired": repaired,
+        "already_complete": already,
+        "failed_slots": failed,
+        "last_slot_error": last_err,
+    }
+    if saved == 0 and failed > 0:
+        raise RuntimeError(f"MRMS failed on {failed} slot(s) ({last_err})")
     if saved == 0:
-        log("  MRMS: all recent slots already saved")
+        log("  MRMS: all recent slots already complete")
+    return saved
 
 
 # ---- NEXRAD Level II raw volumes (pre-MRMS events)
@@ -722,13 +886,17 @@ def nexrad_backfill_event(ev):
         if out.exists() and out.stat().st_size > 0:
             skipped += 1
             continue
-        tmp = out_dir / ("." + out.name + ".tmp")
+        tmp = out_dir / f".{out.name}.tmp.{os.getpid()}"
         try:
             data = fs().cat(k)
             tmp.write_bytes(data)
-            os.replace(tmp, out)
+            _os_replace_retry(tmp, out)
             saved += 1
         except Exception as e:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
             failed += 1
             log(f"  NEXRAD ERROR {k}: {type(e).__name__}: {e}")
     on_disk = len([p for p in out_dir.iterdir() if not p.name.startswith(".")])
@@ -756,7 +924,7 @@ def mrms_backfill_event(ev):
     partial = {}
     for s in slots:
         out = out_dir / f"{s:%Y%m%d_%H%M}.npz"
-        if out.exists():
+        if not mrms_slot_needs_refetch(out):
             skipped += 1
             continue
         try:
@@ -768,14 +936,17 @@ def mrms_backfill_event(ev):
         if res is None:
             unavailable += 1
             continue
-        saved += 1
+        if res.get("updated", True):
+            saved += 1
+        else:
+            skipped += 1
         if res["missing"]:
             for m in res["missing"]:
                 partial[m] = partial.get(m, 0) + 1
-        if saved % 36 == 1:
+        if saved > 0 and res.get("updated", True) and saved % 36 == 1:
             log(f"  {name}: MRMS saved {out.name} {res['shape']} (saved {saved}, existing {skipped})")
-    on_disk = len(list(out_dir.glob("*.npz")))
-    complete = failed == 0 and on_disk + unavailable >= len(slots) and on_disk > 0
+    on_disk = len([p for p in out_dir.glob("*.npz") if not p.name.startswith(".")])
+    complete = failed == 0 and "reflectivity" not in partial and on_disk + unavailable >= len(slots) and on_disk > 0
     meta = {
         "event": ev, "source": f"s3://{MRMS_BUCKET}/CONUS", "products": MRMS_PRODUCTS, "cadence": "10-minute",
         "bbox": {"lat_min": LAT_MIN, "lat_max": LAT_MAX, "lon_min": LON_MIN, "lon_max": LON_MAX},
@@ -828,19 +999,228 @@ def run_mrms_backfill():
     sys.exit(0 if not summary["incomplete"] else 2)
 
 
+# ---------------------------------------------------------------- status, healthcheck & notifications
+def _publish_mqtt_message(topic: str, payload: dict, retain: bool = False) -> bool:
+    if not MQTT_HOST or not topic:
+        return False
+    try:
+        import paho.mqtt.publish as publish
+
+        auth = {"username": MQTT_USERNAME, "password": MQTT_PASSWORD} if MQTT_USERNAME else None
+        publish.single(
+            topic,
+            payload=json.dumps(payload, default=str),
+            qos=0,
+            retain=retain,
+            hostname=MQTT_HOST,
+            port=MQTT_PORT,
+            client_id="weather-ml-collector-notify",
+            keepalive=10,
+            auth=auth,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def send_collector_alert(title: str, message: str, severity: str = "error", details: dict | None = None) -> dict:
+    """Best-effort failure/recovery alert via MQTT and/or HTTP webhook/ntfy (never raises)."""
+    sent = {"mqtt": False, "http": False}
+    payload = {
+        "timestamp_utc": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "component": "collector",
+        "severity": severity,
+        "title": title,
+        "message": message,
+        "details": details or {},
+    }
+    if ALERT_TOPIC and MQTT_HOST:
+        sent["mqtt"] = _publish_mqtt_message(ALERT_TOPIC, payload, retain=False)
+    if NOTIFY_URL:
+        try:
+            use_json = NOTIFY_FORMAT == "json" or (
+                NOTIFY_FORMAT == "auto"
+                and any(tok in NOTIFY_URL.lower() for tok in ("webhook", "discord", "slack", "hooks.", "/json"))
+            )
+            headers = dict(UA)
+            if NOTIFY_TOKEN:
+                headers["Authorization"] = f"Bearer {NOTIFY_TOKEN}"
+            if use_json:
+                headers["Content-Type"] = "application/json; charset=utf-8"
+                body = json.dumps({"text": f"[{severity.upper()}] {title}: {message}", **payload}, default=str).encode("utf-8")
+            else:
+                headers["Title"] = title[:120]
+                headers["Priority"] = "high" if severity == "error" else "default"
+                headers["Tags"] = "rotating_light" if severity == "error" else "white_check_mark"
+                body = message.encode("utf-8")
+            with urlopen(Request(NOTIFY_URL, data=body, headers=headers, method="POST"), timeout=8) as resp:
+                sent["http"] = 200 <= resp.status < 300
+        except Exception:
+            sent["http"] = False
+    return sent
+
+
+def evaluate_collector_status(sources: dict) -> tuple[str, list[str]]:
+    """Derive overall_status ('ok' | 'degraded' | 'failing') and human-readable reasons from source state."""
+    core = ("goes", "mrms", "asos")
+    failing_reasons = []
+    degraded_reasons = []
+    core_err_now = [s for s in core if int((sources.get(s) or {}).get("consecutive_errors", 0)) >= 1]
+    if len(core_err_now) == len(core):
+        failing_reasons.append("all core sources (goes, mrms, asos) failed")
+    for s in ("goes", "mrms"):
+        ce = int((sources.get(s) or {}).get("consecutive_errors", 0))
+        if ce >= HEALTHCHECK_MAX_CONSECUTIVE_ERRORS:
+            failing_reasons.append(f"{s} failed {ce} consecutive cycles")
+        elif ce > 0:
+            degraded_reasons.append(f"{s} error ({ce})")
+    asos_ce = int((sources.get("asos") or {}).get("consecutive_errors", 0))
+    if asos_ce >= HEALTHCHECK_MAX_CONSECUTIVE_ERRORS * 2:
+        failing_reasons.append(f"asos failed {asos_ce} consecutive cycles")
+    elif asos_ce > 0:
+        degraded_reasons.append(f"asos error ({asos_ce})")
+    lw_info = sources.get("librewxr") or {}
+    if lw_info.get("status") != "disabled" and int(lw_info.get("consecutive_errors", 0)) > 0:
+        degraded_reasons.append(f"librewxr error ({lw_info.get('consecutive_errors')})")
+    goes_det = (sources.get("goes") or {}).get("details") or {}
+    if int(goes_det.get("failed_keys", 0)) > 0 and int((sources.get("goes") or {}).get("consecutive_errors", 0)) == 0:
+        degraded_reasons.append(f"goes partial key errors ({goes_det.get('failed_keys')})")
+    if failing_reasons:
+        return "failing", failing_reasons + degraded_reasons
+    if degraded_reasons:
+        return "degraded", degraded_reasons
+    return "ok", []
+
+
+def check_collector_health(status_path: Path | None = None, now: datetime | None = None) -> tuple[bool, str]:
+    """Validate live/_status.json freshness and per-source error thresholds for Docker HEALTHCHECK."""
+    sp = status_path or (DATA / "live" / "_status.json")
+    ref_now = now or utcnow()
+    if not sp.is_file():
+        return False, f"unhealthy: status file missing ({sp})"
+    try:
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"unhealthy: status file unreadable ({type(exc).__name__}: {exc})"
+    upd_raw = doc.get("updated_utc")
+    if not upd_raw:
+        return False, "unhealthy: status file missing updated_utc"
+    try:
+        upd = datetime.fromisoformat(str(upd_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        return False, f"unhealthy: invalid updated_utc ({upd_raw!r})"
+    age_s = (ref_now - upd).total_seconds()
+    if age_s > HEALTHCHECK_MAX_AGE_SEC:
+        return False, f"unhealthy: collector status stale ({age_s:.0f}s > {HEALTHCHECK_MAX_AGE_SEC}s)"
+    overall = str(doc.get("overall_status") or "")
+    if overall == "starting":
+        startup_budget = max(900, LIVE_INTERVAL * 2)
+        if age_s <= startup_budget:
+            return True, f"healthy: starting ({age_s:.0f}s)"
+        return False, f"unhealthy: stuck in starting state ({age_s:.0f}s)"
+    derived, reasons = evaluate_collector_status(doc.get("sources") or {})
+    if overall == "failing" or derived == "failing":
+        return False, "unhealthy: " + ("; ".join(reasons) or "source threshold exceeded")
+    return True, f"healthy: {derived or overall or 'ok'}" + (f" ({'; '.join(reasons)})" if reasons else "")
+
+
 def run_live():
     log("weather-live starting")
     start_station_logger()
+    status_path = DATA / "live" / "_status.json"
+    started_iso = utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    sources_state: dict[str, dict] = {}
+    for sname in ("goes", "asos", "librewxr", "mrms"):
+        disabled = sname == "librewxr" and not LIBREWXR
+        sources_state[sname] = {
+            "status": "disabled" if disabled else "pending",
+            "last_attempt_utc": None,
+            "last_success_utc": None,
+            "consecutive_errors": 0,
+            "error_count_total": 0,
+            "last_error": None,
+        }
+    sources_state["station_mqtt"] = {
+        "status": "enabled" if (MQTT_HOST and MQTT_TOPIC) else "disabled",
+    }
+
+    def write_status(cycle_num: int, force_overall: str | None = None, publish_hb: bool = False) -> dict:
+        overall, reasons = evaluate_collector_status(sources_state)
+        if force_overall is not None:
+            overall = force_overall
+        doc = {
+            "started_utc": started_iso,
+            "updated_utc": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "cycle_count": cycle_num,
+            "interval_sec": LIVE_INTERVAL,
+            "overall_status": overall,
+            "reasons": reasons,
+            "sources": sources_state,
+        }
+        try:
+            atomic_write_text(status_path, json.dumps(doc, indent=2))
+        except Exception as exc:
+            log(f"  status write ERROR: {type(exc).__name__}: {exc}")
+        if publish_hb and HEARTBEAT_TOPIC and MQTT_HOST:
+            _publish_mqtt_message(HEARTBEAT_TOPIC, doc, retain=True)
+        return doc
+
+    write_status(0, force_overall="starting", publish_hb=True)
+    alert_sent_at: dict[str, float] = {}
+    cycle = 0
     while True:
+        cycle += 1
         started = time.monotonic()
         now = utcnow()
         log("live cycle")
+        _last_cycle_details.clear()
         for name, fn in (("goes", live_goes), ("asos", live_asos), ("librewxr", live_librewxr), ("mrms", live_mrms)):
+            if name == "librewxr" and not LIBREWXR:
+                continue
+            st = sources_state[name]
+            st["last_attempt_utc"] = utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
                 fn(now)
+                was_alerting = name in alert_sent_at
+                st["status"] = "ok"
+                st["last_success_utc"] = utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+                st["consecutive_errors"] = 0
+                st["last_error"] = None
+                if name in _last_cycle_details:
+                    st["details"] = _last_cycle_details[name]
+                if was_alerting:
+                    alert_sent_at.pop(name, None)
+                    send_collector_alert(
+                        f"weather-ml collector {name} recovered",
+                        f"Source '{name}' succeeded on cycle {cycle}.",
+                        severity="info",
+                        details={"source": name, "cycle": cycle},
+                    )
             except Exception as e:
-                log(f"  {name} ERROR: {type(e).__name__}: {e}")
-                traceback.print_exc()
+                err_msg = f"{type(e).__name__}: {e}"
+                log(f"  {name} ERROR: {err_msg}")
+                st["status"] = "error"
+                st["consecutive_errors"] = int(st.get("consecutive_errors", 0)) + 1
+                st["error_count_total"] = int(st.get("error_count_total", 0)) + 1
+                st["last_error"] = err_msg
+                if name in _last_cycle_details:
+                    st["details"] = _last_cycle_details[name]
+                ce = st["consecutive_errors"]
+                now_m = time.monotonic()
+                if ce >= HEALTHCHECK_MAX_CONSECUTIVE_ERRORS and (
+                    name not in alert_sent_at or (now_m - alert_sent_at[name]) >= 3600.0
+                ):
+                    alert_sent_at[name] = now_m
+                    send_collector_alert(
+                        f"weather-ml collector {name} failing",
+                        f"Source '{name}' failed {ce} consecutive cycles: {err_msg}",
+                        severity="error",
+                        details={"source": name, "consecutive_errors": ce, "last_error": err_msg},
+                    )
+            write_status(cycle, force_overall="starting" if cycle == 1 and any(
+                sources_state[s]["status"] == "pending" for s in ("goes", "asos", "mrms")
+            ) else None)
+        write_status(cycle, publish_hb=True)
         sleep = max(5, LIVE_INTERVAL - (time.monotonic() - started))
         time.sleep(sleep)
 
@@ -900,7 +1280,7 @@ def backfill_event(ev):
         expected += len(sel)
         for k in sel:
             out = goes_dir / (Path(k).stem + ".npz")
-            if out.exists():
+            if nonempty(out):
                 skipped += 1
                 continue
             try:
@@ -914,7 +1294,7 @@ def backfill_event(ev):
                 log(f"  GOES ERROR {Path(k).name}: {type(e).__name__}: {e}")
         log(f"  {prefix} listed={len(keys)} selected={len(sel)} (saved so far {saved}, existing {skipped})")
 
-    on_disk = len(list(goes_dir.glob("*.npz")))
+    on_disk = len([p for p in goes_dir.glob("*.npz") if not p.name.startswith(".")])
     status.update({
         "goes_expected_scans": expected, "goes_saved_this_run": saved, "goes_already_present": skipped,
         "goes_failed": failed, "goes_files_on_disk": on_disk, "missing_hours": missing_hours,
@@ -950,6 +1330,12 @@ def run_backfill():
     sys.exit(0 if not summary["incomplete"] else 2)
 
 
+def run_healthcheck():
+    ok, msg = check_collector_health()
+    print(msg)
+    sys.exit(0 if ok else 1)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "live":
@@ -958,6 +1344,8 @@ if __name__ == "__main__":
         run_backfill()
     elif mode == "mrms-backfill":
         run_mrms_backfill()
+    elif mode == "healthcheck":
+        run_healthcheck()
     else:
         print(__doc__)
         sys.exit(1)

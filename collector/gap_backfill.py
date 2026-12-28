@@ -2,9 +2,10 @@
 """Fill gaps in the live dataset after a collector outage.
 
 Re-downloads missing GOES-19 and MRMS 10-minute slots for live/YYYY/MM/DD between
---start and --end (UTC), and recreates missing 10-minute ASOS snapshots
-(surface_asos_HHMM.csv) on the live cadence, then rebuilds each day's deduplicated
-surface_asos_daily.csv. Existing files are never overwritten.
+--start and --end (UTC), repairs partial MRMS slots whose products arrived late,
+and recreates missing 10-minute ASOS snapshots (surface_asos_HHMM.csv) on the live
+cadence, then rebuilds each day's deduplicated surface_asos_daily.csv. Existing
+complete files are never overwritten.
 
 Generalised from a one-off repair script: the original hard-coded one outage
 window; this version takes the window on the command line.
@@ -45,7 +46,7 @@ def fill_goes(start, end):
             continue
         expected += 1
         out = c.DATA / "live" / f"{ts:%Y/%m/%d}" / "goes" / (Path(k).stem + ".npz")
-        if out.exists():
+        if out.exists() and out.stat().st_size > 0:
             skip += 1
             continue
         try:
@@ -69,15 +70,19 @@ def fill_mrms(start, end):
     saved, skip, unavail, fail = [], 0, [], []
     while slot <= latest:
         out = c.DATA / "live" / f"{slot:%Y/%m/%d}" / "mrms" / f"{slot:%Y%m%d_%H%M}.npz"
-        if out.exists():
+        if not c.mrms_slot_needs_refetch(out):
             skip += 1
         else:
+            was_partial = out.exists()
             try:
                 res = c.mrms_slot_save(slot, out, refresh=True)
-                if res:
+                if res and res.get("updated", True):
                     saved.append(f"{slot:%Y%m%d_%H%M}")
-                    c.log(f"  MRMS saved {out.relative_to(c.DATA)} {res['shape']}"
+                    verb = "repaired" if was_partial else "saved"
+                    c.log(f"  MRMS {verb} {out.relative_to(c.DATA)} {res['shape']}"
                           + (f" missing={res['missing']}" if res["missing"] else ""))
+                elif res:
+                    skip += 1
                 else:
                     unavail.append(f"{slot:%Y%m%d_%H%M}")
             except Exception as e:

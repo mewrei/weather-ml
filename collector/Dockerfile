@@ -6,4 +6,6 @@ RUN pip install --no-cache-dir s3fs xarray h5netcdf h5py numpy paho-mqtt cfgrib 
 COPY collector.py gap_backfill.py /app/
 RUN useradd -u 1000 -m -s /usr/sbin/nologin collector
 USER 1000:1000
+HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 \
+  CMD ["python", "/app/collector.py", "healthcheck"]
 CMD ["python", "/app/collector.py", "live"]
