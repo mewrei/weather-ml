@@ -10,7 +10,14 @@ permissions:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,50 +26,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: trainer/requirements.lock.txt
 
       - name: Privacy audit
-        run: |
-          if [ -f scripts/privacy_check.py ]; then
-            python3 scripts/privacy_check.py
-          else
-            python3 - <<'PY'
-          import re, subprocess, sys
-          from pathlib import Path
-
-          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          private_ip = re.compile(r"(?<![0-9.])(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)\d{1,3}(?:\.\d{1,3}){1,2}(?![0-9.])")
-          mac = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
-          home_path = re.compile(r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)")
-          skip = {"AGENTS.md"}
-          errors = []
-          for f in files:
-              if f in skip:
-                  continue
-              if re.search(r"(^|/)\.env(\..+)?$", f) and not f.endswith(".env.example"):
-                  errors.append(f"forbidden env file: {f}")
-                  continue
-              p = Path(f)
-              if not p.is_file():
-                  continue
-              text = p.read_text(encoding="utf-8", errors="ignore")
-              for i, line in enumerate(text.splitlines(), 1):
-                  if private_ip.search(line):
-                      errors.append(f"{f}:{i}: private IP")
-                  if mac.search(line):
-                      errors.append(f"{f}:{i}: MAC address")
-                  if home_path.search(line):
-                      errors.append(f"{f}:{i}: user home path")
-          if errors:
-              print("\n".join(errors), file=sys.stderr)
-              sys.exit(1)
-          print(f"Privacy audit OK ({len(files)} tracked files checked)")
-          PY
-          fi
+        run: python scripts/privacy_check.py
 
       - name: Python syntax check
         run: |
-          python3 - <<'PY'
-          import py_compile, sys
+          python - <<'PY'
+          import py_compile
           from pathlib import Path
 
           roots = ["collector", "trainer/src", "scripts"]
@@ -78,6 +51,7 @@ jobs:
           PY
 
       - name: Validate Docker Compose config
+        if: runner.os == 'Linux'
         run: |
           cp collector/.env.example collector/.env
           trap 'rm -f collector/.env' EXIT
@@ -95,7 +69,7 @@ jobs:
           WEATHER_ML_LON_MAX: "3.0"
           WEATHER_ML_NEXRAD_SITE: "KXXX"
         run: |
-          python3 - <<'PY'
+          python - <<'PY'
           import sys
           sys.path.insert(0, "trainer/src")
           import wm_config as cfg
@@ -106,7 +80,8 @@ jobs:
           print(f"wm_config OK: grid={cfg.NLAT}x{cfg.NLON}, site=({cfg.SITE_LAT},{cfg.SITE_LON})")
           PY
 
-      - name: Regression tests
+      - name: Regression & synthetic end-to-end tests
         run: |
-          python3 -m pip install --quiet numpy pandas
-          python3 scripts/regression_test.py
+          python -m pip install --quiet numpy pandas scikit-learn lightgbm
+          python -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          python scripts/regression_test.py
