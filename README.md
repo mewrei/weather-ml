@@ -169,8 +169,9 @@ CSV and JSON Lines).
   rate-normalized 30-minute trend (simulating live `t0-10m` MRMS arrival lag on
   35% of training rows and reporting a dedicated `lag10_benchmark` evaluation).
   Reports overall and wet-only (`>= 20 dBZ`) MAE, RMSE, CSI at 20 and 35 dBZ,
-  Brier scores (with climatology and persistence Brier baselines), and the
-  persistence and training-mean baselines on both `val` and `benchmark`.
+  Brier scores (with climatology, persistence, and semi-Lagrangian radar
+  advection Brier baselines), and the persistence, semi-Lagrangian advection,
+  and training-mean baselines on `val`, `benchmark`, and `lag10_benchmark`.
 - **Stage 2: PyTorch U-Net.** Input is the 4 GOES frames x 7 bands (28
   channels), resized to 232x368 and normalised with training-set statistics.
   A 4-level U-Net (base width 32, GroupNorm, SiLU) outputs three maps:
@@ -179,9 +180,11 @@ CSV and JSON Lines).
   masked L1 on log-scaled precipitation. AdamW, cosine schedule, seeded RNGs,
   bf16 autocast on CUDA, 12 epochs by default, batch size 8. The checkpoint with
   the best validation +30 min reflectivity RMSE is kept as `best.pt`. Reports
-  overall and wet-only metrics (using an identical finite `t0` + target pixel
-  domain across both model and persistence, including range-masked NEXRAD grids)
-  on `val` and `benchmark`, and writes a validation sample figure.
+  overall and wet-only metrics alongside both persistence and semi-Lagrangian
+  radar advection baselines (using an identical finite `t0` + target pixel
+  domain and wet mask across model, persistence, and advection, including
+  range-masked NEXRAD grids) on `val` and `benchmark`, and writes a validation
+  sample figure.
 - **Staged outputs, promotion gate & cache hygiene.** Every run writes
   exclusively to `checkpoints/runs/<run_id>/` (`summary.json` is written before
   any pointer flip). A candidate run atomically updates
@@ -222,8 +225,9 @@ to legacy checkpoint paths). Each run:
    MRMS lag fallback when valid `t0` radar is behind GOES, anchoring the
    30-minute radar trend baseline to `r0_slot - 30m` or rate-normalizing, or
    using the direct Stage 1 fallback if no valid radar is available). Stores
-   `persistence_as_issued` on every forecast in `logs/inference_forecasts.jsonl`;
-   Stage 2 grids are cached atomically in `cache/live_preds/` (kept 48 h).
+   `persistence_as_issued` and causal semi-Lagrangian `advection_as_issued` on
+   every forecast in `logs/inference_forecasts.jsonl`; Stage 2 and advected
+   baseline grids are cached atomically in `cache/live_preds/` (kept 48 h).
 2. **Schema guard** separates true schema bugs (`stage1_absent_columns`) from
    normal empty sensor readings (`stage1_nan_columns`); if any expected Stage 1
    column is absent, inference logs a `feature_schema_mismatch` error anomaly
@@ -231,9 +235,9 @@ to legacy checkpoint paths). Each run:
 3. **Score** every forecast whose t+30 / t+60 MRMS frame now has valid
    reflectivity coverage (partial MRMS slots missing reflectivity are held until
    repaired rather than scored as `0 dBZ`): model vs actual vs
-   `persistence_as_issued` (never substituting fresher `mrms[t0]` that arrived
-   after forecast issue time, while recording true `t0` reflectivity
-   diagnostically). Appended to `logs/inference_scores.jsonl`.
+   `persistence_as_issued` and `advection_as_issued` (never substituting fresher
+   `mrms[t0]` that arrived after forecast issue time, while recording true `t0`
+   reflectivity diagnostically). Appended to `logs/inference_scores.jsonl`.
 4. **Anomalies** to `logs/inference_anomalies.jsonl` (deduplicated per slot, or
    bucketed hourly for run-level errors): stale GOES or MRMS, missing GOES
    sequence, feature-schema mismatch, model errors, non-finite or out-of-range
@@ -243,8 +247,9 @@ to legacy checkpoint paths). Each run:
    `status: "ok" | "degraded" | "failed"` (exiting non-zero on `"failed"`),
    24-hour and all-time overall, wet-only (`>= 20 dBZ`), and
    `by_persistence_lag` (`lag_0m`, `lag_10m`, `no_radar`) aggregates. Skill vs
-   persistence (MAE, RMSE, and Stage 1 Brier skill) is computed strictly over
-   the paired finite intersection (`n_paired`).
+   persistence and vs advection (MAE, RMSE, Stage 1 Brier skill, and
+   advection-vs-persistence skill) is computed strictly over paired finite
+   intersections (`n_paired`, `n_paired_advection`).
 
 Feature row construction, Stage 1 bundle prediction and the U-Net architecture
 are imported from `train_weather.py`, so inference cannot drift from training.
@@ -301,6 +306,7 @@ are imported from `train_weather.py`, so inference cannot drift from training.
     |-- .env.example
     |-- src/
     |   |-- wm_config.py         # loads .env; paths, site, domain, grid, radar site
+    |   |-- advection.py         # pure-NumPy semi-Lagrangian radar advection baseline
     |   |-- train_weather.py     # Stage 1 LightGBM + Stage 2 U-Net + promotion gate
     |   |-- infer_live.py        # hourly forecast, paired scoring, anomalies, rollup
     |   |-- grid_nexrad.py       # Level II -> MRMS grid

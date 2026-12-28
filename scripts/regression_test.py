@@ -1705,6 +1705,123 @@ def test_trainer() -> None:
                 f"rc={daily_res.returncode} lms={lms_calls_daily!r} err={daily_res.stderr!r}",
             )
 
+        # 18. Wave 2a.1 semi-Lagrangian radar advection baseline (motion recovery, lag-10 extrapolation, pixel parity, paired rollup)
+        import advection as wm_adv
+
+        gh, gw = tw.OUT_H, tw.OUT_W
+        yy_g, xx_g = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+
+        def _gauss_cell(cy: float, cx: float, amp: float = 48.0, sigma: float = 9.0) -> np.ndarray:
+            d2 = (yy_g - cy) ** 2 + (xx_g - cx) ** 2
+            arr = amp * np.exp(-0.5 * d2 / (sigma * sigma))
+            return np.where(arr >= 1.0, arr, 0.0).astype(np.float32)
+
+        # Cell moves ENE: vy = -0.20 px/min (northward), vx = +0.40 px/min (eastward)
+        cy0, cx0 = gh * 0.55, gw * 0.42
+        vy_true, vx_true = -0.20, 0.40
+        g_m20 = _gauss_cell(cy0 - vy_true * 20.0, cx0 - vx_true * 20.0)
+        g_t0 = _gauss_cell(cy0, cx0)
+        g_p30 = _gauss_cell(cy0 + vy_true * 30.0, cx0 + vx_true * 30.0)
+
+        mot = wm_adv.estimate_radar_motion(g_m20, g_t0, 20.0, km_per_px_y=2.0, km_per_px_x=2.0)
+        check(
+            "advection estimate_radar_motion recovers ENE storm velocity with high correlation quality",
+            abs(float(mot["mean_vy_px_per_min"]) - vy_true) < 0.06
+            and abs(float(mot["mean_vx_px_per_min"]) - vx_true) < 0.06
+            and float(mot["u_east_kmh"]) > 0.0
+            and float(mot["v_north_kmh"]) > 0.0
+            and float(mot["quality"]) > 0.75,
+            str({k: v for k, v in mot.items() if k not in ("vy", "vx")}),
+        )
+        g_adv30 = wm_adv.advect_grid(g_t0, mot["vy"], mot["vx"], 30.0, clip_min=0.0, clip_max=85.0)
+        adv_rmse = float(np.sqrt(np.mean((g_adv30 - g_p30) ** 2)))
+        pers_rmse = float(np.sqrt(np.mean((g_t0 - g_p30) ** 2)))
+        check(
+            "advection advect_grid beats persistence by >3x RMSE on moving convective cell",
+            adv_rmse < 2.0 and pers_rmse > 3.0 * adv_rmse,
+            f"adv_rmse={adv_rmse:.3f} pers_rmse={pers_rmse:.3f}",
+        )
+
+        # Lag-10 causal extrapolation (r0 at t0-10m, r_prev at t0-30m -> extrapolates 30+10=40m into site box)
+        rs_b, cs_b = tw.resized_site_box_slices()
+        box_cy = 0.5 * ((rs_b.start or 0) + (rs_b.stop or gh))
+        left_edge = float(cs_b.start or 0)
+        # Place cell well west of site box western edge at t0-10m (0 dBZ in site box), arriving inside site box +40m later
+        vx_approach = 0.75  # +30 px over (30 + 10) = 40 min
+        g_lag_m30 = _gauss_cell(box_cy, left_edge - 40.0, amp=50.0, sigma=4.5)
+        g_lag_m10 = _gauss_cell(box_cy, left_edge - 25.0, amp=50.0, sigma=4.5)
+        r_lag_m30 = {
+            "refl": g_lag_m30.astype(np.float16),
+            "site_refl_valid": np.float32(1.0),
+            "site_refl_max": np.float32(float(np.max(g_lag_m30[rs_b, cs_b]))),
+        }
+        r_lag_m10 = {
+            "refl": g_lag_m10.astype(np.float16),
+            "site_refl_valid": np.float32(1.0),
+            "site_refl_max": np.float32(float(np.max(g_lag_m10[rs_b, cs_b]))),
+        }
+        adv_lag_fc = wm_adv.forecast_advection_from_radar(
+            r_lag_m10,
+            r_lag_m30,
+            dt_motion_min=20.0,
+            lag_min=10,
+            horizons=(30, 60),
+            site_box_slices=(rs_b, cs_b),
+            km_per_px_y=2.0,
+            km_per_px_x=2.0,
+        )
+        check(
+            "advection forecast_advection_from_radar extrapolates h+lag_min to catch approaching storm under 10-min radar lag",
+            float(r_lag_m10["site_refl_max"]) < 5.0
+            and float(adv_lag_fc["site"]["site_refl_max_30"] or 0.0) > 40.0,
+            f"persist_lag10={float(r_lag_m10['site_refl_max']):.2f} adv_30={adv_lag_fc['site']['site_refl_max_30']}",
+        )
+
+        # Stationary / clear-air identity preserves exact native site_refl_max_t0 without downsampling bias
+        r_clear = {
+            "refl": np.zeros((gh, gw), dtype=np.float16),
+            "site_refl_valid": np.float32(1.0),
+            "site_refl_max": np.float32(3.5),
+        }
+        adv_clear = wm_adv.forecast_advection_from_radar(
+            r_clear, r_clear, dt_motion_min=10.0, lag_min=0, horizons=(30,),
+            site_box_slices=(rs_b, cs_b), km_per_px_y=2.0, km_per_px_x=2.0,
+        )
+        check(
+            "advection stationary clear-air fallback preserves exact native site_refl_max_t0",
+            adv_clear["motion"]["speed_kmh"] == 0.0
+            and abs(float(adv_clear["site"]["site_refl_max_30"]) - 3.5) < 1e-5,
+            str(adv_clear),
+        )
+
+        # Stage 2 nexrad_gridded NaN range-mask pixel parity between persistence and advection baselines
+        if torch is not None:
+            ab_nx = tw.stage2_advection_baselines(s_nx, lambda s, lead: r_nx_dict.get((s["radar"].get(lead), s["radar_src"])))
+            check(
+                "stage2 advection baseline matches persistence pixel counts under nexrad_gridded NaN range mask",
+                ab_nx["advection_baseline_refl_p30"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["n_pixels"]
+                and ab_nx["advection_baseline_refl_p30"]["wet_only"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["wet_only"]["n_pixels"],
+                f"adv={ab_nx['advection_baseline_refl_p30']} pers={pb_nx['persistence_baseline_refl_p30']}",
+            )
+
+        # Mixed pre-Wave-2a.1 (no advection) and post-Wave-2a.1 rows pair skill strictly on n_paired_advection
+        mixed_adv_rows = [
+            {"e": 10.0, "p": 12.0, "a": None},
+            {"e": 14.0, "p": 16.0, "a": None},
+            {"e": 2.0, "p": 8.0, "a": 4.0},
+            {"e": 4.0, "p": 10.0, "a": 6.0},
+        ]
+        agg_adv = inf._agg(mixed_adv_rows, lambda r: r["e"], lambda r: r["p"], lambda r: r["a"])
+        check(
+            "infer_live _agg pairs model-vs-advection and advection-vs-persistence strictly on n_paired_advection",
+            agg_adv["n_paired"] == 4
+            and agg_adv["n_paired_advection"] == 2
+            and abs(agg_adv["advection_mae"] - 5.0) < 1e-6
+            and abs(agg_adv["mae_skill_vs_advection"] - (1.0 - 3.0 / 5.0)) < 1e-6
+            and abs(agg_adv["advection_mae_skill_vs_persistence"] - (1.0 - 5.0 / 9.0)) < 1e-6,
+            str(agg_adv),
+        )
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
@@ -1831,13 +1948,24 @@ def test_end_to_end_pipeline() -> None:
         summ = json.loads(summ_path.read_text(encoding="utf-8"))
         check("e2e run promoted", summ.get("promotion", {}).get("promoted") is True, str(summ.get("promotion")))
         check("e2e summary includes lag10_benchmark evaluation", "lag10_benchmark" in (summ.get("stage1_lgbm") or {}), str((summ.get("stage1_lgbm") or {}).keys()))
+        s1_t30 = ((summ.get("stage1_lgbm") or {}).get("targets") or {}).get("y_refl_30") or {}
+        s2_sum = summ.get("stage2_unet") or {}
+        check(
+            "e2e summary reports Stage 1 and Stage 2 semi-Lagrangian advection baselines",
+            "advection_baseline" in s1_t30
+            and "advection_baseline" in (s1_t30.get("benchmark") or {})
+            and "advection_baseline_refl_p30" in s2_sum
+            and "advection_baseline_refl_p30" in (s2_sum.get("benchmark_advection") or {}),
+            f"s1_keys={list(s1_t30.keys())} s2_keys={list(s2_sum.keys())}",
+        )
         check("e2e current.json records split provenance", bool(ptr.get("train_groups")) and bool(ptr.get("benchmark_groups")), str(ptr))
         s1_promoted = work_dir / "checkpoints" / ptr["stage1_dir"]
         check("e2e residual, direct, and exceedance models staged",
               (s1_promoted / "y_refl_30.txt").is_file()
               and (s1_promoted / "direct_y_refl_30.txt").is_file()
               and (s1_promoted / "prob_refl20_30.txt").is_file()
-              and (s1_promoted / "schema_meta.json").is_file())
+              and (s1_promoted / "schema_meta.json").is_file()
+              and len(json.loads((s1_promoted / "feature_columns.json").read_text(encoding="utf-8"))) == 126)
         smeta = json.loads((s1_promoted / "schema_meta.json").read_text(encoding="utf-8"))
         check("e2e schema_meta stores JSON prob_calibrators", "prob_calibrators" in smeta, str(smeta.keys()))
 
@@ -1853,6 +1981,7 @@ def test_end_to_end_pipeline() -> None:
         lf = rollup.get("latest_forecast") or {}
         check("e2e zero absent schema columns", lf.get("stage1_absent_columns") == [], str(lf.get("stage1_absent_columns")))
         check("e2e latest_forecast records persistence_as_issued", isinstance(lf.get("persistence_as_issued"), dict))
+        check("e2e latest_forecast records advection_as_issued", isinstance(lf.get("advection_as_issued"), dict))
         s1_vals = list((lf.get("stage1") or {}).values())
         check("e2e stage1 predictions present and >= 0", len(s1_vals) == 4 and all(v >= 0.0 for v in s1_vals), str(s1_vals))
         s1_probs = list((lf.get("stage1_prob") or {}).values())
@@ -1862,6 +1991,12 @@ def test_end_to_end_pipeline() -> None:
         check("e2e wet_only rollup block present", "wet_only" in h30_all)
         check("e2e by_persistence_lag rollup block present", "by_persistence_lag" in h30_all)
         check("e2e stage1_prob Brier rollup block present", "stage1_prob" in h30_all, str(h30_all.keys()))
+        check(
+            "e2e rollup pairs Stage 1 and Stage 2 live scores against advection_as_issued",
+            ((h30_all.get("stage1_site_refl") or {}).get("n_paired_advection") or 0) >= 1
+            and ((h30_all.get("stage2_full_grid_refl") or {}).get("n_paired_advection") or 0) >= 1,
+            str({"s1": h30_all.get("stage1_site_refl"), "s2": h30_all.get("stage2_full_grid_refl")}),
+        )
         last_fc_line = json.loads((work_dir / "logs" / "inference_forecasts.jsonl").read_text(encoding="utf-8").splitlines()[0])
         check(
             "e2e 10-min lagged MRMS uses full 30-min trend baseline (r0_slot - 30m)",
