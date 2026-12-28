@@ -17,6 +17,12 @@ services:
       - .env
     environment:
       DATA_DIR: /data
+    healthcheck:
+      test: ["CMD", "python", "/app/collector.py", "healthcheck"]
+      interval: 60s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }

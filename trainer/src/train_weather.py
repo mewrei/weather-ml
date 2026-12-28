@@ -94,11 +94,30 @@ def set_seed(seed: int) -> None:
 
 
 # ---------------------------------------------------------------- atomic IO & checkpoint pointers
-def atomic_write_text(path: Path, text: str) -> None:
+def _os_replace_with_retry(src: Path, dst: Path, retries: int = 5, delay_s: float = 0.05) -> None:
+    """Replace dst with src atomically, retrying brief transient Windows file-lock sharing violations."""
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_s * (2 ** attempt))
+    try:
+        src.unlink(missing_ok=True)
+    except OSError:
+        pass
+    assert last_err is not None
+    raise last_err
+
+
+def atomic_write_text(path: Path, text: str, retries: int = 5, delay_s: float = 0.05) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    _os_replace_with_retry(tmp, path, retries=retries, delay_s=delay_s)
 
 
 def atomic_write_json(path: Path, obj, **json_kw) -> None:
@@ -111,10 +130,10 @@ def atomic_copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
     shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
+    _os_replace_with_retry(tmp, dst)
 
 
-def _best_effort_atomic_copy(src: Path, dst: Path, retries: int = 3, delay_s: float = 0.15) -> str | None:
+def _best_effort_atomic_copy(src: Path, dst: Path, retries: int = 5, delay_s: float = 0.10) -> str | None:
     """Mirror a file atomically with brief retries so transient Windows file locks do not abort promotion."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     last_err: Exception | None = None
@@ -140,14 +159,24 @@ def atomic_torch_save(obj, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     torch.save(obj, tmp)
-    os.replace(tmp, path)
+    _os_replace_with_retry(tmp, path)
 
 
 def atomic_lgb_save(booster, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     booster.save_model(str(tmp))
-    os.replace(tmp, path)
+    _os_replace_with_retry(tmp, path)
+
+
+def touch_train_lock(lock_path: Path | None = None) -> None:
+    """Refresh train.lock mtime as a liveness heartbeat when held by an outer training wrapper."""
+    lp = lock_path or (CACHE / "train.lock")
+    try:
+        if lp.is_file():
+            os.utime(lp, None)
+    except OSError:
+        pass
 
 
 def _resolve_ckpt_rel(ckpt_root: Path, rel_or_abs: str | None) -> Path | None:
@@ -239,6 +268,8 @@ def slot_floor(t: dt.datetime) -> dt.datetime:
 
 
 def goes_slot(name: str) -> dt.datetime | None:
+    if name.startswith(".") or ".tmp" in name:
+        return None
     m = GOES_RE.search(name)
     if not m:
         return None
@@ -249,6 +280,8 @@ def goes_slot(name: str) -> dt.datetime | None:
 
 
 def radar_slot(name: str) -> dt.datetime | None:
+    if name.startswith(".") or ".tmp" in name:
+        return None
     m = RADAR_RE.match(name)
     return dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M") if m else None
 
@@ -271,7 +304,7 @@ def live_day_surface_files(day: Path) -> list[Path]:
             return [daily]
     except OSError:
         pass
-    return sorted(day.glob("*asos*.csv"))
+    return sorted(p for p in day.glob("*asos*.csv") if not p.name.startswith("."))
 
 
 def discover(root: Path) -> list[Group]:
@@ -283,11 +316,11 @@ def discover(root: Path) -> list[Group]:
             if not goes.is_dir():
                 continue
             radar_dir, src = None, "none"
-            if (ev / "mrms").is_dir() and any((ev / "mrms").glob("*.npz")):
+            if (ev / "mrms").is_dir() and any(not p.name.startswith(".") for p in (ev / "mrms").glob("*.npz")):
                 radar_dir, src = ev / "mrms", "mrms"
-            elif (NEXRAD_CACHE / ev.name).is_dir() and any((NEXRAD_CACHE / ev.name).glob("*.npz")):
+            elif (NEXRAD_CACHE / ev.name).is_dir() and any(not p.name.startswith(".") for p in (NEXRAD_CACHE / ev.name).glob("*.npz")):
                 radar_dir, src = NEXRAD_CACHE / ev.name, "nexrad_gridded"
-            surf = sorted(ev.glob("*asos*.csv"))
+            surf = sorted(p for p in ev.glob("*asos*.csv") if not p.name.startswith("."))
             groups.append(Group(ev.name, "historical", goes, radar_dir, src, surf, []))
     live = root / "live"
     live_surf: list[Path] = []
@@ -300,7 +333,7 @@ def discover(root: Path) -> list[Group]:
             radar_dir = day / "mrms" if (day / "mrms").is_dir() else None
             surf = live_day_surface_files(day)
             # local station jsonl may live in this UTC day or the neighbouring ones
-            local = sorted(day.glob("local_station*.jsonl"))
+            local = sorted(p for p in day.glob("local_station*.jsonl") if not p.name.startswith("."))
             live_surf.extend(surf)
             live_local.extend(local)
             name = "live_" + "-".join(day.parts[-3:])
@@ -316,11 +349,15 @@ def discover(root: Path) -> list[Group]:
     for g in groups:
         if g.goes_dir.is_dir():
             for f in g.goes_dir.glob("*.npz"):
+                if f.name.startswith("."):
+                    continue
                 s = goes_slot(f.name)
                 if s is not None:
                     g.goes[s] = f
         if g.radar_dir is not None:
             for f in g.radar_dir.glob("*.npz"):
+                if f.name.startswith("."):
+                    continue
                 s = radar_slot(f.name)
                 if s is not None:
                     g.radar[s] = f
@@ -347,7 +384,25 @@ _RADAR_CFG_HASH = hashlib.sha1(
     f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{SITE_LAT:.4f},{SITE_LON:.4f},{BOX_KM:.3f}".encode()
 ).hexdigest()[:8]
 GOES_CACHE_PREFIX = f"v2_{_GOES_CFG_HASH}_"
-RADAR_CACHE_PREFIX = f"v4_{_RADAR_CFG_HASH}_"
+RADAR_CACHE_PREFIX = f"v5_{_RADAR_CFG_HASH}_"
+MIN_SITE_REFL_VALID = 0.5
+
+
+def is_site_radar_valid(r: dict | None) -> bool:
+    """Return True iff a radar frame has valid reflectivity coverage (>= 50% of the site box)."""
+    if r is None:
+        return False
+    if bool(r.get("refl_missing", False)):
+        return False
+    if "site_refl_valid" in r:
+        v = float(r["site_refl_valid"])
+        if not math.isfinite(v) or v < MIN_SITE_REFL_VALID:
+            return False
+    if "site_refl_max" in r:
+        return math.isfinite(float(r["site_refl_max"]))
+    if "refl" in r:
+        return bool(np.isfinite(r["refl"]).any())
+    return False
 
 
 def normalize_goes_stack(frames: dict[int, np.ndarray], g_mean: np.ndarray, g_std: np.ndarray) -> np.ndarray:
@@ -396,16 +451,18 @@ def cached_goes(path: Path) -> np.ndarray:
     key = FRAME_CACHE / "goes" / f"{GOES_CACHE_PREFIX}{tag}_{_safe_cache_component(path.stem)}.npy"
     if key.exists():
         try:
-            return np.load(key)
+            if key.stat().st_mtime >= path.stat().st_mtime:
+                return np.load(key)
         except Exception:
             pass
     with np.load(path) as z:
         bands = z["bands"].astype(np.float32)
     out = _resize(bands, (OUT_H, OUT_W)).astype(np.float16)
     key.parent.mkdir(parents=True, exist_ok=True)
-    tmp = key.with_name(key.name + f".tmp{os.getpid()}.npy")
-    np.save(tmp, out)
-    os.replace(tmp, key)
+    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}")
+    with open(tmp, "wb") as fh:
+        np.save(fh, out)
+    _os_replace_with_retry(tmp, key)
     return out
 
 
@@ -414,47 +471,78 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
     key = FRAME_CACHE / "radar" / f"{RADAR_CACHE_PREFIX}{_safe_cache_component(src)}_{tag}_{_safe_cache_component(path.stem)}.npz"
     if key.exists():
         try:
-            with np.load(key) as z:
-                return {k: z[k] for k in z.files}
+            if key.stat().st_mtime >= path.stat().st_mtime:
+                with np.load(key) as z:
+                    return {k: z[k] for k in z.files}
         except Exception:
             pass
     out: dict[str, np.ndarray] = {}
     with np.load(path) as z:
-        refl = z["reflectivity"].astype(np.float32) if "reflectivity" in z.files else np.full((NLAT, NLON), np.nan, np.float32)
-        missing = set(str(x) for x in z["missing"]) if "missing" in z.files else set()
-        pr = z["precip_rate"].astype(np.float32) if ("precip_rate" in z.files and "precip_rate" not in missing) else None
-        mesh = z["mesh"].astype(np.float32) if ("mesh" in z.files and "mesh" not in missing) else None
-    # preserve NaN mask through resize: resize validity and mark cells with <50% valid coverage as NaN
+        files = set(z.files)
+        missing = {str(x) for x in z["missing"]} if "missing" in files else set()
+        refl_missing = ("reflectivity" not in files) or ("reflectivity" in missing)
+        refl = (
+            z["reflectivity"].astype(np.float32)
+            if not refl_missing
+            else np.full((NLAT, NLON), np.nan, np.float32)
+        )
+        pr = z["precip_rate"].astype(np.float32) if ("precip_rate" in files and "precip_rate" not in missing) else None
+        pflag = np.asarray(z["precip_flag"]) if ("precip_flag" in files and "precip_flag" not in missing) else None
+        mesh = z["mesh"].astype(np.float32) if ("mesh" in files and "mesh" not in missing) else None
+
+    # Distinguish true radar coverage (finite reflectivity, MRMS precip_flag >= 0, or finite MRMS precip_rate)
+    # from missing reflectivity / radar outages (-999 reflectivity & -3 precip_flag/precip_rate) so missing
+    # radar is never mislabeled as 0.0 dBZ dry clear air.
+    if refl_missing:
+        cov_mask = np.zeros(refl.shape, dtype=bool)
+    else:
+        cov_mask = np.isfinite(refl)
+        if src == "mrms":
+            if pflag is not None and pflag.shape == refl.shape:
+                cov_mask = cov_mask | (pflag >= 0)
+            if pr is not None and pr.shape == refl.shape:
+                cov_mask = cov_mask | np.isfinite(pr)
+
     valid = np.isfinite(refl).astype(np.float32)
     vf = _resize(valid, (OUT_H, OUT_W))[0]
-    filled = _resize(np.nan_to_num(refl, nan=0.0), (OUT_H, OUT_W))[0] / np.maximum(vf, 1e-6)
-    filled[vf < 0.5] = np.nan
+    cov_vf = _resize(cov_mask.astype(np.float32), (OUT_H, OUT_W))[0]
+    raw_resized = _resize(np.nan_to_num(refl, nan=0.0), (OUT_H, OUT_W))[0] / np.maximum(vf, 1e-6)
+    filled = np.where(vf >= 0.5, raw_resized, np.where(cov_vf >= 0.5, 0.0, np.nan))
     out["refl"] = filled.astype(np.float16)
+    out["refl_missing"] = np.uint8(1 if refl_missing else 0)
+    out["grid_refl_valid"] = np.float32(cov_mask.mean()) if cov_mask.size else np.float32(0.0)
     if pr is not None:
         v = np.isfinite(pr).astype(np.float32)
-        vf = _resize(v, (OUT_H, OUT_W))[0]
-        p = _resize(np.nan_to_num(pr, nan=0.0), (OUT_H, OUT_W))[0] / np.maximum(vf, 1e-6)
-        p[vf < 0.5] = np.nan
+        p_vf = _resize(v, (OUT_H, OUT_W))[0]
+        p = _resize(np.nan_to_num(pr, nan=0.0), (OUT_H, OUT_W))[0] / np.maximum(p_vf, 1e-6)
+        p[p_vf < 0.5] = np.nan
         out["prate"] = np.clip(p, 0, None).astype(np.float16)
     if mesh is not None:
         out["mesh_max"] = np.float32(np.nanmax(mesh)) if np.isfinite(mesh).any() else np.float32(np.nan)
     # Site box scalars on the native MRMS grid.
-    # Clamp sub-zero clear-air returns (e.g. -8 dBZ) to 0.0 dBZ so clear-air clutter and all-NaN
-    # clear air share the exact same 0.0 dBZ floor used by Stage 2.
+    # Clamp sub-zero clear-air returns (e.g. -8 dBZ) to 0.0 dBZ ONLY when >= 50% of the site box has valid
+    # radar coverage; when reflectivity is missing or coverage < 0.5, emit NaN so the slot is treated as absent.
     li, lj = site_box_indices()
     box = refl[np.ix_(li, lj)]
-    raw_site_max = float(np.nanmax(box)) if np.isfinite(box).any() else 0.0
-    out["site_refl_max"] = np.float32(max(0.0, raw_site_max))
-    out["site_refl_valid"] = np.float32(np.isfinite(box).mean())
-    if pr is not None:
+    box_cov = float(cov_mask[np.ix_(li, lj)].mean()) if box.size else 0.0
+    out["site_refl_valid"] = np.float32(box_cov)
+    if refl_missing or box_cov < MIN_SITE_REFL_VALID:
+        out["site_refl_max"] = np.float32(np.nan)
+    else:
+        raw_site_max = float(np.nanmax(box)) if np.isfinite(box).any() else 0.0
+        out["site_refl_max"] = np.float32(max(0.0, raw_site_max))
+    if pr is not None and not refl_missing and box_cov >= MIN_SITE_REFL_VALID:
         pb = pr[np.ix_(li, lj)]
-        raw_pr_max = float(np.nanmax(pb)) if np.isfinite(pb).any() else 0.0
-        out["site_prate_max"] = np.float32(max(0.0, raw_pr_max))
+        pb_valid = float(np.isfinite(pb).mean()) if pb.size else 0.0
+        out["site_prate_valid"] = np.float32(pb_valid)
+        if pb_valid >= MIN_SITE_REFL_VALID:
+            raw_pr_max = float(np.nanmax(pb)) if np.isfinite(pb).any() else 0.0
+            out["site_prate_max"] = np.float32(max(0.0, raw_pr_max))
     key.parent.mkdir(parents=True, exist_ok=True)
-    tmp = key.with_name(key.name + f".tmp{os.getpid()}.npz")
+    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}")
     with open(tmp, "wb") as fh:
         np.savez(fh, **out)
-    os.replace(tmp, key)
+    _os_replace_with_retry(tmp, key)
     return out
 
 
@@ -637,7 +725,8 @@ def surface_features(surf, local, t: dt.datetime) -> dict[str, float]:
             feats[f"local_{nm}_trend1h"] = np.nan
 
     if surf is not None:
-        win = surf[(surf["valid"] <= t + dt.timedelta(minutes=5)) & (surf["valid"] >= t - dt.timedelta(minutes=90))]
+        # Strict causal cutoff at t (no t+5m lookahead into post-t0 observations)
+        win = surf[(surf["valid"] <= t) & (surf["valid"] >= t - dt.timedelta(minutes=90))]
         recent = win[win["valid"] >= t - dt.timedelta(minutes=20)]
         past = win[win["valid"] <= t - dt.timedelta(minutes=50)]
         if "station" in win.columns:
@@ -660,7 +749,8 @@ def surface_features(surf, local, t: dt.datetime) -> dict[str, float]:
                 before = float(past[c].mean()) if len(past) else np.nan
                 feats[f"sfc_{c}_trend1h"] = now - before
     if local is not None:
-        win = local[(local["valid"] <= t + dt.timedelta(minutes=2)) & (local["valid"] >= t - dt.timedelta(minutes=70))]
+        # Strict causal cutoff at t (no t+2m lookahead into post-t0 local station readings)
+        win = local[(local["valid"] <= t) & (local["valid"] >= t - dt.timedelta(minutes=70))]
         for c, nm in LOCAL_VAR_MAP:
             if c in win.columns and len(win):
                 v = pd.to_numeric(win[c], errors="coerce")
@@ -745,6 +835,61 @@ def goes_features(frames: dict[int, np.ndarray]) -> dict[str, float]:
     return feats
 
 
+RADAR_HIST_OFFSETS = (-50, -40, -30, -20, -10, 0)
+TRAIN_RADAR_LAG10_PROB = 0.35
+
+
+def select_persistence_radar(
+    get_radar_at_offset_fn,
+    *,
+    prefer_lag_min: int = 0,
+    allow_lag10_fallback: bool = True,
+    lag10_only: bool = False,
+) -> dict:
+    """Select causal persistence radar (t0 or t0-10m fallback) and rate-anchored trend base (-30/-20/-40m).
+
+    Shared between training and live inference so train/serve radar lag semantics stay aligned.
+    Only frames passing is_site_radar_valid() are accepted.
+    """
+    if lag10_only:
+        cand_lags = [10]
+    elif prefer_lag_min == 10:
+        cand_lags = [10, 0] if allow_lag10_fallback else [10]
+    else:
+        cand_lags = [0, 10] if allow_lag10_fallback else [0]
+
+    r0 = None
+    r0_off: int | None = None
+    for lag in cand_lags:
+        off = -lag
+        cand = get_radar_at_offset_fn(off)
+        if is_site_radar_valid(cand):
+            r0 = cand
+            r0_off = off
+            break
+    rm30 = None
+    rm30_off: int | None = None
+    trend_span_min: float = 30.0
+    if r0 is not None and r0_off is not None:
+        for span in (30, 20, 40):
+            cand_off = r0_off - span
+            cand_prev = get_radar_at_offset_fn(cand_off)
+            if is_site_radar_valid(cand_prev):
+                rm30 = cand_prev
+                rm30_off = cand_off
+                trend_span_min = float(span)
+                break
+    return {
+        "r0": r0,
+        "r0_offset_min": r0_off,
+        "lag_min": (-r0_off) if r0_off is not None else None,
+        "rm30": rm30,
+        "rm30_offset_min": rm30_off,
+        "trend_span_min": trend_span_min,
+        "has_trend_base": rm30 is not None,
+    }
+
+
 def build_feature_row(
     frames: dict[int, np.ndarray],
     surf,
@@ -764,16 +909,80 @@ def build_feature_row(
     doy = t.timetuple().tm_yday
     row["doy_sin"] = math.sin(2 * math.pi * doy / 365.25)
     row["doy_cos"] = math.cos(2 * math.pi * doy / 365.25)
-    r0_refl = max(0.0, float(r0["site_refl_max"])) if (r0 is not None and "site_refl_max" in r0) else np.nan
-    r0_prate = max(0.0, float(r0["site_prate_max"])) if (r0 is not None and "site_prate_max" in r0) else np.nan
+    r0_ok = is_site_radar_valid(r0)
+    rp_ok = is_site_radar_valid(r_prev30)
+    r0_refl = max(0.0, float(r0["site_refl_max"])) if (r0_ok and r0 is not None and "site_refl_max" in r0) else np.nan
+    r0_prate = (
+        max(0.0, float(r0["site_prate_max"]))
+        if (r0_ok and r0 is not None and "site_prate_max" in r0 and math.isfinite(float(r0["site_prate_max"])))
+        else np.nan
+    )
     row["radar_site_max_t0"] = r0_refl
     row["radar_site_prate_max_t0"] = r0_prate
-    if math.isfinite(r0_refl) and r_prev30 is not None and "site_refl_max" in r_prev30 and radar_trend_span_min > 0:
+    if math.isfinite(r0_refl) and rp_ok and r_prev30 is not None and "site_refl_max" in r_prev30 and radar_trend_span_min > 0:
         raw_delta = r0_refl - max(0.0, float(r_prev30["site_refl_max"]))
         row["radar_site_refl_trend30"] = raw_delta * (30.0 / float(radar_trend_span_min))
     else:
         row["radar_site_refl_trend30"] = np.nan
     return row
+
+
+def featurize_samples(
+    lst: list[dict],
+    goes_arr: dict,
+    radar_arr: dict,
+    surf_cache: dict,
+    *,
+    simulate_lag10_prob: float = 0.0,
+    lag10_only: bool = False,
+    rng=None,
+):
+    """Build Stage 1 feature & target DataFrame from indexed samples with optional t0-10m radar lag simulation."""
+    import pandas as pd
+
+    if not lst:
+        return pd.DataFrame(columns=[*STAGE1_FEATURE_COLUMNS, "_persist_prate_t0", "_radar_lag_min", *STAGE1_TARGETS, "group"])
+
+    def _radar_of(s: dict, lead: int):
+        p = s["radar"].get(lead)
+        if p is None:
+            return None
+        r = radar_arr.get((p, s["radar_src"]))
+        return r if is_site_radar_valid(r) else None
+
+    rows = []
+    for s in lst:
+        frames = {o: goes_arr[p] for o, p in s["goes"].items()}
+        surf, local = surf_cache.get(s["group"], (None, None))
+        prefer_lag = 10 if (rng is not None and simulate_lag10_prob > 0.0 and float(rng.random()) < simulate_lag10_prob) else 0
+        sel = select_persistence_radar(
+            lambda off, _s=s: _radar_of(_s, off),
+            prefer_lag_min=prefer_lag,
+            allow_lag10_fallback=not lag10_only,
+            lag10_only=lag10_only,
+        )
+        f = build_feature_row(
+            frames,
+            surf,
+            local,
+            s["t"],
+            sel["r0"],
+            sel["rm30"],
+            radar_trend_span_min=float(sel["trend_span_min"]),
+        )
+        f["_persist_prate_t0"] = f["radar_site_prate_max_t0"]
+        f["_radar_lag_min"] = float(sel["lag_min"]) if sel["lag_min"] is not None else np.nan
+        for lead in (30, 60):
+            r = _radar_of(s, lead)
+            f[f"y_refl_{lead}"] = max(0.0, float(r["site_refl_max"])) if r is not None else np.nan
+            f[f"y_prate_{lead}"] = (
+                max(0.0, float(r["site_prate_max"]))
+                if (r is not None and "site_prate_max" in r and math.isfinite(float(r["site_prate_max"])))
+                else np.nan
+            )
+        f["group"] = s["group"]
+        rows.append(f)
+    return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------- shared Stage 1 model bundle
@@ -901,7 +1110,7 @@ def build_samples(groups: list[Group], smoke: bool):
         for t in sorted(g.goes):
             if not all((t + dt.timedelta(minutes=o)) in g.goes for o in HIST_OFFSETS):
                 continue
-            tgts = {lead: g.radar.get(t + dt.timedelta(minutes=lead)) for lead in (-30, *LEADS)}
+            tgts = {lead: g.radar.get(t + dt.timedelta(minutes=lead)) for lead in (*RADAR_HIST_OFFSETS, 30, 60)}
             if tgts[30] is None and tgts[60] is None:
                 continue
             n_seq += 1
@@ -1208,7 +1417,7 @@ def _fit_oof_platt_calibrator(X_df, y_bin: np.ndarray, groups: np.ndarray, lgb_c
         gkf = GroupKFold(n_splits=n_splits)
         oof_raw = np.full(len(y_bin), np.nan, dtype=float)
         oof_kw = dict(lgb_clf_kw)
-        oof_kw["n_estimators"] = min(200, int(lgb_clf_kw.get("n_estimators", 200)))
+        oof_kw["n_estimators"] = int(lgb_clf_kw.get("n_estimators", 400))
         for tr_idx, te_idx in gkf.split(X_df, y_bin, groups):
             y_fold = y_bin[tr_idx]
             if int(y_fold.sum()) < 2 or int(len(y_fold) - y_fold.sum()) < 2:
@@ -1299,9 +1508,12 @@ class Stage2Dataset:
         p = s["radar"].get(lead)
         if p is None:
             return None
-        if self.radar_arr is not None and (p, s["radar_src"]) in self.radar_arr:
-            return self.radar_arr[(p, s["radar_src"])]
-        return cached_radar(p, s["radar_src"])
+        r = (
+            self.radar_arr[(p, s["radar_src"])]
+            if (self.radar_arr is not None and (p, s["radar_src"]) in self.radar_arr)
+            else cached_radar(p, s["radar_src"])
+        )
+        return r if is_site_radar_valid(r) else None
 
     def __getitem__(self, i: int):
         import torch
@@ -1317,14 +1529,10 @@ class Stage2Dataset:
             a = r[key].astype(np.float32)
             ok = np.isfinite(a)
             if key == "refl":
-                # NaN reflectivity in MRMS = no echo / no coverage below detection: treat as 0 dBZ where the
-                # radar frame exists, but only inside coverage; NEXRAD grids have NaN outside 300 km -> mask those.
-                if s["radar_src"] == "nexrad_gridded":
-                    y[ci][ok] = np.clip(a[ok], 0, None) / REFL_SCALE
-                    m[ci][ok] = 1.0
-                else:
-                    y[ci] = np.clip(np.nan_to_num(a, nan=0.0), 0, None) / REFL_SCALE
-                    m[ci] = 1.0
+                # cached_radar(v5_) maps covered MRMS clear air to 0.0 dBZ and keeps uncovered/outage
+                # regions (and NEXRAD >300 km pixels) as NaN -> train/score only on covered ok pixels.
+                y[ci][ok] = np.clip(a[ok], 0, None) / REFL_SCALE
+                m[ci][ok] = 1.0
             else:
                 y[ci][ok] = np.log1p(np.clip(a[ok], 0, None)) / math.log1p(PRATE_SCALE)
                 m[ci][ok] = 1.0
@@ -1332,17 +1540,15 @@ class Stage2Dataset:
 
 
 def _sample_persistence_refl_grid(s: dict, radar_arr: dict | None) -> np.ndarray:
-    """Return resized t0 reflectivity grid in dBZ for wet_mask alignment (NaN where t0 radar is absent/unmasked)."""
+    """Return resized t0 reflectivity grid in dBZ for wet_mask alignment (NaN where t0 radar is absent/uncovered)."""
     p = s["radar"].get(0)
     if p is None:
         return np.full((OUT_H, OUT_W), np.nan, dtype=np.float32)
     r0 = radar_arr.get((p, s["radar_src"])) if (radar_arr is not None and (p, s["radar_src"]) in radar_arr) else cached_radar(p, s["radar_src"])
-    if r0 is None or "refl" not in r0:
+    if not is_site_radar_valid(r0) or r0 is None or "refl" not in r0:
         return np.full((OUT_H, OUT_W), np.nan, dtype=np.float32)
     a0 = r0["refl"].astype(np.float32)
-    if s["radar_src"] == "nexrad_gridded":
-        return np.where(np.isfinite(a0), np.clip(a0, 0.0, REFL_MAX_CLIP), np.nan).astype(np.float32)
-    return np.clip(np.nan_to_num(a0, nan=0.0), 0.0, REFL_MAX_CLIP).astype(np.float32)
+    return np.where(np.isfinite(a0), np.clip(a0, 0.0, REFL_MAX_CLIP), np.nan).astype(np.float32)
 
 
 def evaluate_stage2_model(
@@ -1410,8 +1616,10 @@ def evaluate_stage2_model(
             r = reg_metrics(yy, pp)
             r["csi35"] = csi(yy, pp, 35.0)
             r["csi20"] = csi(yy, pp, 20.0)
-            # Use identical wet_mask(yy, p0_refl) as stage2_persistence_baselines and Stage 1
-            wm = wet_mask(yy, p0_refl, WET_DBZ_THRESHOLD)
+            # Require finite t0 persistence pixel in wet_only so model and stage2_persistence_baselines
+            # evaluate the exact same pixel set even when t0 has NaN coverage gaps (e.g. nexrad_gridded).
+            paired_p0 = np.isfinite(p0_refl) if p0_refl is not None else np.zeros_like(yy, dtype=bool)
+            wm = paired_p0 & wet_mask(yy, p0_refl, WET_DBZ_THRESHOLD)
             if wm.any():
                 wo = reg_metrics(yy[wm], pp[wm])
                 wo["csi35"] = csi(yy[wm], pp[wm], 35.0)
@@ -1437,18 +1645,14 @@ def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dic
         ys, ps = [], []
         for s in samples_subset:
             rt, r0 = radar_of_fn(s, lead), radar_of_fn(s, 0)
-            if rt is None or r0 is None:
+            if not is_site_radar_valid(rt) or not is_site_radar_valid(r0) or rt is None or r0 is None:
                 continue
             at, a0 = rt["refl"].astype(np.float32), r0["refl"].astype(np.float32)
-            if s["radar_src"] == "nexrad_gridded":
-                ok = np.isfinite(at) & np.isfinite(a0)
-                if not ok.any():
-                    continue
-                ys.append(np.clip(at[ok], 0.0, REFL_MAX_CLIP))
-                ps.append(np.clip(a0[ok], 0.0, REFL_MAX_CLIP))
-            else:
-                ys.append(np.clip(np.nan_to_num(at, nan=0.0), 0.0, REFL_MAX_CLIP).ravel())
-                ps.append(np.clip(np.nan_to_num(a0, nan=0.0), 0.0, REFL_MAX_CLIP).ravel())
+            ok = np.isfinite(at) & np.isfinite(a0)
+            if not ok.any():
+                continue
+            ys.append(np.clip(at[ok], 0.0, REFL_MAX_CLIP))
+            ps.append(np.clip(a0[ok], 0.0, REFL_MAX_CLIP))
         if ys:
             yy, pp = np.concatenate(ys), np.concatenate(ps)
             pb = reg_metrics(yy, pp)
@@ -1468,7 +1672,7 @@ def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dic
     ys_pr, ps_pr = [], []
     for s in samples_subset:
         rt, r0 = radar_of_fn(s, 30), radar_of_fn(s, 0)
-        if rt is None or r0 is None or "prate" not in rt or "prate" not in r0:
+        if not is_site_radar_valid(rt) or not is_site_radar_valid(r0) or rt is None or r0 is None or "prate" not in rt or "prate" not in r0:
             continue
         at, a0 = rt["prate"].astype(np.float32), r0["prate"].astype(np.float32)
         ok = np.isfinite(at) & np.isfinite(a0)
@@ -1537,7 +1741,9 @@ def _composite_s1_persistence_rmse(eval_dict: dict) -> float | None:
     return float(np.mean(vals)) if vals else None
 
 
-STAGE2_BOOTSTRAP_MAX_RMSE = 25.0
+STAGE2_BOOTSTRAP_MAX_RMSE = 12.0
+STAGE2_BOOTSTRAP_PERSIST_FACTOR = 1.35
+STAGE2_BOOTSTRAP_PERSIST_MARGIN = 4.5
 
 
 def decide_promotion(
@@ -1567,10 +1773,19 @@ def decide_promotion(
     if not cand_s2_metrics.get("finite", True):
         return {"promoted": False, "reason": "sanity_failed_stage2_non_finite"}
 
+    def _eval_radar_of(s: dict, lead: int) -> dict | None:
+        p = s["radar"].get(lead)
+        if p is None:
+            return None
+        r = radar_arr.get((p, s["radar_src"])) if radar_arr is not None else cached_radar(p, s["radar_src"])
+        return r if is_site_radar_valid(r) else None
+
     cand_s1_eval = evaluate_stage1_split(cand_s1_bundle, eval_df) if len(eval_df) else {}
     cand_s1_rmse = _composite_s1_rmse(cand_s1_eval)
     persist_s1_rmse = _composite_s1_persistence_rmse(cand_s1_eval)
     cand_s2_rmse = (cand_s2_metrics.get("refl_p30") or {}).get("rmse")
+    s2_pers_eval = stage2_persistence_baselines(eval_samples, _eval_radar_of) if eval_samples else {}
+    persist_s2_rmse = (s2_pers_eval.get("persistence_baseline_refl_p30") or {}).get("rmse")
 
     if force_promote:
         return {
@@ -1578,6 +1793,7 @@ def decide_promotion(
             "reason": "force_promote",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -1592,6 +1808,7 @@ def decide_promotion(
             "reason": "sanity_failed_missing_candidate_metrics",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -1603,6 +1820,7 @@ def decide_promotion(
             "reason": "initial_promotion_no_incumbent",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -1612,6 +1830,7 @@ def decide_promotion(
             "reason": "no_holdout_samples_require_force_promote",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -1666,10 +1885,23 @@ def decide_promotion(
 
     if bootstrap_reason is not None:
         boot_failures = []
-        if persist_s1_rmse is not None and cand_s1_rmse > persist_s1_rmse * 1.03 + 0.05:
+        if persist_s1_rmse is None or not math.isfinite(float(persist_s1_rmse)):
+            boot_failures.append("missing_stage1_persistence_baseline_require_force_promote")
+        elif cand_s1_rmse > persist_s1_rmse * 1.03 + 0.05:
             boot_failures.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > persistence {persist_s1_rmse:.3f}")
-        if cand_s2_rmse > STAGE2_BOOTSTRAP_MAX_RMSE:
-            boot_failures.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > ceiling {STAGE2_BOOTSTRAP_MAX_RMSE:.1f}")
+        if persist_s2_rmse is None or not math.isfinite(float(persist_s2_rmse)):
+            boot_failures.append("missing_stage2_persistence_baseline_require_force_promote")
+            s2_boot_limit = STAGE2_BOOTSTRAP_MAX_RMSE
+        else:
+            s2_boot_limit = min(
+                STAGE2_BOOTSTRAP_MAX_RMSE,
+                float(persist_s2_rmse) * STAGE2_BOOTSTRAP_PERSIST_FACTOR + STAGE2_BOOTSTRAP_PERSIST_MARGIN,
+            )
+            if cand_s2_rmse > s2_boot_limit:
+                boot_failures.append(
+                    f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > bootstrap_limit {s2_boot_limit:.3f} "
+                    f"(persistence {persist_s2_rmse:.3f}, ceiling {STAGE2_BOOTSTRAP_MAX_RMSE:.1f})"
+                )
         return {
             "promoted": len(boot_failures) == 0,
             "reason": (
@@ -1684,6 +1916,8 @@ def decide_promotion(
             "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
+            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+            "stage2_bootstrap_rmse_limit": round(float(s2_boot_limit), 4),
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
             "notes": [*compat_notes, f"incumbent_comparison_bypassed:{bootstrap_reason}"],
         }
@@ -1699,6 +1933,7 @@ def decide_promotion(
             "persistence_stage1_refl_rmse": persist_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
+            "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
             "notes": compat_notes,
         }
@@ -1719,6 +1954,7 @@ def decide_promotion(
         "persistence_stage1_refl_rmse": persist_s1_rmse,
         "candidate_stage1_refl_rmse": cand_s1_rmse,
         "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
+        "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
         "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         "notes": compat_notes,
     }
@@ -1739,7 +1975,31 @@ def promote_staged_run(
     active_summ_path = base / "active_summary.json"
     s1_src = run_dir / "stage1_lgbm"
     s2_src = run_dir / "stage2_unet"
+    s1_legacy = base / "stage1_lgbm"
+    s2_legacy = base / "stage2_unet"
     sp = split_info or {}
+
+    # Preserve pre-current.json legacy weights on first bootstrap promotion so rollback never loses them
+    legacy_backup_rel: str | None = None
+    if prev_run_id is None and not ptr_path.is_file() and (
+        (s1_legacy.is_dir() and any(s1_legacy.iterdir())) or (s2_legacy / "best.pt").is_file()
+    ):
+        backup_dir = base / "legacy_pre_promotion_backup"
+        if not backup_dir.exists():
+            try:
+                for sub_name, leg_dir in (("stage1_lgbm", s1_legacy), ("stage2_unet", s2_legacy)):
+                    if leg_dir.is_dir():
+                        dst_sub = backup_dir / sub_name
+                        dst_sub.mkdir(parents=True, exist_ok=True)
+                        for lf in leg_dir.iterdir():
+                            if lf.is_file():
+                                _best_effort_atomic_copy(lf, dst_sub / lf.name)
+                if (base / "latest_summary.json").is_file():
+                    _best_effort_atomic_copy(base / "latest_summary.json", backup_dir / "latest_summary.json")
+            except OSError:
+                pass
+        if backup_dir.is_dir():
+            legacy_backup_rel = backup_dir.name
 
     ptr = {
         "run_id": run_id,
@@ -1752,6 +2012,8 @@ def promote_staged_run(
         "val_groups": list(sp.get("val_groups") or []),
         "benchmark_groups": list(sp.get("benchmark_groups") or []),
     }
+    if legacy_backup_rel:
+        ptr["legacy_backup_dir"] = legacy_backup_rel
     if summary_obj is not None:
         atomic_write_json(run_dir / "summary.json", summary_obj, default=float)
 
@@ -1764,8 +2026,6 @@ def promote_staged_run(
 
     # 2. Mirror into legacy compatibility directories best-effort (boosters before schema_meta.json)
     mirror_warnings: list[str] = []
-    s1_legacy = base / "stage1_lgbm"
-    s2_legacy = base / "stage2_unet"
     s1_legacy.mkdir(parents=True, exist_ok=True)
     s2_legacy.mkdir(parents=True, exist_ok=True)
     if s1_src.is_dir():
@@ -1878,6 +2138,21 @@ def main() -> int:
         rp = list(radar_paths)
         radar_arr = dict(zip(rp, ex.map(lambda x: cached_radar(*x), rp)))
     log(f"loaded {len(goes_arr)} GOES + {len(radar_arr)} radar frames in {time.time() - t0:.1f}s")
+    touch_train_lock()
+
+    def _has_valid_target(s: dict) -> bool:
+        for lead in (30, 60):
+            p = s["radar"].get(lead)
+            if p is not None and is_site_radar_valid(radar_arr.get((p, s["radar_src"]))):
+                return True
+        return False
+
+    before_valid = len(samples)
+    samples = [s for s in samples if _has_valid_target(s)]
+    if len(samples) < before_valid:
+        log(f"dropped {before_valid - len(samples)} sample(s) lacking valid target radar coverage ({len(samples)} remain)")
+    if not samples:
+        raise SystemExit("no paired GOES/radar samples with valid target radar coverage found")
 
     train_s, val_s, bench_s, split_note, split_kind = split_samples(
         samples,
@@ -1901,35 +2176,32 @@ def main() -> int:
 
     def radar_of(s, lead):
         p = s["radar"].get(lead)
-        return radar_arr.get((p, s["radar_src"])) if p is not None else None
+        if p is None:
+            return None
+        r = radar_arr.get((p, s["radar_src"]))
+        return r if is_site_radar_valid(r) else None
 
     # ======================= Stage 1: LightGBM =======================
     import lightgbm as lgb
     import pandas as pd
 
-    def featurize(lst):
-        if not lst:
-            return pd.DataFrame(columns=[*STAGE1_FEATURE_COLUMNS, "_persist_prate_t0", *STAGE1_TARGETS, "group"])
-        rows = []
-        for s in lst:
-            frames = {o: goes_arr[p] for o, p in s["goes"].items()}
-            surf, local = surf_cache[s["group"]]
-            r0 = radar_of(s, 0)
-            rm30 = radar_of(s, -30)
-            f = build_feature_row(frames, surf, local, s["t"], r0, rm30)
-            f["_persist_prate_t0"] = f["radar_site_prate_max_t0"]
-            for lead in (30, 60):
-                r = radar_of(s, lead)
-                f[f"y_refl_{lead}"] = max(0.0, float(r["site_refl_max"])) if r is not None else np.nan
-                f[f"y_prate_{lead}"] = max(0.0, float(r["site_prate_max"])) if (r is not None and "site_prate_max" in r) else np.nan
-            f["group"] = s["group"]
-            rows.append(f)
-        return pd.DataFrame(rows)
+    def featurize(lst, *, simulate_lag10_prob: float = 0.0, lag10_only: bool = False, rng=None):
+        return featurize_samples(
+            lst,
+            goes_arr,
+            radar_arr,
+            surf_cache,
+            simulate_lag10_prob=simulate_lag10_prob,
+            lag10_only=lag10_only,
+            rng=rng,
+        )
 
     t0 = time.time()
-    df_tr = featurize(train_s)
+    lag_rng = np.random.default_rng(args.seed)
+    df_tr = featurize(train_s, simulate_lag10_prob=TRAIN_RADAR_LAG10_PROB, rng=lag_rng)
     df_va = featurize(val_s)
     df_bm = featurize(bench_s)
+    df_bm_lag10 = featurize(bench_s, lag10_only=True) if bench_s else df_bm
     feat_cols = list(STAGE1_FEATURE_COLUMNS)
     direct_feat_cols = list(STAGE1_DIRECT_FEATURE_COLUMNS)
     schema_hash = stage1_schema_hash(feat_cols)
@@ -1939,6 +2211,12 @@ def main() -> int:
         "direct_features": len(direct_feat_cols),
         "schema_hash": schema_hash,
         "target_mode": "residual",
+        "train_radar_lag_simulation": {
+            "lag10_prob": TRAIN_RADAR_LAG10_PROB,
+            "lag0_rows": int((df_tr["_radar_lag_min"] == 0.0).sum()) if len(df_tr) else 0,
+            "lag10_rows": int((df_tr["_radar_lag_min"] == 10.0).sum()) if len(df_tr) else 0,
+            "no_radar_rows": int(df_tr["_radar_lag_min"].isna().sum()) if len(df_tr) else 0,
+        },
         "targets": {},
         "exceedance_classifiers": {},
     }
@@ -2078,6 +2356,8 @@ def main() -> int:
     cand_s1_bundle = load_stage1_bundle(s1_dir)
     va_s1_eval = evaluate_stage1_split(cand_s1_bundle, df_va)
     bm_s1_eval = evaluate_stage1_split(cand_s1_bundle, df_bm)
+    if len(df_bm_lag10) and np.isfinite(df_bm_lag10["_radar_lag_min"].to_numpy(dtype=float)).any():
+        stage1["lag10_benchmark"] = evaluate_stage1_split(cand_s1_bundle, df_bm_lag10)
 
     for tgt in STAGE1_TARGETS:
         if tgt not in cand_s1_bundle["models"]:
@@ -2108,6 +2388,7 @@ def main() -> int:
     stage1["elapsed_s"] = round(time.time() - t0, 1)
     stage1["model_dir"] = str(s1_dir)
     atomic_write_json(s1_dir / "metrics.json", stage1)
+    touch_train_lock()
 
     # ======================= Stage 2: U-Net =======================
     import torch
@@ -2196,6 +2477,7 @@ def main() -> int:
         if math.isfinite(float(score)) and score < best_score:
             best_score = float(score)
             atomic_torch_save(ck, best_path)
+        touch_train_lock()
 
     best_epoch = epochs
     if not best_path.is_file() and (s2_dir / "last.pt").is_file():
@@ -2370,6 +2652,27 @@ def main() -> int:
         atomic_write_json(CKPT / "latest_smoke_summary.json", summary, default=float)
     else:
         atomic_write_json(CKPT / "latest_summary.json", summary, default=float)
+        try:
+            import notify as wm_notify
+
+            reason_str = str(promotion.get("reason") or "")
+            sanity_fail = reason_str.startswith("sanity_failed")
+            wm_notify.record_heartbeat(
+                "training",
+                status="failed" if sanity_fail else "ok",
+                exit_code=1 if sanity_fail else 0,
+                details={"run_id": run_id, "promoted": will_promote, "reason": reason_str, "elapsed_s": summary["elapsed_s"]},
+            )
+            if sanity_fail:
+                wm_notify.send_alert(
+                    "weather-ml training sanity failure",
+                    f"Run {run_id} failed promotion sanity check: {reason_str}",
+                    component="training",
+                    severity="error",
+                    details={"run_id": run_id, "promotion": promotion},
+                )
+        except Exception:
+            pass
 
     pruned_runs = prune_run_dirs(CKPT, keep_full=5, keep_smoke=2)
     if pruned_runs:
@@ -2382,8 +2685,33 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except SystemExit:
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            try:
+                import notify as wm_notify
+
+                wm_notify.record_heartbeat("training", status="failed", exit_code=1, details={"error": str(exc)})
+                wm_notify.send_alert(
+                    "weather-ml training failed",
+                    f"train_weather.py exited: {exc}",
+                    component="training",
+                    severity="error",
+                )
+            except Exception:
+                pass
         raise
-    except Exception:
+    except Exception as exc:
         traceback.print_exc()
+        try:
+            import notify as wm_notify
+
+            wm_notify.record_heartbeat("training", status="failed", exit_code=1, details={"error": repr(exc)})
+            wm_notify.send_alert(
+                "weather-ml training crashed",
+                f"train_weather.py raised {type(exc).__name__}: {exc}",
+                component="training",
+                severity="error",
+            )
+        except Exception:
+            pass
         sys.exit(1)

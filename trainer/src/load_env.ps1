@@ -31,6 +31,12 @@ function Get-WeatherMlRoot {
     return (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 }
 
+function Get-WeatherMlPython([string]$Root = '') {
+    if ($env:WEATHER_ML_PYTHON) { return $env:WEATHER_ML_PYTHON }
+    if (-not $Root) { $Root = Get-WeatherMlRoot }
+    return (Join-Path $Root '.venv\Scripts\python.exe')
+}
+
 # Data roots to probe, in order: WEATHER_ML_DATA_ROOT then WEATHER_ML_DATA_ROOT_FALLBACK.
 function Get-WeatherMlDataRoots {
     $roots = @()
@@ -45,4 +51,184 @@ function Test-WeatherMlData([string]$Subdir) {
         if (Test-Path -LiteralPath (Join-Path $r $Subdir)) { return $true }
     }
     return $false
+}
+
+function Invoke-WeatherMlNotify {
+    param(
+        [string]$Component = 'trainer',
+        [string]$Status = '',
+        [Nullable[int]]$ExitCode = $null,
+        [switch]$Alert,
+        [string]$Severity = 'error',
+        [string]$Title = 'weather-ml alert',
+        [string]$Message = '',
+        [string]$Root = ''
+    )
+    try {
+        $py = Get-WeatherMlPython -Root $Root
+        $notifyScript = Join-Path $PSScriptRoot 'notify.py'
+        if (-not (Test-Path -LiteralPath $py) -or -not (Test-Path -LiteralPath $notifyScript)) { return }
+        $nArgs = @('-W', 'ignore', $notifyScript, '--component', $Component)
+        if ($Status) { $nArgs += @('--status', $Status) }
+        if ($null -ne $ExitCode) { $nArgs += @('--exit-code', [string]$ExitCode) }
+        if ($Alert) {
+            $nArgs += @('--alert', '--severity', $Severity, '--title', $Title, '--message', $Message)
+        }
+        & $py @nArgs 2>$null | Out-Null
+    } catch {
+        # notifications are strictly best-effort
+    }
+}
+
+function Get-WeatherMlLoadedLmsModels([string]$LmsPath = '') {
+    if (-not $LmsPath) { $LmsPath = Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe' }
+    if (-not (Test-Path -LiteralPath $LmsPath)) { return @() }
+    try {
+        $raw = (& $LmsPath ps --json 2>$null) -join [Environment]::NewLine
+        if (-not $raw -or -not $raw.Trim()) { return @() }
+        $parsed = $raw | ConvertFrom-Json
+        if ($null -eq $parsed) { return @() }
+        return @($parsed)
+    } catch {
+        return @()
+    }
+}
+
+function Get-WeatherMlLockState([string]$LockFile, [double]$MaxHours = 4.0) {
+    if (-not (Test-Path -LiteralPath $LockFile)) {
+        return [pscustomobject]@{
+            Exists      = $false
+            Active      = $false
+            Orphaned    = $false
+            OwnerPid    = $null
+            OwnerAlive  = $false
+            ProcessName = $null
+            AgeMinutes  = 0
+            AgeHours    = 0.0
+            Reason      = 'absent'
+        }
+    }
+    $item = Get-Item -LiteralPath $LockFile -ErrorAction SilentlyContinue
+    $age = if ($item) { (Get-Date) - $item.LastWriteTime } else { [TimeSpan]::Zero }
+    $rawPid = (Get-Content -LiteralPath $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($null -ne $rawPid) { $rawPid = "$rawPid".Trim() }
+    $ownerPid = $null
+    $alive = $false
+    $procName = $null
+    $reason = 'invalid_pid'
+    if ($rawPid -match '^\d+$') {
+        $ownerPid = [int]$rawPid
+        $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        if ($proc) {
+            $procName = "$($proc.ProcessName)"
+            if ($procName -match '^(powershell|pwsh|python)') {
+                $alive = $true
+            } else {
+                $reason = "pid_reused:$procName"
+            }
+        } else {
+            $reason = 'owner_pid_dead'
+        }
+    }
+    $active = $alive -and ($age.TotalHours -lt $MaxHours)
+    if ($active) {
+        $reason = 'active'
+    } elseif ($alive -and $age.TotalHours -ge $MaxHours) {
+        $reason = 'stale_heartbeat'
+    }
+    return [pscustomobject]@{
+        Exists      = $true
+        Active      = $active
+        Orphaned    = (-not $active)
+        OwnerPid    = $ownerPid
+        OwnerAlive  = $alive
+        ProcessName = $procName
+        AgeMinutes  = [int]$age.TotalMinutes
+        AgeHours    = [double]$age.TotalHours
+        Reason      = $reason
+    }
+}
+
+function Repair-WeatherMlOrphanedLock {
+    param(
+        [string]$Root = '',
+        [scriptblock]$LogFn = $null,
+        [double]$MaxHours = 4.0
+    )
+    if (-not $Root) { $Root = Get-WeatherMlRoot }
+    $lockFile = Join-Path $Root 'cache\train.lock'
+    $restoreFile = Join-Path $Root 'cache\lmstudio_restore.json'
+    $lms = Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe'
+    $fallbackModel = if ($env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL) { $env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL } else { 'google/gemma-4-12b-qat' }
+
+    $writeMsg = {
+        param([string]$m)
+        if ($null -ne $LogFn) { & $LogFn $m }
+        else { Write-Output $m }
+    }
+
+    $state = Get-WeatherMlLockState -LockFile $lockFile -MaxHours $MaxHours
+    if ($state.Active) {
+        return [pscustomobject]@{ Repaired = $false; Active = $true; State = $state }
+    }
+    $hasRestore = Test-Path -LiteralPath $restoreFile
+    if (-not $state.Exists -and -not $hasRestore) {
+        return [pscustomobject]@{ Repaired = $false; Active = $false; State = $state }
+    }
+
+    & $writeMsg ("Recovering orphaned training lock / LM Studio state (lockExists={0}, reason={1}, pid={2}, ageMin={3}, restoreManifest={4})" -f $state.Exists, $state.Reason, $state.OwnerPid, $state.AgeMinutes, $hasRestore)
+
+    $modelsToRestore = @()
+    if ($hasRestore) {
+        try {
+            $parsed = Get-Content -LiteralPath $restoreFile -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($null -ne $parsed -and $parsed.models) {
+                $modelsToRestore = @($parsed.models)
+            } elseif ($null -ne $parsed) {
+                $modelsToRestore = @($parsed)
+            }
+        } catch {
+            & $writeMsg "WARNING: failed to parse $restoreFile ($_)"
+        }
+    }
+    if ($modelsToRestore.Count -eq 0) {
+        $modelsToRestore = @([pscustomobject]@{ key = $fallbackModel; identifier = $null; contextLength = $null })
+    }
+
+    $reloadedCount = 0
+    if (Test-Path -LiteralPath $lms) {
+        $now = @(Get-WeatherMlLoadedLmsModels -LmsPath $lms)
+        $nowKeys = @($now | ForEach-Object { if ($_.modelKey) { $_.modelKey } else { $_.path } })
+        foreach ($m in $modelsToRestore) {
+            if (-not $m.key) { continue }
+            if ($nowKeys -contains $m.key) {
+                & $writeMsg "LM Studio already has $($m.key) loaded."
+                continue
+            }
+            $loadArgs = @('load', $m.key, '--yes')
+            if ($m.identifier -and $m.identifier -ne $m.key) { $loadArgs += @('--identifier', [string]$m.identifier) }
+            if ($m.contextLength) { $loadArgs += @('--context-length', [string]$m.contextLength) }
+            & $writeMsg ("Reloading LM Studio model after orphaned lock: lms {0}" -f ($loadArgs -join ' '))
+            & $lms @loadArgs 2>&1 | ForEach-Object { & $writeMsg "  lms load: $_" }
+            if ($LASTEXITCODE -eq 0) {
+                $reloadedCount += 1
+            } elseif ($m.key -ne $fallbackModel) {
+                & $writeMsg "Reload of $($m.key) failed; trying fallback $fallbackModel"
+                & $lms load $fallbackModel --yes 2>&1 | ForEach-Object { & $writeMsg "  lms load: $_" }
+                if ($LASTEXITCODE -eq 0) { $reloadedCount += 1 }
+            }
+        }
+    }
+
+    if (Test-Path -LiteralPath $lockFile) {
+        Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $restoreFile) {
+        Remove-Item -LiteralPath $restoreFile -Force -ErrorAction SilentlyContinue
+    }
+
+    $summaryMsg = "Cleaned orphaned train.lock (reason=$($state.Reason), pid=$($state.OwnerPid), ageMin=$($state.AgeMinutes), reloadedModels=$reloadedCount)."
+    Invoke-WeatherMlNotify -Root $Root -Component 'lock_watchdog' -Status 'recovered' -ExitCode 0 -Alert -Severity 'warning' `
+        -Title 'Recovered orphaned WeatherML training lock' -Message $summaryMsg
+    return [pscustomobject]@{ Repaired = $true; Active = $false; State = $state; ReloadedModels = $reloadedCount }
 }

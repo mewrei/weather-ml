@@ -40,6 +40,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_weather as tw  # noqa: E402
+try:
+    import notify as wm_notify  # noqa: E402
+except Exception:  # pragma: no cover - optional helper
+    wm_notify = None  # type: ignore[assignment]
 
 ROOT = tw.ROOT
 LOGS = tw.LOGS
@@ -121,9 +125,10 @@ def append_jsonl(p: Path, rec: dict) -> None:
 
 
 def write_json_atomic(p: Path, obj) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
     tmp.write_text(json.dumps(clean(obj), indent=2, default=str), encoding="utf-8")
-    os.replace(tmp, p)
+    tw._os_replace_with_retry(tmp, p)
 
 
 # ------------------------------------------------------------------ anomalies
@@ -170,9 +175,17 @@ def training_running() -> tuple[bool, str]:
     if pid is not None:
         try:
             import psutil  # optional
-            alive = psutil.pid_exists(pid)
-        except Exception:
-            alive = True
+            if not psutil.pid_exists(pid):
+                alive = False
+            else:
+                pname = (psutil.Process(pid).name() or "").lower()
+                if pname and not any(tok in pname for tok in ("python", "pwsh", "powershell")):
+                    alive = False
+        except Exception as exc:
+            if exc.__class__.__name__ == "NoSuchProcess":
+                alive = False
+            else:
+                alive = True
     if age_h >= 4 or not alive:
         return False, f"stale lock ignored (age {age_h:.1f} h, pid {pid}, alive {alive})"
     return True, f"train.lock held by PID {pid}, age {age_h * 60:.0f} min"
@@ -199,18 +212,22 @@ def index_live(root: Path, now: dt.datetime):
         gd = day / "goes"
         if gd.is_dir():
             for f in gd.glob("*.npz"):
+                if f.name.startswith("."):
+                    continue
                 s = tw.goes_slot(f.name)
                 if s is not None:
                     goes[s] = f
         md = day / "mrms"
         if md.is_dir():
             for f in md.glob("*.npz"):
+                if f.name.startswith("."):
+                    continue
                 s = tw.radar_slot(f.name)
                 if s is not None:
                     mrms[s] = f
         # Prefer surface_asos_daily.csv per recent live day instead of rglob over 144 snapshots/day
         surf_files.extend(tw.live_day_surface_files(day))
-        local_files.extend(sorted(day.glob("local_station*.jsonl")))
+        local_files.extend(sorted(p for p in day.glob("local_station*.jsonl") if not p.name.startswith(".")))
     return goes, mrms, surf_files, local_files, days
 
 
@@ -224,10 +241,11 @@ def site_box_resized():
 def grid_stats(a: np.ndarray) -> dict:
     rs, cs = site_box_resized()
     box = a[rs, cs]
+    box_fin = box[np.isfinite(box)]
     fin = a[np.isfinite(a)]
     return {
-        "site_max": float(np.nanmax(box)) if np.isfinite(box).any() else 0.0,
-        "site_mean": float(np.nanmean(box)) if np.isfinite(box).any() else 0.0,
+        "site_max": float(box_fin.max()) if box_fin.size else None,
+        "site_mean": float(box_fin.mean()) if box_fin.size else None,
         "grid_max": float(fin.max()) if fin.size else None,
         "grid_mean": float(fin.mean()) if fin.size else None,
         "grid_frac_ge20": float((fin >= 20).mean()) if fin.size else None,
@@ -235,9 +253,12 @@ def grid_stats(a: np.ndarray) -> dict:
     }
 
 
-def refl_for_compare(r: dict) -> np.ndarray:
-    """Resized MRMS reflectivity as the Stage 2 target is defined in training (NaN -> 0 dBZ, clip [0, 85])."""
-    return np.clip(np.nan_to_num(r["refl"].astype(np.float32), nan=0.0), 0.0, tw.REFL_MAX_CLIP)
+def refl_for_compare(r: dict | None) -> np.ndarray:
+    """Resized MRMS reflectivity clipped to [0, 85] dBZ while keeping uncovered/missing pixels as NaN."""
+    if r is None or not tw.is_site_radar_valid(r):
+        return np.full((tw.OUT_H, tw.OUT_W), np.nan, np.float32)
+    a = r["refl"].astype(np.float32)
+    return np.where(np.isfinite(a), np.clip(a, 0.0, tw.REFL_MAX_CLIP), np.nan)
 
 
 # ------------------------------------------------------------------ models
@@ -342,30 +363,64 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
         "device": "cpu",
     }
     frames = {o: tw.cached_goes(goes[s]) for o, s in seq.items()}
-    # Allow a 10-minute MRMS arrival fallback for persistence when t0 MRMS is slightly behind GOES.
-    # Anchor the 30-min trend baseline relative to r0_slot (preferring r0_slot - 30m, else rate-normalized
-    # r0_slot - 20m / - 40m) so a 10-min lagged fallback never shrinks a 30-min trend into an unscaled 20-min delta.
-    r0_slot = t0 if t0 in mrms else ((t0 - SLOT) if (t0 - SLOT) in mrms else None)
-    r0 = tw.cached_radar(mrms[r0_slot], "mrms") if r0_slot is not None else None
-    rm30_slot = None
-    trend_span_min = 30.0
-    if r0_slot is not None:
-        for cand_span in (30, 20, 40):
-            cand_slot = r0_slot - dt.timedelta(minutes=cand_span)
-            if cand_slot in mrms:
-                rm30_slot = cand_slot
-                trend_span_min = float(cand_span)
-                break
-    rm30 = tw.cached_radar(mrms[rm30_slot], "mrms") if rm30_slot is not None else None
-    rec["mrms_t0_available"] = t0 in mrms
+
+    # Select causal persistence radar using the shared selector (checks is_site_radar_valid so partial MRMS slots
+    # lacking reflectivity automatically fall back to t0-10m or direct_* no-radar mode).
+    _mrms_memo: dict[int, dict | None] = {}
+
+    def _get_live_mrms(off_min: int) -> dict | None:
+        k = int(off_min)
+        if k not in _mrms_memo:
+            s = t0 + dt.timedelta(minutes=k)
+            _mrms_memo[k] = tw.cached_radar(mrms[s], "mrms") if s in mrms else None
+        return _mrms_memo[k]
+
+    sel = tw.select_persistence_radar(_get_live_mrms, prefer_lag_min=0, allow_lag10_fallback=True)
+    r0 = sel["r0"]
+    r0_off = sel["r0_offset_min"]
+    r0_slot = (t0 + dt.timedelta(minutes=int(r0_off))) if r0_off is not None else None
+    rm30 = sel["rm30"]
+    rm30_off = sel["rm30_offset_min"]
+    rm30_slot = (t0 + dt.timedelta(minutes=int(rm30_off))) if rm30_off is not None else None
+    trend_span_min = float(sel["trend_span_min"])
+    lag_min = int(sel["lag_min"]) if sel["lag_min"] is not None else None
+
+    rec["mrms_t0_available"] = bool(tw.is_site_radar_valid(_get_live_mrms(0)))
+    rec["mrms_t0_file_present"] = bool(t0 in mrms)
     rec["mrms_persistence_slot_utc"] = iso(r0_slot)
-    rec["mrms_persistence_lag_min"] = int((t0 - r0_slot).total_seconds() // 60) if r0_slot is not None else None
+    rec["mrms_persistence_lag_min"] = lag_min
     rec["mrms_trend_base_slot_utc"] = iso(rm30_slot)
     rec["mrms_trend_span_min"] = int(trend_span_min) if rm30_slot is not None else None
     if r0 is not None:
-        rec["persistence"] = {"site_refl_max_t0": float(r0["site_refl_max"]),
-                              "site_prate_max_t0": float(r0["site_prate_max"]) if "site_prate_max" in r0 else None,
-                              "resized": grid_stats(refl_for_compare(r0))}
+        r0_refl_val = max(0.0, float(r0["site_refl_max"]))
+        r0_prate_raw = float(r0["site_prate_max"]) if "site_prate_max" in r0 else float("nan")
+        r0_prate_val = max(0.0, r0_prate_raw) if math.isfinite(r0_prate_raw) else None
+        r0_valid_frac = float(r0["site_refl_valid"]) if "site_refl_valid" in r0 else None
+        resized_stats = grid_stats(refl_for_compare(r0))
+        rec["persistence_as_issued"] = {
+            "available": True,
+            "slot_utc": iso(r0_slot),
+            "lag_min": lag_min,
+            "site_refl_max_t0": r0_refl_val,
+            "site_refl_valid_t0": r0_valid_frac,
+            "site_prate_max_t0": r0_prate_val,
+            "resized": resized_stats,
+        }
+        rec["persistence"] = {
+            "site_refl_max_t0": r0_refl_val,
+            "site_prate_max_t0": r0_prate_val,
+            "resized": resized_stats,
+        }
+    else:
+        rec["persistence_as_issued"] = {
+            "available": False,
+            "slot_utc": None,
+            "lag_min": None,
+            "site_refl_max_t0": None,
+            "site_refl_valid_t0": None,
+            "site_prate_max_t0": None,
+            "resized": None,
+        }
 
     # ---- Stage 1 (shared row builder + strict schema guard)
     s1_out = {}
@@ -436,11 +491,17 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             s2_out["finite"] = finite
             PREDS.mkdir(parents=True, exist_ok=True)
             pred_path = PREDS / f"{t0:%Y%m%d_%H%M}.npz"
-            tmp = pred_path.with_name(f".{pred_path.name}.tmp.{os.getpid()}.npz")
-            np.savez_compressed(tmp, refl_p30=refl30.astype(np.float16), refl_p60=refl60.astype(np.float16),
-                                prate_p30=prate30.astype(np.float16), t0_utc=iso(t0),
-                                model_version=str(models.meta.get("model_version")))
-            os.replace(tmp, pred_path)
+            tmp = pred_path.with_name(f".{pred_path.name}.tmp.{os.getpid()}")
+            with open(tmp, "wb") as fh:
+                np.savez_compressed(
+                    fh,
+                    refl_p30=refl30.astype(np.float16),
+                    refl_p60=refl60.astype(np.float16),
+                    prate_p30=prate30.astype(np.float16),
+                    t0_utc=iso(t0),
+                    model_version=str(models.meta.get("model_version")),
+                )
+            tw._os_replace_with_retry(tmp, pred_path)
             s2_out["pred_grid"] = str(pred_path)
         except Exception as e:
             anomaly("model_error", "error", {"stage": "stage2", "error": repr(e)}, t0)
@@ -481,6 +542,8 @@ def prune_preds() -> int:
     if PREDS.is_dir():
         cutoff = time.time() - PRED_KEEP_H * 3600
         for p in PREDS.glob("*.npz"):
+            if p.name.startswith("."):
+                continue
             if p.stat().st_mtime < cutoff:
                 p.unlink(missing_ok=True); n += 1
     return n
@@ -508,6 +571,38 @@ def grid_err(pred, actual):
     return {"mae": float(np.mean(np.abs(e))), "rmse": float(np.sqrt(np.mean(e ** 2))), "n_pixels": int(ok.sum())}
 
 
+def _resolve_issued_persistence(fc: dict) -> dict:
+    """Resolve the persistence state that was actually available when forecast `fc` was issued."""
+    if isinstance(fc.get("persistence_as_issued"), dict):
+        pai = fc["persistence_as_issued"]
+        avail = bool(pai.get("available"))
+        slot = parse_iso(pai.get("slot_utc")) if avail else None
+        lag = pai.get("lag_min") if avail else None
+        refl = pai.get("site_refl_max_t0") if avail else None
+        prate = pai.get("site_prate_max_t0") if avail else None
+        resized_site_max = ((pai.get("resized") or {}).get("site_max")) if avail else None
+    else:
+        # Pre-Wave-1.5 legacy forecast record fallback
+        legacy_p = fc.get("persistence") or {}
+        slot = parse_iso(fc.get("mrms_persistence_slot_utc"))
+        lag = fc.get("mrms_persistence_lag_min")
+        refl = legacy_p.get("site_refl_max_t0")
+        prate = legacy_p.get("site_prate_max_t0")
+        resized_site_max = (legacy_p.get("resized") or {}).get("site_max")
+        avail = (refl is not None and math.isfinite(float(refl))) or (slot is not None)
+        if avail and slot is None and refl is not None:
+            slot = parse_iso(fc.get("t0_utc"))
+            lag = 0
+    return {
+        "available": avail,
+        "slot": slot,
+        "lag_min": int(lag) if lag is not None else None,
+        "site_refl_max_t0": float(refl) if (refl is not None and math.isfinite(float(refl))) else None,
+        "site_prate_max_t0": float(prate) if (prate is not None and math.isfinite(float(prate))) else None,
+        "resized_site_max": float(resized_site_max) if (resized_site_max is not None and math.isfinite(float(resized_site_max))) else None,
+    }
+
+
 def score_pending(mrms) -> list[dict]:
     forecasts = read_jsonl(FORECASTS)
     scored = {(s.get("t0_utc"), s.get("horizon_min")) for s in read_jsonl(SCORES)}
@@ -517,6 +612,7 @@ def score_pending(mrms) -> list[dict]:
         t0 = parse_iso(fc.get("t0_utc"))
         if t0 is None:
             continue
+        issued_p = _resolve_issued_persistence(fc)
         for h in HORIZONS:
             if (fc["t0_utc"], h) in scored:
                 continue
@@ -528,15 +624,58 @@ def score_pending(mrms) -> list[dict]:
                 continue
             try:
                 rt = tw.cached_radar(mrms[target], "mrms")
-                r0 = tw.cached_radar(mrms[t0], "mrms") if t0 in mrms else None
+                if not tw.is_site_radar_valid(rt):
+                    # Partial MRMS slot (reflectivity missing) or radar outage: never score missing radar as 0 dBZ.
+                    if now > target + dt.timedelta(minutes=UNSCORED_GRACE_MIN):
+                        anomaly(
+                            "stale_mrms",
+                            "warning",
+                            {
+                                "problem": "target MRMS slot lacks valid reflectivity coverage (partial or outage)",
+                                "target_utc": iso(target),
+                                "refl_missing": bool(rt.get("refl_missing", False)),
+                                "site_refl_valid": float(rt["site_refl_valid"]) if "site_refl_valid" in rt else None,
+                                "minutes_past_target": round((now - target).total_seconds() / 60),
+                            },
+                            t0,
+                            h,
+                        )
+                    continue
+                r_issued = None
+                if issued_p["available"] and issued_p["slot"] is not None and issued_p["slot"] in mrms:
+                    cand_ri = tw.cached_radar(mrms[issued_p["slot"]], "mrms")
+                    if tw.is_site_radar_valid(cand_ri):
+                        r_issued = cand_ri
+                r_true_t0 = tw.cached_radar(mrms[t0], "mrms") if t0 in mrms else None
             except Exception as e:
                 anomaly("model_error", "error", {"stage": "scoring_load", "error": repr(e)}, t0, h)
                 continue
-            actual = float(rt["site_refl_max"])
-            persist = float(r0["site_refl_max"]) if r0 is not None else (fc.get("persistence") or {}).get("site_refl_max_t0")
-            srec = {"scored_utc": iso(now), "t0_utc": fc["t0_utc"], "horizon_min": h, "target_utc": iso(target),
-                    "model_version": (fc.get("model") or {}).get("model_version"), "forecast_reason": fc.get("reason"),
-                    "actual_site_refl_max": actual, "persistence_site_refl_max_t0": persist}
+
+            actual = max(0.0, float(rt["site_refl_max"]))
+            # Score primary skill strictly against persistence_as_issued (never substitute fresher mrms[t0] arriving later).
+            persist = issued_p["site_refl_max_t0"]
+            if persist is None and issued_p["available"] and r_issued is not None:
+                persist = max(0.0, float(r_issued["site_refl_max"]))
+            true_t0_refl = (
+                max(0.0, float(r_true_t0["site_refl_max"]))
+                if (r_true_t0 is not None and tw.is_site_radar_valid(r_true_t0))
+                else None
+            )
+
+            srec = {
+                "scored_utc": iso(now),
+                "t0_utc": fc["t0_utc"],
+                "horizon_min": h,
+                "target_utc": iso(target),
+                "model_version": (fc.get("model") or {}).get("model_version"),
+                "forecast_reason": fc.get("reason"),
+                "actual_site_refl_max": actual,
+                "persistence_site_refl_max_t0": persist,
+                "persistence_available_at_issue": issued_p["available"],
+                "persistence_slot_utc": iso(issued_p["slot"]),
+                "mrms_persistence_lag_min": issued_p["lag_min"],
+                "diagnostic_true_t0_site_refl_max": true_t0_refl,
+            }
             s1 = fc.get("stage1") or {}
             srec["stage1_refl"] = err_block(s1.get(f"y_refl_{h}"), actual, persist)
             s1p = fc.get("stage1_prob") or {}
@@ -557,9 +696,11 @@ def score_pending(mrms) -> list[dict]:
                         prob_blk[pk] = entry
                 if prob_blk:
                     srec["stage1_prob"] = prob_blk
-            if "site_prate_max" in rt:
-                pa = float(rt["site_prate_max"])
-                pp = float(r0["site_prate_max"]) if (r0 is not None and "site_prate_max" in r0) else (fc.get("persistence") or {}).get("site_prate_max_t0")
+            if "site_prate_max" in rt and math.isfinite(float(rt["site_prate_max"])):
+                pa = max(0.0, float(rt["site_prate_max"]))
+                pp = issued_p["site_prate_max_t0"]
+                if pp is None and issued_p["available"] and r_issued is not None and "site_prate_max" in r_issued and math.isfinite(float(r_issued["site_prate_max"])):
+                    pp = max(0.0, float(r_issued["site_prate_max"]))
                 srec["stage1_prate"] = err_block(s1.get(f"y_prate_{h}"), pa, pp)
                 srec["actual_site_prate_max"] = pa
                 srec["persistence_site_prate_max_t0"] = pp
@@ -575,16 +716,29 @@ def score_pending(mrms) -> list[dict]:
                     if pg is not None:
                         act_g = refl_for_compare(rt)
                         rs, cs = site_box_resized()
-                        pmax = float(np.nanmax(pg[rs, cs]))
-                        amax = float(np.nanmax(act_g[rs, cs]))
-                        ppersist = refl_for_compare(r0) if r0 is not None else None
-                        blk = err_block(pmax, amax, float(np.nanmax(ppersist[rs, cs])) if ppersist is not None else None)
-                        blk["actual_native_site_max"] = actual
-                        blk["full_grid"] = grid_err(pg, act_g)
-                        blk["full_grid_persistence"] = grid_err(ppersist, act_g) if ppersist is not None else None
-                        # site-box pixels only
-                        blk["site_box_grid"] = grid_err(pg[rs, cs], act_g[rs, cs])
-                        srec["stage2_refl"] = blk
+                        act_box = act_g[rs, cs]
+                        if np.isfinite(act_box).any():
+                            pmax = float(np.nanmax(pg[rs, cs]))
+                            amax = float(np.nanmax(act_box))
+                            ppersist = refl_for_compare(r_issued) if r_issued is not None else None
+                            if ppersist is not None and np.isfinite(ppersist[rs, cs]).any():
+                                pers_s2_site = float(np.nanmax(ppersist[rs, cs]))
+                            elif issued_p["available"]:
+                                pers_s2_site = issued_p["resized_site_max"]
+                            else:
+                                pers_s2_site = None
+                            blk = err_block(pmax, amax, pers_s2_site)
+                            blk["actual_native_site_max"] = actual
+                            if ppersist is not None:
+                                paired_act_g = np.where(np.isfinite(ppersist), act_g, np.nan)
+                                blk["full_grid"] = grid_err(pg, paired_act_g)
+                                blk["full_grid_persistence"] = grid_err(ppersist, paired_act_g)
+                            else:
+                                blk["full_grid"] = grid_err(pg, act_g)
+                                blk["full_grid_persistence"] = None
+                            # site-box pixels only
+                            blk["site_box_grid"] = grid_err(pg[rs, cs], act_box)
+                            srec["stage2_refl"] = blk
                 except Exception as e:
                     srec["stage2_error"] = repr(e)
             elif s2.get(ch):
@@ -601,6 +755,8 @@ def score_pending(mrms) -> list[dict]:
                 if pred is None:
                     continue
                 act_cmp = actual if name == "stage1" else srec["stage2_refl"].get("actual", actual)
+                if act_cmp is None or not math.isfinite(float(act_cmp)):
+                    continue
                 if abs(pred - act_cmp) > LARGE_ERR_DBZ:
                     anomaly("large_forecast_error", "warning", {"model": name, "pred": pred, "actual": act_cmp, "abs_err": abs(pred - act_cmp)}, t0, h)
                 if pred >= 35 and act_cmp < 10:
@@ -618,31 +774,82 @@ def fmt(v):
 
 
 # ------------------------------------------------------------------ rollup
-def _agg(rows, get_pred_err, get_pers_err):
-    pe = [get_pred_err(r) for r in rows]; pe = [x for x in pe if x is not None and math.isfinite(float(x))]
-    pp = [get_pers_err(r) for r in rows]; pp = [x for x in pp if x is not None and math.isfinite(float(x))]
-    out = {"n": len(pe)}
-    if pe:
-        out["mae"] = float(np.mean(pe)); out["rmse"] = float(np.sqrt(np.mean(np.square(pe))))
-    if pp:
-        out["persistence_n"] = len(pp); out["persistence_mae"] = float(np.mean(pp)); out["persistence_rmse"] = float(np.sqrt(np.square(pp).mean()))
-    if pe and pp and out.get("persistence_mae"):
-        out["mae_skill_vs_persistence"] = 1.0 - out["mae"] / out["persistence_mae"]
+def _agg(rows, get_pred_err, get_pers_err) -> dict:
+    """Aggregate errors with strictly paired model-vs-persistence skill on identical sample sets."""
+    pe_all: list[float] = []
+    pp_all: list[float] = []
+    paired_pe: list[float] = []
+    paired_pp: list[float] = []
+    for r in rows:
+        ve = get_pred_err(r)
+        vp = get_pers_err(r)
+        e_ok = ve is not None and math.isfinite(float(ve))
+        p_ok = vp is not None and math.isfinite(float(vp))
+        if e_ok:
+            pe_all.append(float(ve))
+        if p_ok:
+            pp_all.append(float(vp))
+        if e_ok and p_ok:
+            paired_pe.append(float(ve))
+            paired_pp.append(float(vp))
+
+    out: dict = {
+        "n": len(paired_pe),
+        "n_paired": len(paired_pe),
+        "model_n": len(pe_all),
+        "persistence_n": len(pp_all),
+    }
+    if paired_pe:
+        out["mae"] = float(np.mean(paired_pe))
+        out["rmse"] = float(np.sqrt(np.mean(np.square(paired_pe))))
+        out["persistence_mae"] = float(np.mean(paired_pp))
+        out["persistence_rmse"] = float(np.sqrt(np.mean(np.square(paired_pp))))
+        if out["persistence_mae"] > 0:
+            out["mae_skill_vs_persistence"] = 1.0 - out["mae"] / out["persistence_mae"]
+        if out["persistence_rmse"] > 0:
+            out["rmse_skill_vs_persistence"] = 1.0 - out["rmse"] / out["persistence_rmse"]
+    if pe_all:
+        out["unpaired_model_mae"] = float(np.mean(pe_all))
+        out["unpaired_model_rmse"] = float(np.sqrt(np.mean(np.square(pe_all))))
+        if not paired_pe:
+            out["mae"] = out["unpaired_model_mae"]
+            out["rmse"] = out["unpaired_model_rmse"]
     return out
 
 
 def _agg_prob(rows: list[dict], prob_key: str) -> dict:
-    recs = [(r.get("stage1_prob") or {}).get(prob_key) for r in rows]
-    recs = [x for x in recs if isinstance(x, dict) and x.get("brier") is not None and math.isfinite(float(x["brier"]))]
-    out: dict = {"n": len(recs)}
-    if not recs:
+    """Aggregate Brier score with strictly paired persistence and climatology baselines."""
+    all_recs = [(r.get("stage1_prob") or {}).get(prob_key) for r in rows]
+    model_recs = [
+        x for x in all_recs
+        if isinstance(x, dict) and x.get("brier") is not None and math.isfinite(float(x["brier"]))
+    ]
+    paired_recs = [
+        x for x in model_recs
+        if x.get("persist_brier") is not None and math.isfinite(float(x["persist_brier"]))
+    ]
+    out: dict = {
+        "n": len(paired_recs),
+        "n_paired": len(paired_recs),
+        "model_n": len(model_recs),
+    }
+    if not model_recs:
         return out
-    out["brier"] = float(np.mean([float(x["brier"]) for x in recs]))
-    out["mean_prob"] = float(np.mean([float(x["prob"]) for x in recs if x.get("prob") is not None]))
-    out["observed_freq"] = float(np.mean([1.0 if x.get("actual_exceeded") else 0.0 for x in recs]))
-    pb = [float(x["persist_brier"]) for x in recs if x.get("persist_brier") is not None and math.isfinite(float(x["persist_brier"]))]
-    if pb:
-        out["persistence_brier"] = float(np.mean(pb))
+    use_recs = paired_recs if paired_recs else model_recs
+    out["brier"] = float(np.mean([float(x["brier"]) for x in use_recs]))
+    probs = [float(x["prob"]) for x in use_recs if x.get("prob") is not None and math.isfinite(float(x["prob"]))]
+    if probs:
+        out["mean_prob"] = float(np.mean(probs))
+    obs = [1.0 if x.get("actual_exceeded") else 0.0 for x in use_recs]
+    p_bar = float(np.mean(obs))
+    out["observed_freq"] = p_bar
+    out["climatology_brier"] = float(p_bar * (1.0 - p_bar))
+    if paired_recs:
+        out["persistence_brier"] = float(np.mean([float(x["persist_brier"]) for x in paired_recs]))
+        if out["persistence_brier"] > 0:
+            out["brier_skill_vs_persistence"] = 1.0 - out["brier"] / out["persistence_brier"]
+    if len(model_recs) != len(paired_recs):
+        out["unpaired_model_brier"] = float(np.mean([float(x["brier"]) for x in model_recs]))
     return out
 
 
@@ -650,8 +857,8 @@ def _is_wet_score(r: dict) -> bool:
     act = r.get("actual_site_refl_max")
     pers = r.get("persistence_site_refl_max_t0")
     return bool(
-        (act is not None and float(act) >= tw.WET_DBZ_THRESHOLD)
-        or (pers is not None and float(pers) >= tw.WET_DBZ_THRESHOLD)
+        (act is not None and math.isfinite(float(act)) and float(act) >= tw.WET_DBZ_THRESHOLD)
+        or (pers is not None and math.isfinite(float(pers)) and float(pers) >= tw.WET_DBZ_THRESHOLD)
     )
 
 
@@ -688,6 +895,11 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
             rh_wet = [r for r in rh if _is_wet_score(r)]
             hm = horizon_metrics(rh, h)
             hm["wet_only"] = horizon_metrics(rh_wet, h)
+            hm["by_persistence_lag"] = {
+                "lag_0m": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") == 0], h),
+                "lag_10m": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") == 10], h),
+                "no_radar": horizon_metrics([r for r in rh if r.get("mrms_persistence_lag_min") is None], h),
+            }
             res[f"h{h}"] = hm
         return res
 
@@ -697,7 +909,24 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
         latest_forecast = max(forecasts, key=lambda f: f.get("t0_utc") or "")
     lf = None
     if latest_forecast:
-        lf = {k: latest_forecast.get(k) for k in ("t0_utc", "created_utc", "reason", "stage1", "stage1_prob", "stage1_absent_columns", "stage1_nan_columns", "model", "persistence")}
+        lf = {
+            k: latest_forecast.get(k)
+            for k in (
+                "t0_utc",
+                "created_utc",
+                "reason",
+                "stage1",
+                "stage1_prob",
+                "stage1_absent_columns",
+                "stage1_nan_columns",
+                "model",
+                "persistence",
+                "persistence_as_issued",
+                "mrms_t0_available",
+                "mrms_persistence_slot_utc",
+                "mrms_persistence_lag_min",
+            )
+        }
         s2 = latest_forecast.get("stage2") or {}
         lf["stage2"] = {k: s2.get(k) for k in ("refl_p30", "refl_p60", "prate_p30", "forward_s")}
     kinds = {}
@@ -719,7 +948,8 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
         "anomaly_counts_by_kind": kinds,
         "recent_anomalies": [{k: a.get(k) for k in ("timestamp_utc", "t0_utc", "horizon_min", "severity", "kind", "details")} for a in anomalies[-5:]][::-1],
         "notes": "stage2_full_grid_refl reports MAE ('_rmse' block reports RMSE) of the resized (232x368) reflectivity map vs MRMS; "
-                 "persistence = MRMS at t0. wet_only subsets cases where actual or persistence site reflectivity >= 20 dBZ.",
+                 "skill is computed strictly over paired finite model & persistence_as_issued samples (n_paired). "
+                 "wet_only subsets cases where actual or issued-persistence site reflectivity >= 20 dBZ.",
     }
     write_json_atomic(ROLLUP, out)
     return out
@@ -746,7 +976,16 @@ def main() -> int:
         root = tw.live_data_root()
     except SystemExit as e:
         anomaly("stale_mrms", "error", {"problem": "weather-ml share unreachable", "error": str(e)})
-        rollup("share_unreachable", None, {})
+        rollup("failed", None, {"status_reasons": ["share_unreachable"]})
+        if wm_notify is not None:
+            wm_notify.record_heartbeat("inference", status="failed", details={"reasons": ["share_unreachable"]})
+            wm_notify.send_alert(
+                component="inference",
+                severity="error",
+                title="Live inference failed: data root unreachable",
+                message=str(e),
+                details={"reasons": ["share_unreachable"]},
+            )
         return 1
     now = utcnow()
     goes, mrms, surf_files, local_files, days = index_live(root, now)
@@ -795,6 +1034,7 @@ def main() -> int:
         log(f"backfill candidates {len(cands)}; picked {[iso(s) for s in pick]}")
 
     made = []
+    forecast_exceptions = 0
     for t0, reason in targets:
         if iso(t0) in existing:
             log(f"t0 {iso(t0)} ({reason}) already forecast; skipping.")
@@ -802,6 +1042,7 @@ def main() -> int:
         try:
             rec = forecast_slot(t0, goes, mrms, surf, local, models, reason)
         except Exception as e:
+            forecast_exceptions += 1
             anomaly("model_error", "error", {"stage": "forecast", "error": repr(e), "traceback": traceback.format_exc()[-1500:]}, t0)
             rec = None
         if rec is not None:
@@ -815,13 +1056,56 @@ def main() -> int:
             log(f"forecast t0={iso(t0)} ({reason}): S1 refl +30={fmt(s1.get('y_refl_30'))} +60={fmt(s1.get('y_refl_60'))} dBZ, "
                 f"prate +30={fmt(s1.get('y_prate_30'))} +60={fmt(s1.get('y_prate_60'))}{p_info} | "
                 f"S2 site max +30={fmt((s2.get('refl_p30') or {}).get('site_max'))} +60={fmt((s2.get('refl_p60') or {}).get('site_max'))} dBZ | "
-                f"persistence t0 site={fmt((rec.get('persistence') or {}).get('site_refl_max_t0'))}")
+                f"persistence t0 site={fmt((rec.get('persistence_as_issued') or {}).get('site_refl_max_t0'))}")
 
     new_scores = score_pending(mrms)
     pruned = prune_preds()
     elapsed = round(time.time() - t_start, 2)
     latest_fc = next((m for m in made if m.get("reason") == "latest"), None)
-    r = rollup("ok", latest_fc, {
+
+    failed_reasons: list[str] = []
+    degraded_reasons: list[str] = []
+    if not models.s1 and models.s2 is None:
+        failed_reasons.append("no_models_loaded")
+    elif models.errors:
+        degraded_reasons.append("partial_model_load")
+    if latest_goes is None:
+        failed_reasons.append("no_live_goes")
+    if forecast_exceptions > 0 and not made:
+        failed_reasons.append("forecast_exception")
+    elif forecast_exceptions > 0:
+        degraded_reasons.append("partial_forecast_exception")
+    if made:
+        empty_fcs = [m for m in made if not m.get("stage1") and not (m.get("stage2") or {}).get("refl_p30")]
+        partial_fcs = [m for m in made if bool(m.get("stage1")) != bool((m.get("stage2") or {}).get("refl_p30"))]
+        if len(empty_fcs) == len(made):
+            failed_reasons.append("all_forecast_stages_failed")
+        elif empty_fcs or partial_fcs:
+            degraded_reasons.append("partial_stage_output")
+    health_anom_kinds = {
+        a.get("kind")
+        for a in _RUN_ANOMALIES
+        if a.get("kind") in ("stale_goes", "stale_mrms", "missing_goes_sequence", "feature_schema_mismatch", "model_error", "non_finite_output")
+    }
+    for hk in sorted(k for k in health_anom_kinds if k):
+        if hk not in degraded_reasons:
+            degraded_reasons.append(hk)
+
+    if failed_reasons:
+        run_status = "failed"
+        status_reasons = failed_reasons + [r for r in degraded_reasons if r not in failed_reasons]
+        exit_code = 1
+    elif degraded_reasons:
+        run_status = "degraded"
+        status_reasons = degraded_reasons
+        exit_code = 0
+    else:
+        run_status = "ok"
+        status_reasons = []
+        exit_code = 0
+
+    r = rollup(run_status, latest_fc, {
+        "status_reasons": status_reasons,
         "elapsed_s": elapsed,
         "device": "cpu",
         "latest_goes_slot_utc": iso(latest_goes),
@@ -832,9 +1116,31 @@ def main() -> int:
         "model": models.meta,
         "pred_grids_pruned": pruned,
     })
-    log(f"done in {elapsed}s: forecasts+{len(made)} scores+{len(new_scores)} anomalies+{len(_RUN_ANOMALIES)} | "
+    if wm_notify is not None:
+        wm_notify.record_heartbeat(
+            "inference",
+            status=run_status,
+            details={
+                "status_reasons": status_reasons,
+                "latest_goes_slot_utc": iso(latest_goes),
+                "latest_mrms_slot_utc": iso(latest_mrms),
+                "forecasts_added": len(made),
+                "scores_added": len(new_scores),
+                "model_version": models.meta.get("model_version"),
+            },
+        )
+        err_anoms = [a for a in _RUN_ANOMALIES if a.get("severity") == "error" and a.get("kind") != "missed_storm"]
+        if run_status == "failed" or err_anoms:
+            wm_notify.send_alert(
+                component="inference",
+                severity="error" if run_status == "failed" else "warning",
+                title=f"Live inference {run_status}: {', '.join(status_reasons) or 'error anomaly'}",
+                message=f"status={run_status} reasons={status_reasons} new_error_anomalies={[a.get('kind') for a in err_anoms]}",
+                details={"status": run_status, "status_reasons": status_reasons, "anomalies": err_anoms[:5]},
+            )
+    log(f"done ({run_status}) in {elapsed}s: forecasts+{len(made)} scores+{len(new_scores)} anomalies+{len(_RUN_ANOMALIES)} | "
         f"scored 24h={r['scores_last_24h']['scored']} all={r['scores_all_time']['scored']} | rollup -> {ROLLUP}")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
