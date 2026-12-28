@@ -1194,8 +1194,12 @@ def test_trainer() -> None:
             lags_seen = set(df_lag["_radar_lag_min"].dropna().astype(int).tolist())
             feat_cols_present = [c for c in df_lag.columns if not c.startswith(("y_", "_")) and c not in ("group", "kind", "radar_src", "t")]
             check(
-                "featurize lag simulation mixes lag-0 and lag-10 rows without changing 126-column schema",
-                lags_seen == {0, 10} and feat_cols_present == tw.STAGE1_FEATURE_COLUMNS and len(feat_cols_present) == 126,
+                "featurize lag simulation mixes lag-0 and lag-10 rows across canonical Wave 2a.2 schema without doy_sin/doy_cos",
+                lags_seen == {0, 10}
+                and feat_cols_present == tw.STAGE1_FEATURE_COLUMNS
+                and len(feat_cols_present) == 180
+                and "doy_sin" not in feat_cols_present
+                and "doy_cos" not in feat_cols_present,
                 f"lags={lags_seen} ncols={len(feat_cols_present)}",
             )
 
@@ -1940,8 +1944,9 @@ def test_trainer() -> None:
         )
         cur_part_doc = json.loads((ckpt_part / "current.json").read_text(encoding="utf-8"))
         check(
-            "promote_staged_run retries incomplete partial legacy_pre_promotion_backup and writes _backup_complete.json",
+            "promote_staged_run retries incomplete partial legacy_pre_promotion_backup, cleans stale files, and writes _backup_complete.json",
             (inc_bdir / "_backup_complete.json").is_file()
+            and not (inc_bdir / "stage1_lgbm" / "partial_only.txt").exists()
             and (inc_bdir / "stage2_unet" / "best.pt").read_bytes() == b"full-legacy-s2"
             and cur_part_doc.get("legacy_backup_dir") == "legacy_pre_promotion_backup",
             str(cur_part_doc),
@@ -2054,6 +2059,225 @@ def test_trainer() -> None:
             inf._EXISTING_ANOMALIES = orig_inf_exist_e
             inf.ANOMALIES = old_inf_anoms_path
             inf.PREDS = old_inf_preds_path
+
+        # 20. Wave 2a.2 (R3): Upstream radar boxes, concentric distance rings, motion/advection features,
+        #     advection_residual training/fallback cascade, and zero-downtime doy_sin/doy_cos retirement
+        # 20a. Canonical schema contract & intentional schema_hash bump
+        w2a2_hash = tw.stage1_schema_hash(tw.STAGE1_FEATURE_COLUMNS)
+        check(
+            "Wave 2a.2 Stage 1 canonical schema has 180 cols (121 direct), drops doy_sin/doy_cos, and bumps schema_hash",
+            len(tw.STAGE1_FEATURE_COLUMNS) == 180
+            and len(tw.STAGE1_DIRECT_FEATURE_COLUMNS) == 121
+            and "doy_sin" not in tw.STAGE1_FEATURE_COLUMNS
+            and "doy_cos" not in tw.STAGE1_FEATURE_COLUMNS
+            and all(not c.startswith("radar_") for c in tw.STAGE1_DIRECT_FEATURE_COLUMNS)
+            and w2a2_hash != "55ea800a13e24067",
+            f"ncols={len(tw.STAGE1_FEATURE_COLUMNS)} direct={len(tw.STAGE1_DIRECT_FEATURE_COLUMNS)} hash={w2a2_hash}",
+        )
+
+        # 20b. Upstream directional box stats, concentric distance rings, 30-min trends, and NaN coverage guard
+        box_slices_20, _ring_masks_20 = tw._radar_geometry_masks()
+        rs_w, cs_w, _nw = box_slices_20["west"]
+        rs_nw, cs_nw, _nnw = box_slices_20["northwest"]
+        w_cy = 0.5 * ((rs_w.start or 0) + (rs_w.stop or gh))
+        w_cx = 0.5 * ((cs_w.start or 0) + (cs_w.stop or gw))
+        west_prev_grid = _gauss_cell(w_cy, w_cx, amp=30.0, sigma=8.0)
+        west_now_grid = _gauss_cell(w_cy, w_cx, amp=52.0, sigma=8.0)
+        # Mask >80% of northwest box as uncovered NaN (simulating range-ring boundary)
+        west_now_grid[rs_nw, cs_nw] = np.nan
+        r_up_prev = {"refl": west_prev_grid.astype(np.float16), "site_refl_max": np.float32(0.0), "site_refl_valid": np.float32(1.0)}
+        r_up_now = {"refl": west_now_grid.astype(np.float16), "site_refl_max": np.float32(0.0), "site_refl_valid": np.float32(1.0)}
+        row_up = tw.build_feature_row(synth_frames, None, None, t_now, r_up_now, r_up_prev, radar_trend_span_min=30.0)
+        check(
+            "Wave 2a.2 upstream west box and concentric outer distance ring detect approaching storm while site is 0 dBZ and uncovered box emits NaN",
+            row_up["radar_site_max_t0"] == 0.0
+            and row_up["radar_site_frac20_t0"] == 0.0
+            and row_up["radar_west_max_t0"] > 48.0
+            and row_up["radar_west_frac20_t0"] > 0.05
+            and row_up["radar_west_frac35_t0"] > 0.02
+            and row_up["radar_west_max_trend30"] > 18.0
+            and row_up["radar_ring_110_175km_max_t0"] > 45.0
+            and row_up["radar_ring_0_25km_max_t0"] < 1.0
+            and math.isnan(row_up["radar_northwest_max_t0"]),
+            f"west_max={row_up['radar_west_max_t0']:.2f} trend={row_up['radar_west_max_trend30']:.2f} ring110={row_up['radar_ring_110_175km_max_t0']:.2f} nw={row_up['radar_northwest_max_t0']}",
+        )
+
+        # 20c. Motion vector & semi-Lagrangian advected site projection features under 10-min radar lag + train/serve parity
+        rs_s20, cs_s20 = tw.resized_site_box_slices()
+        s_cy = 0.5 * ((rs_s20.start or 0) + (rs_s20.stop or gh))
+        s_left = float(cs_s20.start or 0)
+        # Storm moving eastward at +0.75 px/min: at t0-10m sits 24 px west of site box (site = 0 dBZ); over 30+10=40m shifts +30 px into site box!
+        g_m_prev = _gauss_cell(s_cy, s_left - 31.5, amp=50.0, sigma=6.0)
+        g_m_now = _gauss_cell(s_cy, s_left - 24.0, amp=50.0, sigma=6.0)
+        r_m_prev = {
+            "refl": g_m_prev.astype(np.float16),
+            "prate": np.clip((g_m_prev - 15.0) * 0.4, 0.0, None).astype(np.float16),
+            "site_refl_max": np.float32(float(np.max(g_m_prev[rs_s20, cs_s20]))),
+            "site_prate_max": np.float32(float(np.max(np.clip((g_m_prev[rs_s20, cs_s20] - 15.0) * 0.4, 0.0, None)))),
+            "site_refl_valid": np.float32(1.0),
+        }
+        r_m_now = {
+            "refl": g_m_now.astype(np.float16),
+            "prate": np.clip((g_m_now - 15.0) * 0.4, 0.0, None).astype(np.float16),
+            "site_refl_max": np.float32(float(np.max(g_m_now[rs_s20, cs_s20]))),
+            "site_prate_max": np.float32(float(np.max(np.clip((g_m_now[rs_s20, cs_s20] - 15.0) * 0.4, 0.0, None)))),
+            "site_refl_valid": np.float32(1.0),
+        }
+        row_mot_tw = tw.build_feature_row(
+            synth_frames, None, None, t_now, r_m_now, r_m_prev, radar_trend_span_min=10.0, radar_lag_min=10
+        )
+        row_mot_inf = inf.build_stage1_row(
+            synth_frames, None, None, t_now, r_m_now, r_m_prev, radar_trend_span_min=10.0, radar_lag_min=10
+        )
+        check(
+            "Wave 2a.2 build_feature_row populates optical-flow velocity and advected site projections identically in train and live inference",
+            row_mot_tw["radar_lag_min"] == 10.0
+            and row_mot_tw["radar_site_max_t0"] < 3.0
+            and row_mot_tw["radar_motion_u_east_kmh"] > 40.0
+            and row_mot_tw["radar_motion_quality"] > 0.5
+            and row_mot_tw["radar_advect_site_refl_30"] > 35.0
+            and row_mot_tw["radar_advect_delta_refl_30"] > 32.0
+            and all(
+                (math.isnan(row_mot_tw[k]) and math.isnan(row_mot_inf[k])) or abs(row_mot_tw[k] - row_mot_inf[k]) < 1e-6
+                for k in tw.STAGE1_FEATURE_COLUMNS
+            ),
+            f"u_east={row_mot_tw['radar_motion_u_east_kmh']:.1f} adv30={row_mot_tw['radar_advect_site_refl_30']:.2f} delta30={row_mot_tw['radar_advect_delta_refl_30']:.2f}",
+        )
+
+        # 20d. advection_residual Stage 1 anchor & continuous fallback cascade (advection -> persistence -> direct no-radar)
+        try:
+            import lightgbm as lgb
+            import pandas as pd
+
+            rng_20 = np.random.default_rng(2026)
+            rows_20 = []
+            for k in range(36):
+                base_r = dict(row_empty)
+                adv_v = float(rng_20.uniform(0.0, 50.0))
+                pers_v = float(rng_20.uniform(0.0, 15.0))
+                base_r["radar_site_max_t0"] = pers_v
+                base_r["radar_advect_site_refl_30"] = adv_v
+                base_r["radar_advect_delta_refl_30"] = adv_v - pers_v
+                base_r["goes_c13_site_mean_t0"] = 280.0 - 0.8 * adv_v
+                base_r["y_refl_30"] = max(0.0, adv_v + 1.5)
+                rows_20.append(base_r)
+            df_tr20 = pd.DataFrame(rows_20)
+            anch_20 = tw._stage1_anchor_series(df_tr20, "y_refl_30", "advection_residual")
+            reg_20 = lgb.LGBMRegressor(n_estimators=25, learning_rate=0.08, num_leaves=7, min_child_samples=4, random_state=7, verbose=-1)
+            reg_20.fit(df_tr20[tw.STAGE1_FEATURE_COLUMNS], df_tr20["y_refl_30"].to_numpy() - anch_20)
+            dir_20 = lgb.LGBMRegressor(n_estimators=25, learning_rate=0.08, num_leaves=7, min_child_samples=4, random_state=7, verbose=-1)
+            dir_20.fit(df_tr20[tw.STAGE1_DIRECT_FEATURE_COLUMNS], df_tr20["y_refl_30"].to_numpy())
+            bundle_20 = {
+                "feat_cols": list(tw.STAGE1_FEATURE_COLUMNS),
+                "direct_feat_cols": list(tw.STAGE1_DIRECT_FEATURE_COLUMNS),
+                "schema_hash": w2a2_hash,
+                "target_mode": "advection_residual",
+                "prob_thresholds": {},
+                "prob_calibrators": {},
+                "models": {"y_refl_30": reg_20.booster_},
+                "direct_models": {"y_refl_30": dir_20.booster_},
+                "prob_models": {},
+            }
+            # Row 0: online approaching storm (persist=0, advect=46 -> prediction should track ~47.5 dBZ)
+            # Row 1: advection unavailable (advect=NaN, persist=26 -> falls back to persistence anchor)
+            # Row 2: radar completely offline (advect=NaN, persist=NaN -> falls back to satellite direct_models)
+            r_case0 = dict(row_empty); r_case0["radar_site_max_t0"] = 0.0; r_case0["radar_advect_site_refl_30"] = 46.0; r_case0["goes_c13_site_mean_t0"] = 240.0
+            r_case1 = dict(row_empty); r_case1["radar_site_max_t0"] = 26.0; r_case1["radar_advect_site_refl_30"] = np.nan; r_case1["goes_c13_site_mean_t0"] = 255.0
+            r_case2 = dict(row_empty); r_case2["radar_site_max_t0"] = np.nan; r_case2["radar_advect_site_refl_30"] = np.nan; r_case2["goes_c13_site_mean_t0"] = 245.0
+            p_cascade, _ = tw.predict_stage1_df(bundle_20, pd.DataFrame([r_case0, r_case1, r_case2]))
+            pc = p_cascade["y_refl_30"]
+            check(
+                "Wave 2a.2 advection_residual Stage 1 bundle anchors on advection and cascades cleanly to persistence and direct no-radar fallback",
+                len(pc) == 3
+                and bool(np.isfinite(pc).all())
+                and float(pc[0]) > 40.0
+                and 15.0 < float(pc[1]) < 40.0
+                and float(pc[2]) >= 0.0,
+                f"preds={pc.tolist()}",
+            )
+
+            # 20e. Zero-downtime pre-Wave-2a.2 (doy_sin/doy_cos) serving & incumbent evaluation + pre-marker legacy backup protection
+            legacy_126_cols = [c for c in tw.STAGE1_FEATURE_COLUMNS if c in ("hour_sin", "hour_cos") or not c.startswith("radar_")] + [
+                "doy_sin",
+                "doy_cos",
+                "radar_site_max_t0",
+                "radar_site_prate_max_t0",
+                "radar_site_refl_trend30",
+            ]
+            legacy_dir_cols = [c for c in legacy_126_cols if not c.startswith("radar_")]
+            df_leg_tr = df_tr20.assign(**tw.compute_legacy_doy_features(t_now))
+            leg_reg = lgb.LGBMRegressor(n_estimators=10, num_leaves=5, min_child_samples=4, random_state=3, verbose=-1)
+            leg_reg.fit(df_leg_tr[legacy_126_cols], df_leg_tr["y_refl_30"].to_numpy() - df_leg_tr["radar_site_max_t0"].to_numpy())
+            legacy_bundle = {
+                "feat_cols": legacy_126_cols,
+                "direct_feat_cols": legacy_dir_cols,
+                "schema_hash": tw.stage1_schema_hash(legacy_126_cols),
+                "target_mode": "residual",
+                "prob_thresholds": {},
+                "prob_calibrators": {},
+                "models": {"y_refl_30": leg_reg.booster_},
+                "direct_models": {},
+                "prob_models": {},
+            }
+            supplied_live_row = tw.supply_legacy_stage1_row(legacy_bundle, row_mot_tw, t_now)
+            untouched_new_row = tw.supply_legacy_stage1_row(bundle_20, row_mot_tw, t_now)
+            df_with_helper = pd.DataFrame([
+                {
+                    **row_mot_tw,
+                    "_legacy_doy_sin": tw.compute_legacy_doy_features(t_now)["doy_sin"],
+                    "_legacy_doy_cos": tw.compute_legacy_doy_features(t_now)["doy_cos"],
+                    "y_refl_30": 35.0,
+                }
+            ])
+            leg_preds_eval, _ = tw.predict_stage1_df(legacy_bundle, df_with_helper)
+            bogus_bundle = {**legacy_bundle, "feat_cols": [*legacy_126_cols[:-1], "truly_absent_bogus_col"], "schema_hash": None}
+            check(
+                "Wave 2a.2 retired doy_sin/doy_cos shim serves pre-Wave-2a.2 bundles with zero downtime while rejecting genuine schema drift",
+                tw.check_stage1_schema(legacy_bundle, supplied_live_row.keys()) == []
+                and "doy_sin" not in untouched_new_row
+                and "doy_sin" not in df_with_helper.columns
+                and bool(np.isfinite(leg_preds_eval["y_refl_30"]).all())
+                and "truly_absent_bogus_col" in tw.check_stage1_schema(
+                    bogus_bundle, tw.supply_legacy_stage1_row(bogus_bundle, row_mot_tw, t_now).keys()
+                ),
+            )
+        except ImportError:
+            skip("Wave 2a.2 LightGBM advection_residual & legacy doy compatibility tests", "lightgbm not installed")
+
+        # 20f. Pre-PR-#7 complete legacy_pre_promotion_backup (lacking _backup_complete.json) is preserved & backfilled without overwriting
+        ckpt_pre7 = tdir / "ckpts_pre7_complete_backup"
+        (ckpt_pre7 / "stage1_lgbm").mkdir(parents=True)
+        (ckpt_pre7 / "stage2_unet").mkdir(parents=True)
+        (ckpt_pre7 / "stage1_lgbm" / "feature_columns.json").write_text('["post_prom_col"]', encoding="utf-8")
+        (ckpt_pre7 / "stage1_lgbm" / "y_refl_30.txt").write_text("post-prom-s1-should-not-overwrite-orig", encoding="utf-8")
+        (ckpt_pre7 / "stage2_unet" / "best.pt").write_bytes(b"post-prom-s2-should-not-overwrite-orig")
+        pre7_bdir = ckpt_pre7 / "legacy_pre_promotion_backup"
+        (pre7_bdir / "stage1_lgbm").mkdir(parents=True)
+        (pre7_bdir / "stage2_unet").mkdir(parents=True)
+        (pre7_bdir / "stage1_lgbm" / "feature_columns.json").write_text('["orig_pre_step0_col"]', encoding="utf-8")
+        (pre7_bdir / "stage1_lgbm" / "y_refl_30.txt").write_text("orig-pre-step0-s1", encoding="utf-8")
+        (pre7_bdir / "stage2_unet" / "best.pt").write_bytes(b"orig-pre-step0-s2")
+        pre7_run = ckpt_pre7 / "runs" / "20260605_050000"
+        (pre7_run / "stage1_lgbm").mkdir(parents=True)
+        (pre7_run / "stage2_unet").mkdir(parents=True)
+        (pre7_run / "stage1_lgbm" / "y_refl_30.txt").write_text("cand-s1", encoding="utf-8")
+        (pre7_run / "stage2_unet" / "best.pt").write_bytes(b"cand-s2")
+        tw.promote_staged_run(
+            "20260605_050000",
+            pre7_run,
+            None,
+            split_info={"train_groups": ["g1"], "val_groups": ["g2"], "benchmark_groups": ["g3"]},
+            summary_obj={"run_id": "20260605_050000", "is_active_production": True},
+            ckpt_root=ckpt_pre7,
+        )
+        bf_doc = json.loads((pre7_bdir / "_backup_complete.json").read_text(encoding="utf-8"))
+        check(
+            "promote_staged_run preserves complete pre-marker legacy_pre_promotion_backup without overwriting original weights",
+            bf_doc.get("backfilled_marker") is True
+            and (pre7_bdir / "stage1_lgbm" / "y_refl_30.txt").read_text(encoding="utf-8") == "orig-pre-step0-s1"
+            and (pre7_bdir / "stage2_unet" / "best.pt").read_bytes() == b"orig-pre-step0-s2",
+            str(bf_doc),
+        )
 
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
@@ -2193,13 +2417,18 @@ def test_end_to_end_pipeline() -> None:
         )
         check("e2e current.json records split provenance", bool(ptr.get("train_groups")) and bool(ptr.get("benchmark_groups")), str(ptr))
         s1_promoted = work_dir / "checkpoints" / ptr["stage1_dir"]
-        check("e2e residual, direct, and exceedance models staged",
+        staged_fcols = json.loads((s1_promoted / "feature_columns.json").read_text(encoding="utf-8"))
+        smeta = json.loads((s1_promoted / "schema_meta.json").read_text(encoding="utf-8"))
+        check("e2e advection_residual, direct, and exceedance models staged",
               (s1_promoted / "y_refl_30.txt").is_file()
               and (s1_promoted / "direct_y_refl_30.txt").is_file()
               and (s1_promoted / "prob_refl20_30.txt").is_file()
               and (s1_promoted / "schema_meta.json").is_file()
-              and len(json.loads((s1_promoted / "feature_columns.json").read_text(encoding="utf-8"))) == 126)
-        smeta = json.loads((s1_promoted / "schema_meta.json").read_text(encoding="utf-8"))
+              and len(staged_fcols) == 180
+              and "doy_sin" not in staged_fcols
+              and "doy_cos" not in staged_fcols
+              and smeta.get("target_mode") == "advection_residual"
+              and "advection_stage1_refl_rmse" in (summ.get("promotion") or {}))
         check("e2e schema_meta stores JSON prob_calibrators", "prob_calibrators" in smeta, str(smeta.keys()))
 
         # Step C: live CPU inference + retrospective scoring (including 10-min lagged MRMS slot)

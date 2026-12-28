@@ -633,6 +633,15 @@ LOCAL_VAR_MAP = [
 ]
 LOCAL_TREND_RAW = ("temperatureOutdoor", "barometricPressureRelative")
 GOES_BOX_NAMES = ("site", "west", "southwest", "south", "northwest")
+RADAR_UPSTREAM_BOX_NAMES = ("west", "southwest", "south", "northwest")
+RADAR_RING_SPECS: tuple[tuple[str, float, float], ...] = (
+    ("ring_0_25km", 0.0, 25.0),
+    ("ring_25_60km", 25.0, 60.0),
+    ("ring_60_110km", 60.0, 110.0),
+    ("ring_110_175km", 110.0, 175.0),
+)
+MIN_REGION_REFL_VALID = 0.25
+LEGACY_COMPAT_STAGE1_COLUMNS = ("doy_sin", "doy_cos")
 
 
 def _build_canonical_stage1_columns() -> list[str]:
@@ -659,8 +668,54 @@ def _build_canonical_stage1_columns() -> list[str]:
         cols.append(f"local_{nm}")
         if c in LOCAL_TREND_RAW:
             cols.append(f"local_{nm}_trend1h")
-    cols.extend(["hour_sin", "hour_cos", "doy_sin", "doy_cos"])
-    cols.extend(["radar_site_max_t0", "radar_site_prate_max_t0", "radar_site_refl_trend30"])
+    # Wave 2a.2 (R3): drop doy_sin / doy_cos so trees cannot memorize per-event day-of-year offsets
+    cols.extend(["hour_sin", "hour_cos"])
+    # Site scalar & spatial coverage features
+    cols.extend([
+        "radar_site_max_t0",
+        "radar_site_prate_max_t0",
+        "radar_site_refl_trend30",
+        "radar_site_mean_t0",
+        "radar_site_frac20_t0",
+        "radar_site_frac35_t0",
+        "radar_site_frac20_trend30",
+    ])
+    # Directional upstream boxes (west, southwest, south, northwest)
+    for bname in RADAR_UPSTREAM_BOX_NAMES:
+        cols.extend([
+            f"radar_{bname}_max_t0",
+            f"radar_{bname}_mean_t0",
+            f"radar_{bname}_frac20_t0",
+            f"radar_{bname}_frac35_t0",
+            f"radar_{bname}_max_trend30",
+        ])
+    # Concentric distance rings around the site (0-25, 25-60, 60-110, 110-175 km)
+    for rname, _rin, _rout in RADAR_RING_SPECS:
+        cols.extend([
+            f"radar_{rname}_max_t0",
+            f"radar_{rname}_mean_t0",
+            f"radar_{rname}_frac20_t0",
+            f"radar_{rname}_frac35_t0",
+        ])
+    # Causal radar lag, estimated optical-flow motion vector, and semi-Lagrangian advected site projections
+    cols.extend([
+        "radar_lag_min",
+        "radar_motion_u_east_kmh",
+        "radar_motion_v_north_kmh",
+        "radar_motion_speed_kmh",
+        "radar_motion_quality",
+        "radar_motion_echo_frac",
+        "radar_advect_site_refl_30",
+        "radar_advect_site_refl_60",
+        "radar_advect_site_prate_30",
+        "radar_advect_site_prate_60",
+        "radar_advect_delta_refl_30",
+        "radar_advect_delta_refl_60",
+        "radar_advect_site_mean_30",
+        "radar_advect_site_mean_60",
+        "radar_advect_site_frac20_30",
+        "radar_advect_site_frac20_60",
+    ])
     return cols
 
 
@@ -670,6 +725,43 @@ STAGE1_DIRECT_FEATURE_COLUMNS = [c for c in STAGE1_FEATURE_COLUMNS if not c.star
 
 def stage1_schema_hash(cols: list[str]) -> str:
     return hashlib.sha256("\n".join(cols).encode("utf-8")).hexdigest()[:16]
+
+
+def compute_legacy_doy_features(t: dt.datetime) -> dict[str, float]:
+    """Deterministic retired doy_sin/doy_cos values for zero-downtime serving of pre-Wave-2a.2 bundles."""
+    doy = t.timetuple().tm_yday
+    return {
+        "doy_sin": math.sin(2 * math.pi * doy / 365.25),
+        "doy_cos": math.cos(2 * math.pi * doy / 365.25),
+    }
+
+
+def supply_legacy_stage1_row(bundle: dict | None, row: dict[str, float], t: dt.datetime) -> dict[str, float]:
+    """Supply retired doy_sin/doy_cos keys on a shallow copy ONLY when an older saved bundle expects them."""
+    if not bundle:
+        return row
+    needed = set(bundle.get("feat_cols") or ()) | set(bundle.get("direct_feat_cols") or ())
+    want_legacy = [k for k in LEGACY_COMPAT_STAGE1_COLUMNS if k in needed and k not in row]
+    if not want_legacy:
+        return row
+    out = dict(row)
+    doy_vals = compute_legacy_doy_features(t)
+    for k in want_legacy:
+        out[k] = doy_vals[k]
+    return out
+
+
+def prepare_df_for_stage1_bundle(bundle: dict | None, df):
+    """Attach retired doy_sin/doy_cos columns from _legacy_doy_* ONLY when evaluating a pre-Wave-2a.2 bundle."""
+    if not bundle or len(df) == 0:
+        return df
+    needed = set(bundle.get("feat_cols") or ()) | set(bundle.get("direct_feat_cols") or ())
+    assign_kw = {}
+    for k in LEGACY_COMPAT_STAGE1_COLUMNS:
+        helper = f"_legacy_{k}"
+        if k in needed and k not in df.columns and helper in df.columns:
+            assign_kw[k] = df[helper]
+    return df.assign(**assign_kw) if assign_kw else df
 
 
 def load_surface(files: list[Path]):
@@ -904,6 +996,102 @@ def select_persistence_radar(
     }
 
 
+_RADAR_GEOM_CACHE: tuple | None = None
+
+
+def _radar_geometry_masks() -> tuple[dict[str, tuple[slice, slice, int]], dict[str, tuple[np.ndarray, int]]]:
+    """Precompute upstream box slices and concentric distance-ring flat indices on (OUT_H, OUT_W)."""
+    global _RADAR_GEOM_CACHE
+    gkey = (
+        OUT_H,
+        OUT_W,
+        NLAT,
+        NLON,
+        round(float(LAT0), 5),
+        round(float(LON0), 5),
+        round(float(STEP), 5),
+        round(float(SITE_LAT), 5),
+        round(float(SITE_LON), 5),
+        round(float(BOX_KM), 3),
+    )
+    if _RADAR_GEOM_CACHE is not None and _RADAR_GEOM_CACHE[0] == gkey:
+        return _RADAR_GEOM_CACHE[1], _RADAR_GEOM_CACHE[2]
+
+    nat_i = (np.arange(OUT_H, dtype=np.float32) + 0.5) * (NLAT / float(OUT_H)) - 0.5
+    nat_j = (np.arange(OUT_W, dtype=np.float32) + 0.5) * (NLON / float(OUT_W)) - 0.5
+    lats_1d = float(LAT0) - float(STEP) * nat_i
+    lons_1d = float(LON0) + float(STEP) * nat_j
+    cos_lat = max(0.1, math.cos(math.radians(SITE_LAT)))
+    dlat = BOX_KM / 111.0
+    dlon = BOX_KM / (111.0 * cos_lat)
+    centers = {
+        "site": (SITE_LAT, SITE_LON),
+        "west": (SITE_LAT, SITE_LON - 1.5),
+        "southwest": (SITE_LAT - 1.0, SITE_LON - 1.2),
+        "south": (SITE_LAT - 1.3, SITE_LON),
+        "northwest": (SITE_LAT + 1.0, SITE_LON - 1.2),
+    }
+    box_slices: dict[str, tuple[slice, slice, int]] = {}
+    for bname, (la, lo) in centers.items():
+        ri = np.where(np.abs(lats_1d - la) <= dlat)[0]
+        cj = np.where(np.abs(lons_1d - lo) <= dlon)[0]
+        if ri.size and cj.size:
+            r0_i, r1_i = int(ri[0]), int(ri[-1]) + 1
+            c0_i, c1_i = int(cj[0]), int(cj[-1]) + 1
+            box_slices[bname] = (slice(r0_i, r1_i), slice(c0_i, c1_i), (r1_i - r0_i) * (c1_i - c0_i))
+        else:
+            box_slices[bname] = (slice(0, 0), slice(0, 0), 0)
+
+    dy_km = (lats_1d[:, None] - SITE_LAT) * 111.0
+    dx_km = (lons_1d[None, :] - SITE_LON) * (111.0 * cos_lat)
+    dist_km = np.hypot(dy_km, dx_km)
+    ring_masks: dict[str, tuple[np.ndarray, int]] = {}
+    for rname, r_in, r_out in RADAR_RING_SPECS:
+        idx = np.flatnonzero((dist_km >= float(r_in)) & (dist_km < float(r_out)))
+        ring_masks[rname] = (idx, int(idx.size))
+
+    _RADAR_GEOM_CACHE = (gkey, box_slices, ring_masks)
+    return box_slices, ring_masks
+
+
+def _region_refl_stats(vals_1d: np.ndarray, n_total: int) -> tuple[float, float, float, float]:
+    if n_total <= 0 or vals_1d.size == 0:
+        return (np.nan, np.nan, np.nan, np.nan)
+    fin = vals_1d[np.isfinite(vals_1d)]
+    if fin.size == 0 or (fin.size / float(n_total)) < MIN_REGION_REFL_VALID:
+        return (np.nan, np.nan, np.nan, np.nan)
+    return (
+        float(np.max(fin)),
+        float(np.mean(fin)),
+        float(np.mean(fin >= 20.0)),
+        float(np.mean(fin >= 35.0)),
+    )
+
+
+def _extract_radar_spatial_stats(
+    r: dict | None,
+    memo: dict[int, dict[str, tuple[float, float, float, float]]] | None = None,
+) -> dict[str, tuple[float, float, float, float]]:
+    if not is_site_radar_valid(r) or r is None or "refl" not in r:
+        return {}
+    if memo is not None and id(r) in memo:
+        return memo[id(r)]
+    arr = np.asarray(r["refl"], dtype=np.float32)
+    if arr.shape != (OUT_H, OUT_W):
+        return {}
+    clipped = np.where(np.isfinite(arr), np.clip(arr, 0.0, REFL_MAX_CLIP), np.nan)
+    flat = clipped.ravel()
+    box_slices, ring_masks = _radar_geometry_masks()
+    stats: dict[str, tuple[float, float, float, float]] = {}
+    for bname, (rs, cs, n_tot) in box_slices.items():
+        stats[bname] = _region_refl_stats(clipped[rs, cs].ravel(), n_tot)
+    for rname, (fidx, n_tot) in ring_masks.items():
+        stats[rname] = _region_refl_stats(flat[fidx] if n_tot > 0 else flat[:0], n_tot)
+    if memo is not None:
+        memo[id(r)] = stats
+    return stats
+
+
 def build_feature_row(
     frames: dict[int, np.ndarray],
     surf,
@@ -912,6 +1100,10 @@ def build_feature_row(
     r0: dict | None,
     r_prev30: dict | None = None,
     radar_trend_span_min: float = 30.0,
+    *,
+    radar_lag_min: int | float | None = None,
+    adv_forecast: dict | None = None,
+    spatial_memo: dict[int, dict[str, tuple[float, float, float, float]]] | None = None,
 ) -> dict[str, float]:
     """Single shared Stage 1 feature builder used identically by training and live inference."""
     row: dict[str, float] = {col: np.nan for col in STAGE1_FEATURE_COLUMNS}
@@ -920,9 +1112,7 @@ def build_feature_row(
     hour = t.hour + t.minute / 60.0
     row["hour_sin"] = math.sin(2 * math.pi * hour / 24.0)
     row["hour_cos"] = math.cos(2 * math.pi * hour / 24.0)
-    doy = t.timetuple().tm_yday
-    row["doy_sin"] = math.sin(2 * math.pi * doy / 365.25)
-    row["doy_cos"] = math.cos(2 * math.pi * doy / 365.25)
+
     r0_ok = is_site_radar_valid(r0)
     rp_ok = is_site_radar_valid(r_prev30)
     r0_refl = max(0.0, float(r0["site_refl_max"])) if (r0_ok and r0 is not None and "site_refl_max" in r0) else np.nan
@@ -933,11 +1123,96 @@ def build_feature_row(
     )
     row["radar_site_max_t0"] = r0_refl
     row["radar_site_prate_max_t0"] = r0_prate
-    if math.isfinite(r0_refl) and rp_ok and r_prev30 is not None and "site_refl_max" in r_prev30 and radar_trend_span_min > 0:
+    rate_scale = (30.0 / float(radar_trend_span_min)) if (radar_trend_span_min and radar_trend_span_min > 0) else np.nan
+    if math.isfinite(r0_refl) and rp_ok and r_prev30 is not None and "site_refl_max" in r_prev30 and math.isfinite(rate_scale):
         raw_delta = r0_refl - max(0.0, float(r_prev30["site_refl_max"]))
-        row["radar_site_refl_trend30"] = raw_delta * (30.0 / float(radar_trend_span_min))
+        row["radar_site_refl_trend30"] = raw_delta * rate_scale
     else:
         row["radar_site_refl_trend30"] = np.nan
+
+    if not r0_ok or r0 is None:
+        return row
+
+    lag_val = float(radar_lag_min) if (radar_lag_min is not None and math.isfinite(float(radar_lag_min))) else 0.0
+    row["radar_lag_min"] = lag_val
+
+    sp0 = _extract_radar_spatial_stats(r0, spatial_memo)
+    spp = _extract_radar_spatial_stats(r_prev30, spatial_memo) if rp_ok else {}
+    if "site" in sp0:
+        _smax, smean, sf20, sf35 = sp0["site"]
+        row["radar_site_mean_t0"] = smean
+        row["radar_site_frac20_t0"] = sf20
+        row["radar_site_frac35_t0"] = sf35
+        if "site" in spp and math.isfinite(sf20) and math.isfinite(spp["site"][2]) and math.isfinite(rate_scale):
+            row["radar_site_frac20_trend30"] = (sf20 - spp["site"][2]) * rate_scale
+
+    for bname in RADAR_UPSTREAM_BOX_NAMES:
+        if bname in sp0:
+            bmax, bmean, bf20, bf35 = sp0[bname]
+            row[f"radar_{bname}_max_t0"] = bmax
+            row[f"radar_{bname}_mean_t0"] = bmean
+            row[f"radar_{bname}_frac20_t0"] = bf20
+            row[f"radar_{bname}_frac35_t0"] = bf35
+            if bname in spp and math.isfinite(bmax) and math.isfinite(spp[bname][0]) and math.isfinite(rate_scale):
+                row[f"radar_{bname}_max_trend30"] = (bmax - spp[bname][0]) * rate_scale
+
+    for rname, _rin, _rout in RADAR_RING_SPECS:
+        if rname in sp0:
+            rmax, rmean, rf20, rf35 = sp0[rname]
+            row[f"radar_{rname}_max_t0"] = rmax
+            row[f"radar_{rname}_mean_t0"] = rmean
+            row[f"radar_{rname}_frac20_t0"] = rf20
+            row[f"radar_{rname}_frac35_t0"] = rf35
+
+    rs_box, cs_box = resized_site_box_slices()
+    adv_fc = adv_forecast
+    if adv_fc is None:
+        km_y, km_x = radar_km_per_pixel()
+        dt_mot = float(radar_trend_span_min) if (rp_ok and radar_trend_span_min and radar_trend_span_min > 0) else None
+        adv_fc = adv.forecast_advection_from_radar(
+            r0,
+            r_prev30 if rp_ok else None,
+            dt_motion_min=dt_mot,
+            lag_min=lag_val,
+            horizons=(30, 60),
+            site_box_slices=(rs_box, cs_box),
+            km_per_px_y=km_y,
+            km_per_px_x=km_x,
+            refl_max_clip=REFL_MAX_CLIP,
+        )
+
+    if isinstance(adv_fc, dict) and bool(adv_fc.get("available")):
+        mot = adv_fc.get("motion") or {}
+        for mcol, mkey in (
+            ("radar_motion_u_east_kmh", "u_east_kmh"),
+            ("radar_motion_v_north_kmh", "v_north_kmh"),
+            ("radar_motion_speed_kmh", "speed_kmh"),
+            ("radar_motion_quality", "quality"),
+            ("radar_motion_echo_frac", "echo_frac"),
+        ):
+            mv = mot.get(mkey)
+            if mv is not None and math.isfinite(float(mv)):
+                row[mcol] = float(mv)
+        adv_site = adv_fc.get("site") or {}
+        adv_grids = adv_fc.get("grids") or {}
+        for lead in (30, 60):
+            ar = adv_site.get(f"site_refl_max_{lead}")
+            ap = adv_site.get(f"site_prate_max_{lead}")
+            if ar is not None and math.isfinite(float(ar)):
+                arf = float(ar)
+                row[f"radar_advect_site_refl_{lead}"] = arf
+                if math.isfinite(r0_refl):
+                    row[f"radar_advect_delta_refl_{lead}"] = arf - r0_refl
+            if ap is not None and math.isfinite(float(ap)):
+                row[f"radar_advect_site_prate_{lead}"] = float(ap)
+            gkey = f"refl_p{lead}"
+            if gkey in adv_grids:
+                g_box = np.asarray(adv_grids[gkey], dtype=np.float32)[rs_box, cs_box]
+                g_fin = g_box[np.isfinite(g_box)]
+                if g_fin.size > 0:
+                    row[f"radar_advect_site_mean_{lead}"] = float(np.mean(g_fin))
+                    row[f"radar_advect_site_frac20_{lead}"] = float(np.mean(g_fin >= 20.0))
+
     return row
 
 
@@ -960,6 +1235,8 @@ def featurize_samples(
                 *STAGE1_FEATURE_COLUMNS,
                 "_persist_prate_t0",
                 "_radar_lag_min",
+                "_legacy_doy_sin",
+                "_legacy_doy_cos",
                 "_advect_refl_30",
                 "_advect_refl_60",
                 "_advect_prate_30",
@@ -978,6 +1255,7 @@ def featurize_samples(
 
     km_y, km_x = radar_km_per_pixel()
     rs_box, cs_box = resized_site_box_slices()
+    spatial_memo: dict[int, dict[str, tuple[float, float, float, float]]] = {}
     rows = []
     for s in lst:
         frames = {o: goes_arr[p] for o, p in s["goes"].items()}
@@ -989,17 +1267,6 @@ def featurize_samples(
             allow_lag10_fallback=not lag10_only,
             lag10_only=lag10_only,
         )
-        f = build_feature_row(
-            frames,
-            surf,
-            local,
-            s["t"],
-            sel["r0"],
-            sel["rm30"],
-            radar_trend_span_min=float(sel["trend_span_min"]),
-        )
-        f["_persist_prate_t0"] = f["radar_site_prate_max_t0"]
-        f["_radar_lag_min"] = float(sel["lag_min"]) if sel["lag_min"] is not None else np.nan
         r_adv_prev, _adv_off, adv_dt = adv.select_advection_prev_radar(
             lambda off, _s=s: _radar_of(_s, off),
             sel["r0_offset_min"],
@@ -1016,6 +1283,23 @@ def featurize_samples(
             km_per_px_x=km_x,
             refl_max_clip=REFL_MAX_CLIP,
         )
+        f = build_feature_row(
+            frames,
+            surf,
+            local,
+            s["t"],
+            sel["r0"],
+            sel["rm30"],
+            radar_trend_span_min=float(sel["trend_span_min"]),
+            radar_lag_min=sel["lag_min"],
+            adv_forecast=adv_fc,
+            spatial_memo=spatial_memo,
+        )
+        f["_persist_prate_t0"] = f["radar_site_prate_max_t0"]
+        f["_radar_lag_min"] = float(sel["lag_min"]) if sel["lag_min"] is not None else np.nan
+        legacy_doy = compute_legacy_doy_features(s["t"])
+        f["_legacy_doy_sin"] = legacy_doy["doy_sin"]
+        f["_legacy_doy_cos"] = legacy_doy["doy_cos"]
         adv_site = adv_fc.get("site") or {}
         for lead in (30, 60):
             ar = adv_site.get(f"site_refl_max_{lead}")
@@ -1117,28 +1401,40 @@ def _persist_series_for_target(df, tgt: str) -> np.ndarray:
 
 
 def _advect_series_for_target(df, tgt: str) -> np.ndarray:
-    col = f"_advect_{tgt[2:]}" if tgt.startswith("y_") else f"_advect_{tgt}"
-    if col in df.columns:
-        return df[col].to_numpy(dtype=float)
+    suffix = tgt[2:] if tgt.startswith("y_") else tgt
+    for col in (f"_advect_{suffix}", f"radar_advect_site_{suffix}"):
+        if col in df.columns:
+            return df[col].to_numpy(dtype=float)
     return np.full(len(df), np.nan)
+
+
+def _stage1_anchor_series(df, tgt: str, target_mode: str) -> np.ndarray:
+    """Resolve the Stage 1 residual anchor series ('advection_residual' falls back to persistence when advection is NaN)."""
+    p0 = _persist_series_for_target(df, tgt)
+    if target_mode == "advection_residual":
+        adv_s = _advect_series_for_target(df, tgt)
+        return np.where(np.isfinite(adv_s), adv_s, p0)
+    return p0
 
 
 def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Predict Stage 1 clipped targets (and calibrated exceedance probabilities) for a DataFrame of feature rows."""
-    absent = check_stage1_schema(bundle, df.columns)
+    df_prep = prepare_df_for_stage1_bundle(bundle, df)
+    absent = check_stage1_schema(bundle, df_prep.columns)
     if absent:
         raise ValueError(f"Stage 1 feature schema mismatch; absent columns: {absent}")
-    if len(df) == 0:
+    if len(df_prep) == 0:
         return {k: np.empty(0, dtype=float) for k in bundle["models"]}, {k: np.empty(0, dtype=float) for k in bundle["prob_models"]}
-    X = df.reindex(columns=bundle["feat_cols"]).astype(float)
-    Xd = df.reindex(columns=bundle["direct_feat_cols"]).astype(float) if bundle["direct_feat_cols"] else None
+    X = df_prep.reindex(columns=bundle["feat_cols"]).astype(float)
+    Xd = df_prep.reindex(columns=bundle["direct_feat_cols"]).astype(float) if bundle["direct_feat_cols"] else None
+    tmode = bundle.get("target_mode", "direct")
     preds: dict[str, np.ndarray] = {}
     for tgt, booster in bundle["models"].items():
         raw = np.asarray(booster.predict(X), dtype=float)
-        if bundle["target_mode"] == "residual":
-            p0 = _persist_series_for_target(df, tgt)
-            out = p0 + raw
-            miss = ~np.isfinite(p0)
+        if tmode in ("residual", "advection_residual"):
+            anchor = _stage1_anchor_series(df_prep, tgt, tmode)
+            out = anchor + raw
+            miss = ~np.isfinite(anchor)
             if miss.any():
                 if tgt in bundle["direct_models"] and Xd is not None:
                     out[miss] = np.asarray(bundle["direct_models"][tgt].predict(Xd.loc[miss]), dtype=float)
@@ -1934,6 +2230,16 @@ def _composite_s1_persistence_rmse(eval_dict: dict) -> float | None:
     return float(np.mean(vals)) if vals else None
 
 
+def _composite_s1_advection_rmse(eval_dict: dict) -> float | None:
+    vals = []
+    for tgt in ("y_refl_30", "y_refl_60"):
+        ab = ((eval_dict.get("targets", {}).get(tgt) or {}).get("advection_baseline")) or {}
+        v = ab.get("rmse")
+        if v is not None and math.isfinite(float(v)):
+            vals.append(float(v))
+    return float(np.mean(vals)) if vals else None
+
+
 STAGE2_BOOTSTRAP_MAX_RMSE = 12.0
 STAGE2_BOOTSTRAP_PERSIST_FACTOR = 1.35
 STAGE2_BOOTSTRAP_PERSIST_MARGIN = 4.5
@@ -1976,17 +2282,22 @@ def decide_promotion(
     cand_s1_eval = evaluate_stage1_split(cand_s1_bundle, eval_df) if len(eval_df) else {}
     cand_s1_rmse = _composite_s1_rmse(cand_s1_eval)
     persist_s1_rmse = _composite_s1_persistence_rmse(cand_s1_eval)
+    advect_s1_rmse = _composite_s1_advection_rmse(cand_s1_eval)
     cand_s2_rmse = (cand_s2_metrics.get("refl_p30") or {}).get("rmse")
     s2_pers_eval = stage2_persistence_baselines(eval_samples, _eval_radar_of) if eval_samples else {}
     persist_s2_rmse = (s2_pers_eval.get("persistence_baseline_refl_p30") or {}).get("rmse")
+    s2_adv_eval = stage2_advection_baselines(eval_samples, _eval_radar_of) if eval_samples else {}
+    advect_s2_rmse = (s2_adv_eval.get("advection_baseline_refl_p30") or {}).get("rmse")
 
     if force_promote:
         return {
             "promoted": True,
             "reason": "force_promote",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "advection_stage1_refl_rmse": advect_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -2000,8 +2311,10 @@ def decide_promotion(
             "promoted": False,
             "reason": "sanity_failed_missing_candidate_metrics",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "advection_stage1_refl_rmse": advect_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -2012,8 +2325,10 @@ def decide_promotion(
             "promoted": True,
             "reason": "initial_promotion_no_incumbent",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "advection_stage1_refl_rmse": advect_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -2022,8 +2337,10 @@ def decide_promotion(
             "promoted": False,
             "reason": "no_holdout_samples_require_force_promote",
             "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "advection_stage1_refl_rmse": advect_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         }
 
@@ -2045,11 +2362,14 @@ def decide_promotion(
     compat_notes = []
     try:
         inc_bundle = load_stage1_bundle(inc_s1_dir)
-        absent = check_stage1_schema(inc_bundle, eval_df.columns)
+        inc_eval_df = prepare_df_for_stage1_bundle(inc_bundle, eval_df)
+        absent = check_stage1_schema(inc_bundle, inc_eval_df.columns)
         if absent:
             compat_notes.append(f"incumbent_stage1_schema_incompatible:{len(absent)}")
         else:
-            inc_s1_eval = evaluate_stage1_split(inc_bundle, eval_df)
+            if inc_eval_df is not eval_df:
+                compat_notes.append("incumbent_stage1_evaluated_with_retired_doy_compat")
+            inc_s1_eval = evaluate_stage1_split(inc_bundle, inc_eval_df)
             inc_s1_rmse = _composite_s1_rmse(inc_s1_eval)
     except Exception as exc:
         compat_notes.append(f"incumbent_stage1_error:{type(exc).__name__}")
@@ -2107,9 +2427,11 @@ def decide_promotion(
             "incumbent_run_id": active_info.get("run_id"),
             "incumbent_stage1_refl_rmse": inc_s1_rmse,
             "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "advection_stage1_refl_rmse": advect_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
             "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
             "stage2_bootstrap_rmse_limit": round(float(s2_boot_limit), 4),
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
             "notes": [*compat_notes, f"incumbent_comparison_bypassed:{bootstrap_reason}"],
@@ -2124,9 +2446,11 @@ def decide_promotion(
             "incumbent_run_id": active_info.get("run_id"),
             "incumbent_stage1_refl_rmse": inc_s1_rmse,
             "persistence_stage1_refl_rmse": persist_s1_rmse,
+            "advection_stage1_refl_rmse": advect_s1_rmse,
             "candidate_stage1_refl_rmse": cand_s1_rmse,
             "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
             "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+            "advection_stage2_refl_p30_rmse": advect_s2_rmse,
             "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
             "notes": compat_notes,
         }
@@ -2145,9 +2469,11 @@ def decide_promotion(
         "incumbent_run_id": active_info.get("run_id"),
         "incumbent_stage1_refl_rmse": inc_s1_rmse,
         "persistence_stage1_refl_rmse": persist_s1_rmse,
+        "advection_stage1_refl_rmse": advect_s1_rmse,
         "candidate_stage1_refl_rmse": cand_s1_rmse,
         "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
         "persistence_stage2_refl_p30_rmse": persist_s2_rmse,
+        "advection_stage2_refl_p30_rmse": advect_s2_rmse,
         "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         "notes": compat_notes,
     }
@@ -2173,22 +2499,51 @@ def promote_staged_run(
     sp = split_info or {}
 
     # Preserve pre-current.json legacy weights on first bootstrap promotion so rollback never loses them.
-    # Require an explicit `_backup_complete.json` marker so an interrupted partial copy is retried cleanly.
+    # Require an explicit `_backup_complete.json` marker so an interrupted partial copy is retried cleanly,
+    # while preserving complete pre-PR-#7 backups by backfilling the marker rather than overwriting them.
     legacy_backup_rel: str | None = None
-    if prev_run_id is None and not ptr_path.is_file() and (
-        (s1_legacy.is_dir() and any(s1_legacy.iterdir())) or (s2_legacy / "best.pt").is_file()
-    ):
+    need_s1_b = s1_legacy.is_dir() and any(p.is_file() for p in s1_legacy.iterdir())
+    need_s2_b = (s2_legacy / "best.pt").is_file()
+    if prev_run_id is None and not ptr_path.is_file() and (need_s1_b or need_s2_b):
         backup_dir = base / "legacy_pre_promotion_backup"
         backup_marker = backup_dir / "_backup_complete.json"
+        has_pre_marker_complete = (
+            backup_dir.is_dir()
+            and ((not need_s1_b) or (
+                (backup_dir / "stage1_lgbm" / "feature_columns.json").is_file()
+                and any((backup_dir / "stage1_lgbm").glob("y_*.txt"))
+            ))
+            and ((not need_s2_b) or (backup_dir / "stage2_unet" / "best.pt").is_file())
+        )
         if backup_marker.is_file() and any(
             p.is_file() and p.name != "_backup_complete.json" for p in backup_dir.rglob("*")
         ):
+            legacy_backup_rel = backup_dir.name
+        elif has_pre_marker_complete:
+            try:
+                existing_files = sorted(
+                    p.relative_to(backup_dir).as_posix()
+                    for p in backup_dir.rglob("*")
+                    if p.is_file() and p.name != "_backup_complete.json"
+                )
+                atomic_write_json(
+                    backup_marker,
+                    {
+                        "completed_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                        "run_id": run_id,
+                        "backfilled_marker": True,
+                        "files": existing_files,
+                    },
+                )
+            except OSError:
+                pass
             legacy_backup_rel = backup_dir.name
         else:
             backup_errors: list[str] = []
             copied_files: list[str] = []
             try:
-                backup_marker.unlink(missing_ok=True)
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
                 for sub_name, leg_dir in (("stage1_lgbm", s1_legacy), ("stage2_unet", s2_legacy)):
                     if leg_dir.is_dir():
                         src_files = [lf for lf in leg_dir.iterdir() if lf.is_file()]
@@ -2429,11 +2784,12 @@ def main() -> int:
     direct_feat_cols = list(STAGE1_DIRECT_FEATURE_COLUMNS)
     schema_hash = stage1_schema_hash(feat_cols)
 
+    stage1_target_mode = "advection_residual"
     stage1: dict = {
         "features": len(feat_cols),
         "direct_features": len(direct_feat_cols),
         "schema_hash": schema_hash,
-        "target_mode": "residual",
+        "target_mode": stage1_target_mode,
         "train_radar_lag_simulation": {
             "lag10_prob": TRAIN_RADAR_LAG10_PROB,
             "lag0_rows": int((df_tr["_radar_lag_min"] == 0.0).sum()) if len(df_tr) else 0,
@@ -2448,32 +2804,42 @@ def main() -> int:
 
     lgb_reg_kw = dict(
         n_estimators=60 if smoke else 600,
-        learning_rate=0.05,
-        num_leaves=15 if smoke else 31,
-        min_child_samples=5 if smoke else 20,
+        learning_rate=0.05 if smoke else 0.04,
+        num_leaves=15 if smoke else 23,
+        min_child_samples=5 if smoke else 25,
         subsample=0.8,
         subsample_freq=1,
-        colsample_bytree=0.8,
+        colsample_bytree=0.75,
+        reg_alpha=0.0 if smoke else 0.1,
+        reg_lambda=0.0 if smoke else 1.0,
         random_state=args.seed,
         verbose=-1,
     )
 
     for tgt in STAGE1_TARGETS:
-        pers_col = "radar_site_max_t0" if "refl" in tgt else "radar_site_prate_max_t0"
-        tr_res = df_tr[np.isfinite(df_tr[tgt]) & np.isfinite(df_tr[pers_col])]
+        anchor_tr_all = _stage1_anchor_series(df_tr, tgt, stage1_target_mode)
+        ok_tr_res = np.isfinite(df_tr[tgt].to_numpy(dtype=float)) & np.isfinite(anchor_tr_all)
+        tr_res = df_tr.loc[ok_tr_res]
         tr_dir = df_tr[np.isfinite(df_tr[tgt])]
         if len(tr_res) < 10:
-            stage1["targets"][tgt] = {"skipped": f"only {len(tr_res)} paired t0->target training rows"}
+            stage1["targets"][tgt] = {"skipped": f"only {len(tr_res)} paired anchor->target training rows"}
             continue
 
-        # 1. Primary residual-over-persistence regressor: learns (y - persistence_t0)
-        y_tr_delta = tr_res[tgt] - tr_res[pers_col]
+        # 1. Primary residual-over-advection regressor: learns (y - advection_or_persistence_anchor)
+        y_tr_delta = tr_res[tgt].to_numpy(dtype=float) - anchor_tr_all[ok_tr_res]
         model = lgb.LGBMRegressor(**lgb_reg_kw)
-        va_res = df_va[np.isfinite(df_va[tgt]) & np.isfinite(df_va[pers_col])] if len(df_va) else df_va
+        if len(df_va):
+            anchor_va_all = _stage1_anchor_series(df_va, tgt, stage1_target_mode)
+            ok_va_res = np.isfinite(df_va[tgt].to_numpy(dtype=float)) & np.isfinite(anchor_va_all)
+            va_res = df_va.loc[ok_va_res]
+        else:
+            anchor_va_all = np.empty(0, dtype=float)
+            ok_va_res = np.zeros(0, dtype=bool)
+            va_res = df_va
         fit_kw = {}
         if len(va_res) >= 5 and not smoke:
             fit_kw = {
-                "eval_set": [(va_res[feat_cols], va_res[tgt] - va_res[pers_col])],
+                "eval_set": [(va_res[feat_cols], va_res[tgt].to_numpy(dtype=float) - anchor_va_all[ok_va_res])],
                 "callbacks": [lgb.early_stopping(50, verbose=False)],
             }
         model.fit(tr_res[feat_cols], y_tr_delta, **fit_kw)
@@ -2502,12 +2868,14 @@ def main() -> int:
     lgb_clf_kw = dict(
         objective="binary",
         n_estimators=60 if smoke else 400,
-        learning_rate=0.05,
-        num_leaves=15 if smoke else 31,
-        min_child_samples=5 if smoke else 20,
+        learning_rate=0.05 if smoke else 0.04,
+        num_leaves=15 if smoke else 23,
+        min_child_samples=5 if smoke else 25,
         subsample=0.8,
         subsample_freq=1,
-        colsample_bytree=0.8,
+        colsample_bytree=0.75,
+        reg_alpha=0.0 if smoke else 0.1,
+        reg_lambda=0.0 if smoke else 1.0,
         random_state=args.seed,
         verbose=-1,
     )
@@ -2559,9 +2927,9 @@ def main() -> int:
         }
 
     schema_meta = {
-        "schema_version": 2,
+        "schema_version": 3,
         "schema_hash": schema_hash,
-        "target_mode": "residual",
+        "target_mode": stage1_target_mode,
         "clip_min_zero": True,
         "refl_max_clip": REFL_MAX_CLIP,
         "feature_count": len(feat_cols),
