@@ -40,6 +40,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_weather as tw  # noqa: E402
+import advection as adv  # noqa: E402
 try:
     import notify as wm_notify  # noqa: E402
 except Exception:  # pragma: no cover - optional helper
@@ -238,10 +239,7 @@ def index_live(root: Path, now: dt.datetime):
 
 
 def site_box_resized():
-    li, lj = tw.site_box_indices()
-    r0 = int(math.floor(li.min() * tw.OUT_H / tw.NLAT)); r1 = int(math.ceil((li.max() + 1) * tw.OUT_H / tw.NLAT))
-    c0 = int(math.floor(lj.min() * tw.OUT_W / tw.NLON)); c1 = int(math.ceil((lj.max() + 1) * tw.OUT_W / tw.NLON))
-    return slice(max(r0, 0), min(r1, tw.OUT_H)), slice(max(c0, 0), min(c1, tw.OUT_W))
+    return tw.resized_site_box_slices()
 
 
 def grid_stats(a: np.ndarray) -> dict:
@@ -397,6 +395,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
     rec["mrms_persistence_lag_min"] = lag_min
     rec["mrms_trend_base_slot_utc"] = iso(rm30_slot)
     rec["mrms_trend_span_min"] = int(trend_span_min) if rm30_slot is not None else None
+    adv_grids: dict[str, np.ndarray] = {}
     if r0 is not None:
         r0_refl_val = max(0.0, float(r0["site_refl_max"]))
         r0_prate_raw = float(r0["site_prate_max"]) if "site_prate_max" in r0 else float("nan")
@@ -417,6 +416,36 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             "site_prate_max_t0": r0_prate_val,
             "resized": resized_stats,
         }
+        r_adv_prev, r_adv_prev_off, adv_dt = adv.select_advection_prev_radar(
+            _get_live_mrms, r0_off, tw.is_site_radar_valid
+        )
+        r_adv_prev_slot = (t0 + dt.timedelta(minutes=int(r_adv_prev_off))) if r_adv_prev_off is not None else None
+        km_y, km_x = tw.radar_km_per_pixel()
+        adv_fc = adv.forecast_advection_from_radar(
+            r0,
+            r_adv_prev,
+            dt_motion_min=adv_dt,
+            lag_min=lag_min or 0,
+            horizons=HORIZONS,
+            site_box_slices=site_box_resized(),
+            km_per_px_y=km_y,
+            km_per_px_x=km_x,
+            refl_max_clip=tw.REFL_MAX_CLIP,
+        )
+        adv_grids = dict(adv_fc.get("grids") or {})
+        rec["advection_as_issued"] = {
+            "available": True,
+            "slot_utc": iso(r0_slot),
+            "prev_slot_utc": iso(r_adv_prev_slot),
+            "lag_min": lag_min,
+            "motion": adv_fc.get("motion"),
+            "site": adv_fc.get("site"),
+            "resized": {
+                f"refl_p{h}": grid_stats(adv_grids[f"refl_p{h}"])
+                for h in HORIZONS
+                if f"refl_p{h}" in adv_grids
+            },
+        }
     else:
         rec["persistence_as_issued"] = {
             "available": False,
@@ -425,6 +454,15 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             "site_refl_max_t0": None,
             "site_refl_valid_t0": None,
             "site_prate_max_t0": None,
+            "resized": None,
+        }
+        rec["advection_as_issued"] = {
+            "available": False,
+            "slot_utc": None,
+            "prev_slot_utc": None,
+            "lag_min": None,
+            "motion": None,
+            "site": None,
             "resized": None,
         }
 
@@ -498,6 +536,11 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             PREDS.mkdir(parents=True, exist_ok=True)
             pred_path = PREDS / f"{t0:%Y%m%d_%H%M}.npz"
             tmp = pred_path.with_name(f".{pred_path.name}.tmp.{os.getpid()}")
+            extra_adv_npz = {
+                f"adv_{k}": v.astype(np.float16)
+                for k, v in adv_grids.items()
+                if isinstance(v, np.ndarray)
+            }
             with open(tmp, "wb") as fh:
                 np.savez_compressed(
                     fh,
@@ -506,6 +549,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
                     prate_p30=prate30.astype(np.float16),
                     t0_utc=iso(t0),
                     model_version=str(models.meta.get("model_version")),
+                    **extra_adv_npz,
                 )
             tw._os_replace_with_retry(tmp, pred_path)
             s2_out["pred_grid"] = str(pred_path)
@@ -556,7 +600,7 @@ def prune_preds() -> int:
 
 
 # ------------------------------------------------------------------ scoring
-def err_block(pred, actual, persist):
+def err_block(pred, actual, persist, advect=None):
     out = {}
     if pred is not None and actual is not None and math.isfinite(pred) and math.isfinite(actual):
         out.update({"pred": pred, "actual": actual, "abs_err": abs(pred - actual), "signed_err": pred - actual})
@@ -566,6 +610,10 @@ def err_block(pred, actual, persist):
     out["t0_actual"] = persist if (persist is not None and math.isfinite(persist)) else None
     out["persist_abs_err"] = abs(persist - actual) if pers_ok else None
     out["persist_signed_err"] = (persist - actual) if pers_ok else None
+    adv_ok = advect is not None and actual is not None and math.isfinite(advect) and math.isfinite(actual)
+    out["advect_pred"] = float(advect) if (advect is not None and math.isfinite(advect)) else None
+    out["advect_abs_err"] = abs(float(advect) - float(actual)) if adv_ok else None
+    out["advect_signed_err"] = (float(advect) - float(actual)) if adv_ok else None
     return out
 
 
@@ -609,6 +657,34 @@ def _resolve_issued_persistence(fc: dict) -> dict:
     }
 
 
+def _resolve_issued_advection(fc: dict) -> dict:
+    """Resolve the causal semi-Lagrangian advection forecast recorded when `fc` was issued."""
+    aai = fc.get("advection_as_issued")
+    if not isinstance(aai, dict) or not bool(aai.get("available")):
+        return {
+            "available": False,
+            "slot": None,
+            "prev_slot": None,
+            "lag_min": None,
+            "motion": None,
+            "site": {},
+            "resized": {},
+        }
+    raw_site = aai.get("site") if isinstance(aai.get("site"), dict) else {}
+    clean_site: dict[str, float | None] = {}
+    for k, v in raw_site.items():
+        clean_site[k] = float(v) if (v is not None and math.isfinite(float(v))) else None
+    return {
+        "available": True,
+        "slot": parse_iso(aai.get("slot_utc")),
+        "prev_slot": parse_iso(aai.get("prev_slot_utc")),
+        "lag_min": int(aai["lag_min"]) if aai.get("lag_min") is not None else None,
+        "motion": aai.get("motion") if isinstance(aai.get("motion"), dict) else None,
+        "site": clean_site,
+        "resized": aai.get("resized") if isinstance(aai.get("resized"), dict) else {},
+    }
+
+
 def score_pending(mrms) -> list[dict]:
     forecasts = read_jsonl(FORECASTS)
     scored = {(s.get("t0_utc"), s.get("horizon_min")) for s in read_jsonl(SCORES)}
@@ -619,6 +695,7 @@ def score_pending(mrms) -> list[dict]:
         if t0 is None:
             continue
         issued_p = _resolve_issued_persistence(fc)
+        issued_adv = _resolve_issued_advection(fc)
         for h in HORIZONS:
             if (fc["t0_utc"], h) in scored:
                 continue
@@ -658,10 +735,13 @@ def score_pending(mrms) -> list[dict]:
                 continue
 
             actual = max(0.0, float(rt["site_refl_max"]))
-            # Score primary skill strictly against persistence_as_issued (never substitute fresher mrms[t0] arriving later).
+            # Score primary skill strictly against persistence_as_issued & advection_as_issued
+            # (never substitute fresher mrms[t0] arriving after forecast issue time).
             persist = issued_p["site_refl_max_t0"]
             if persist is None and issued_p["available"] and r_issued is not None:
                 persist = max(0.0, float(r_issued["site_refl_max"]))
+            adv_refl = issued_adv["site"].get(f"site_refl_max_{h}") if issued_adv["available"] else None
+            adv_prate = issued_adv["site"].get(f"site_prate_max_{h}") if issued_adv["available"] else None
             true_t0_refl = (
                 max(0.0, float(r_true_t0["site_refl_max"]))
                 if (r_true_t0 is not None and tw.is_site_radar_valid(r_true_t0))
@@ -680,10 +760,13 @@ def score_pending(mrms) -> list[dict]:
                 "persistence_available_at_issue": issued_p["available"],
                 "persistence_slot_utc": iso(issued_p["slot"]),
                 "mrms_persistence_lag_min": issued_p["lag_min"],
+                "advection_site_refl_max": adv_refl,
+                "advection_available_at_issue": issued_adv["available"],
+                "advection_motion": issued_adv["motion"],
                 "diagnostic_true_t0_site_refl_max": true_t0_refl,
             }
             s1 = fc.get("stage1") or {}
-            srec["stage1_refl"] = err_block(s1.get(f"y_refl_{h}"), actual, persist)
+            srec["stage1_refl"] = err_block(s1.get(f"y_refl_{h}"), actual, persist, advect=adv_refl)
             s1p = fc.get("stage1_prob") or {}
             if s1p:
                 prob_blk = {}
@@ -693,11 +776,13 @@ def score_pending(mrms) -> list[dict]:
                     if pv is not None and math.isfinite(float(pv)):
                         y_bin = 1.0 if actual >= float(thr_i) else 0.0
                         p_bin = (1.0 if float(persist) >= float(thr_i) else 0.0) if (persist is not None and math.isfinite(float(persist))) else None
+                        a_bin = (1.0 if float(adv_refl) >= float(thr_i) else 0.0) if (adv_refl is not None and math.isfinite(float(adv_refl))) else None
                         entry = {
                             "prob": float(pv),
                             "actual_exceeded": bool(y_bin > 0.5),
                             "brier": (float(pv) - y_bin) ** 2,
                             "persist_brier": ((p_bin - y_bin) ** 2) if p_bin is not None else None,
+                            "advect_brier": ((a_bin - y_bin) ** 2) if a_bin is not None else None,
                         }
                         prob_blk[pk] = entry
                 if prob_blk:
@@ -707,18 +792,42 @@ def score_pending(mrms) -> list[dict]:
                 pp = issued_p["site_prate_max_t0"]
                 if pp is None and issued_p["available"] and r_issued is not None and "site_prate_max" in r_issued and math.isfinite(float(r_issued["site_prate_max"])):
                     pp = max(0.0, float(r_issued["site_prate_max"]))
-                srec["stage1_prate"] = err_block(s1.get(f"y_prate_{h}"), pa, pp)
+                srec["stage1_prate"] = err_block(s1.get(f"y_prate_{h}"), pa, pp, advect=adv_prate)
                 srec["actual_site_prate_max"] = pa
                 srec["persistence_site_prate_max_t0"] = pp
+                srec["advection_site_prate_max"] = adv_prate
 
             # Stage 2 maps (both horizons are produced; +30 is the primary one)
             s2 = fc.get("stage2") or {}
             grid_file = s2.get("pred_grid")
             ch = f"refl_p{h}"
+            adv_ch = f"adv_refl_p{h}"
             if grid_file and Path(grid_file).exists():
                 try:
                     with np.load(grid_file) as z:
                         pg = np.clip(z[ch].astype(np.float32), 0.0, tw.REFL_MAX_CLIP) if ch in z.files else None
+                        padv = np.clip(z[adv_ch].astype(np.float32), 0.0, tw.REFL_MAX_CLIP) if adv_ch in z.files else None
+                    if padv is None and issued_adv["available"] and r_issued is not None:
+                        r_prev_re = None
+                        dt_re = None
+                        if issued_adv["prev_slot"] is not None and issued_adv["prev_slot"] in mrms and issued_adv["slot"] is not None:
+                            cand_prev = tw.cached_radar(mrms[issued_adv["prev_slot"]], "mrms")
+                            if tw.is_site_radar_valid(cand_prev):
+                                r_prev_re = cand_prev
+                                dt_re = (issued_adv["slot"] - issued_adv["prev_slot"]).total_seconds() / 60.0
+                        km_y, km_x = tw.radar_km_per_pixel()
+                        re_adv = adv.forecast_advection_from_radar(
+                            r_issued,
+                            r_prev_re,
+                            dt_motion_min=dt_re,
+                            lag_min=issued_adv["lag_min"] or 0,
+                            horizons=(h,),
+                            site_box_slices=site_box_resized(),
+                            km_per_px_y=km_y,
+                            km_per_px_x=km_x,
+                            refl_max_clip=tw.REFL_MAX_CLIP,
+                        )
+                        padv = (re_adv.get("grids") or {}).get(ch)
                     if pg is not None:
                         act_g = refl_for_compare(rt)
                         rs, cs = site_box_resized()
@@ -733,22 +842,25 @@ def score_pending(mrms) -> list[dict]:
                                 pers_s2_site = issued_p["resized_site_max"]
                             else:
                                 pers_s2_site = None
-                            blk = err_block(pmax, amax, pers_s2_site)
-                            blk["actual_native_site_max"] = actual
-                            if ppersist is not None:
-                                paired_act_g = np.where(np.isfinite(ppersist), act_g, np.nan)
-                                blk["full_grid"] = grid_err(pg, paired_act_g)
-                                blk["full_grid_persistence"] = grid_err(ppersist, paired_act_g)
+                            if padv is not None and np.isfinite(padv[rs, cs]).any():
+                                adv_s2_site = float(np.nanmax(padv[rs, cs]))
+                            elif issued_adv["available"]:
+                                adv_s2_site = issued_adv["site"].get(f"resized_site_refl_max_{h}")
                             else:
-                                blk["full_grid"] = grid_err(pg, act_g)
-                                blk["full_grid_persistence"] = None
+                                adv_s2_site = None
+                            blk = err_block(pmax, amax, pers_s2_site, advect=adv_s2_site)
+                            blk["actual_native_site_max"] = actual
+                            eval_act_g = np.where(np.isfinite(ppersist), act_g, np.nan) if ppersist is not None else act_g
+                            blk["full_grid"] = grid_err(pg, eval_act_g)
+                            blk["full_grid_persistence"] = grid_err(ppersist, eval_act_g) if ppersist is not None else None
+                            blk["full_grid_advection"] = grid_err(padv, eval_act_g) if padv is not None else None
                             # site-box pixels only
                             blk["site_box_grid"] = grid_err(pg[rs, cs], act_box)
                             srec["stage2_refl"] = blk
                 except Exception as e:
                     srec["stage2_error"] = repr(e)
             elif s2.get(ch):
-                srec["stage2_refl"] = {"note": "predicted grid pruned; scalar only", **err_block(s2[ch].get("site_max"), None, persist)}
+                srec["stage2_refl"] = {"note": "predicted grid pruned; scalar only", **err_block(s2[ch].get("site_max"), None, persist, advect=adv_refl)}
             append_jsonl(SCORES, srec)
             scored.add((fc["t0_utc"], h))
             new_scores.append(srec)
@@ -780,24 +892,35 @@ def fmt(v):
 
 
 # ------------------------------------------------------------------ rollup
-def _agg(rows, get_pred_err, get_pers_err) -> dict:
-    """Aggregate errors with strictly paired model-vs-persistence skill on identical sample sets."""
+def _agg(rows, get_pred_err, get_pers_err, get_adv_err=None) -> dict:
+    """Aggregate errors with strictly paired model-vs-persistence and model-vs-advection skill."""
     pe_all: list[float] = []
     pp_all: list[float] = []
+    pa_all: list[float] = []
     paired_pe: list[float] = []
     paired_pp: list[float] = []
+    paired_ma: list[tuple[float, float]] = []
+    paired_ap: list[tuple[float, float]] = []
     for r in rows:
         ve = get_pred_err(r)
         vp = get_pers_err(r)
+        va = get_adv_err(r) if get_adv_err is not None else None
         e_ok = ve is not None and math.isfinite(float(ve))
         p_ok = vp is not None and math.isfinite(float(vp))
+        a_ok = va is not None and math.isfinite(float(va))
         if e_ok:
             pe_all.append(float(ve))
         if p_ok:
             pp_all.append(float(vp))
+        if a_ok:
+            pa_all.append(float(va))
         if e_ok and p_ok:
             paired_pe.append(float(ve))
             paired_pp.append(float(vp))
+        if e_ok and a_ok:
+            paired_ma.append((float(ve), float(va)))
+        if a_ok and p_ok:
+            paired_ap.append((float(va), float(vp)))
 
     out: dict = {
         "n": len(paired_pe),
@@ -814,6 +937,36 @@ def _agg(rows, get_pred_err, get_pers_err) -> dict:
             out["mae_skill_vs_persistence"] = 1.0 - out["mae"] / out["persistence_mae"]
         if out["persistence_rmse"] > 0:
             out["rmse_skill_vs_persistence"] = 1.0 - out["rmse"] / out["persistence_rmse"]
+    if get_adv_err is not None:
+        out["advection_n"] = len(pa_all)
+        out["n_paired_advection"] = len(paired_ma)
+        if paired_ma:
+            m_on_a = np.asarray([x[0] for x in paired_ma], dtype=float)
+            a_on_m = np.asarray([x[1] for x in paired_ma], dtype=float)
+            adv_mae = float(np.mean(a_on_m))
+            adv_rmse = float(np.sqrt(np.mean(np.square(a_on_m))))
+            mod_adv_mae = float(np.mean(m_on_a))
+            mod_adv_rmse = float(np.sqrt(np.mean(np.square(m_on_a))))
+            out["advection_mae"] = adv_mae
+            out["advection_rmse"] = adv_rmse
+            if len(paired_ma) != len(paired_pe):
+                out["model_mae_on_advection_paired"] = mod_adv_mae
+                out["model_rmse_on_advection_paired"] = mod_adv_rmse
+            if adv_mae > 0:
+                out["mae_skill_vs_advection"] = 1.0 - mod_adv_mae / adv_mae
+            if adv_rmse > 0:
+                out["rmse_skill_vs_advection"] = 1.0 - mod_adv_rmse / adv_rmse
+        if paired_ap:
+            a_on_p = np.asarray([x[0] for x in paired_ap], dtype=float)
+            p_on_a = np.asarray([x[1] for x in paired_ap], dtype=float)
+            ap_adv_mae = float(np.mean(a_on_p))
+            ap_pers_mae = float(np.mean(p_on_a))
+            ap_adv_rmse = float(np.sqrt(np.mean(np.square(a_on_p))))
+            ap_pers_rmse = float(np.sqrt(np.mean(np.square(p_on_a))))
+            if ap_pers_mae > 0:
+                out["advection_mae_skill_vs_persistence"] = 1.0 - ap_adv_mae / ap_pers_mae
+            if ap_pers_rmse > 0:
+                out["advection_rmse_skill_vs_persistence"] = 1.0 - ap_adv_rmse / ap_pers_rmse
     if pe_all:
         out["unpaired_model_mae"] = float(np.mean(pe_all))
         out["unpaired_model_rmse"] = float(np.sqrt(np.mean(np.square(pe_all))))
@@ -824,7 +977,7 @@ def _agg(rows, get_pred_err, get_pers_err) -> dict:
 
 
 def _agg_prob(rows: list[dict], prob_key: str) -> dict:
-    """Aggregate Brier score with strictly paired persistence and climatology baselines."""
+    """Aggregate Brier score with strictly paired persistence, advection, and climatology baselines."""
     all_recs = [(r.get("stage1_prob") or {}).get(prob_key) for r in rows]
     model_recs = [
         x for x in all_recs
@@ -833,6 +986,10 @@ def _agg_prob(rows: list[dict], prob_key: str) -> dict:
     paired_recs = [
         x for x in model_recs
         if x.get("persist_brier") is not None and math.isfinite(float(x["persist_brier"]))
+    ]
+    adv_paired_recs = [
+        x for x in model_recs
+        if x.get("advect_brier") is not None and math.isfinite(float(x["advect_brier"]))
     ]
     out: dict = {
         "n": len(paired_recs),
@@ -854,6 +1011,12 @@ def _agg_prob(rows: list[dict], prob_key: str) -> dict:
         out["persistence_brier"] = float(np.mean([float(x["persist_brier"]) for x in paired_recs]))
         if out["persistence_brier"] > 0:
             out["brier_skill_vs_persistence"] = 1.0 - out["brier"] / out["persistence_brier"]
+    if adv_paired_recs:
+        out["n_paired_advection"] = len(adv_paired_recs)
+        out["advection_brier"] = float(np.mean([float(x["advect_brier"]) for x in adv_paired_recs]))
+        m_adv_brier = float(np.mean([float(x["brier"]) for x in adv_paired_recs]))
+        if out["advection_brier"] > 0:
+            out["brier_skill_vs_advection"] = 1.0 - m_adv_brier / out["advection_brier"]
     if len(model_recs) != len(paired_recs):
         out["unpaired_model_brier"] = float(np.mean([float(x["brier"]) for x in model_recs]))
     return out
@@ -881,17 +1044,40 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
     def horizon_metrics(rh: list[dict], h: int) -> dict:
         return {
             "n": len(rh),
-            "stage1_site_refl": _agg(rh, lambda r: (r.get("stage1_refl") or {}).get("abs_err"), lambda r: (r.get("stage1_refl") or {}).get("persist_abs_err")),
-            "stage1_site_prate": _agg(rh, lambda r: (r.get("stage1_prate") or {}).get("abs_err"), lambda r: (r.get("stage1_prate") or {}).get("persist_abs_err")),
+            "stage1_site_refl": _agg(
+                rh,
+                lambda r: (r.get("stage1_refl") or {}).get("abs_err"),
+                lambda r: (r.get("stage1_refl") or {}).get("persist_abs_err"),
+                lambda r: (r.get("stage1_refl") or {}).get("advect_abs_err"),
+            ),
+            "stage1_site_prate": _agg(
+                rh,
+                lambda r: (r.get("stage1_prate") or {}).get("abs_err"),
+                lambda r: (r.get("stage1_prate") or {}).get("persist_abs_err"),
+                lambda r: (r.get("stage1_prate") or {}).get("advect_abs_err"),
+            ),
             "stage1_prob": {
                 f"prob_refl20_{h}": _agg_prob(rh, f"prob_refl20_{h}"),
                 f"prob_refl35_{h}": _agg_prob(rh, f"prob_refl35_{h}"),
             },
-            "stage2_site_refl": _agg(rh, lambda r: (r.get("stage2_refl") or {}).get("abs_err"), lambda r: (r.get("stage2_refl") or {}).get("persist_abs_err")),
-            "stage2_full_grid_refl": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("mae"),
-                                         lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("mae")),
-            "stage2_full_grid_refl_rmse": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("rmse"),
-                                              lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("rmse")),
+            "stage2_site_refl": _agg(
+                rh,
+                lambda r: (r.get("stage2_refl") or {}).get("abs_err"),
+                lambda r: (r.get("stage2_refl") or {}).get("persist_abs_err"),
+                lambda r: (r.get("stage2_refl") or {}).get("advect_abs_err"),
+            ),
+            "stage2_full_grid_refl": _agg(
+                rh,
+                lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("mae"),
+                lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("mae"),
+                lambda r: ((r.get("stage2_refl") or {}).get("full_grid_advection") or {}).get("mae"),
+            ),
+            "stage2_full_grid_refl_rmse": _agg(
+                rh,
+                lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("rmse"),
+                lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("rmse"),
+                lambda r: ((r.get("stage2_refl") or {}).get("full_grid_advection") or {}).get("rmse"),
+            ),
         }
 
     def block(rows):
@@ -928,6 +1114,7 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
                 "model",
                 "persistence",
                 "persistence_as_issued",
+                "advection_as_issued",
                 "mrms_t0_available",
                 "mrms_persistence_slot_utc",
                 "mrms_persistence_lag_min",
@@ -954,7 +1141,7 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
         "anomaly_counts_by_kind": kinds,
         "recent_anomalies": [{k: a.get(k) for k in ("timestamp_utc", "t0_utc", "horizon_min", "severity", "kind", "details")} for a in anomalies[-5:]][::-1],
         "notes": "stage2_full_grid_refl reports MAE ('_rmse' block reports RMSE) of the resized (232x368) reflectivity map vs MRMS; "
-                 "skill is computed strictly over paired finite model & persistence_as_issued samples (n_paired). "
+                 "skill is computed strictly over paired finite model & persistence_as_issued / advection_as_issued samples. "
                  "wet_only subsets cases where actual or issued-persistence site reflectivity >= 20 dBZ.",
     }
     write_json_atomic(ROLLUP, out)

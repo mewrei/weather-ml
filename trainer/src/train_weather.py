@@ -38,6 +38,7 @@ import numpy as np
 warnings.filterwarnings("ignore")
 
 import wm_config as cfg  # noqa: E402  (loads .env; must precede the constants below)
+import advection as adv  # noqa: E402
 
 ROOT = cfg.ROOT
 CACHE = ROOT / "cache"
@@ -604,6 +605,19 @@ def site_box_indices():
     return _SITE_IDX
 
 
+def resized_site_box_slices() -> tuple[slice, slice]:
+    li, lj = site_box_indices()
+    r0 = int(math.floor(li.min() * OUT_H / NLAT))
+    r1 = int(math.ceil((li.max() + 1) * OUT_H / NLAT))
+    c0 = int(math.floor(lj.min() * OUT_W / NLON))
+    c1 = int(math.ceil((lj.max() + 1) * OUT_W / NLON))
+    return slice(max(r0, 0), min(r1, OUT_H)), slice(max(c0, 0), min(c1, OUT_W))
+
+
+def radar_km_per_pixel() -> tuple[float, float]:
+    return adv.grid_km_per_pixel(OUT_H, OUT_W, cfg.LAT_MIN, cfg.LAT_MAX, cfg.LON_MIN, cfg.LON_MAX, SITE_LAT)
+
+
 # ---------------------------------------------------------------- surface & GOES features (shared train/serve)
 SURF_VARS = ["tmpf", "dwpf", "relh", "sknt", "gust", "alti", "vsby"]
 SURF_TREND_VARS = ["tmpf", "dwpf", "alti", "sknt"]
@@ -941,7 +955,19 @@ def featurize_samples(
     import pandas as pd
 
     if not lst:
-        return pd.DataFrame(columns=[*STAGE1_FEATURE_COLUMNS, "_persist_prate_t0", "_radar_lag_min", *STAGE1_TARGETS, "group"])
+        return pd.DataFrame(
+            columns=[
+                *STAGE1_FEATURE_COLUMNS,
+                "_persist_prate_t0",
+                "_radar_lag_min",
+                "_advect_refl_30",
+                "_advect_refl_60",
+                "_advect_prate_30",
+                "_advect_prate_60",
+                *STAGE1_TARGETS,
+                "group",
+            ]
+        )
 
     def _radar_of(s: dict, lead: int):
         p = s["radar"].get(lead)
@@ -950,6 +976,8 @@ def featurize_samples(
         r = radar_arr.get((p, s["radar_src"]))
         return r if is_site_radar_valid(r) else None
 
+    km_y, km_x = radar_km_per_pixel()
+    rs_box, cs_box = resized_site_box_slices()
     rows = []
     for s in lst:
         frames = {o: goes_arr[p] for o, p in s["goes"].items()}
@@ -972,7 +1000,28 @@ def featurize_samples(
         )
         f["_persist_prate_t0"] = f["radar_site_prate_max_t0"]
         f["_radar_lag_min"] = float(sel["lag_min"]) if sel["lag_min"] is not None else np.nan
+        r_adv_prev, _adv_off, adv_dt = adv.select_advection_prev_radar(
+            lambda off, _s=s: _radar_of(_s, off),
+            sel["r0_offset_min"],
+            is_site_radar_valid,
+        )
+        adv_fc = adv.forecast_advection_from_radar(
+            sel["r0"],
+            r_adv_prev,
+            dt_motion_min=adv_dt,
+            lag_min=sel["lag_min"],
+            horizons=(30, 60),
+            site_box_slices=(rs_box, cs_box),
+            km_per_px_y=km_y,
+            km_per_px_x=km_x,
+            refl_max_clip=REFL_MAX_CLIP,
+        )
+        adv_site = adv_fc.get("site") or {}
         for lead in (30, 60):
+            ar = adv_site.get(f"site_refl_max_{lead}")
+            ap = adv_site.get(f"site_prate_max_{lead}")
+            f[f"_advect_refl_{lead}"] = float(ar) if (ar is not None and math.isfinite(float(ar))) else np.nan
+            f[f"_advect_prate_{lead}"] = float(ap) if (ap is not None and math.isfinite(float(ap))) else np.nan
             r = _radar_of(s, lead)
             f[f"y_refl_{lead}"] = max(0.0, float(r["site_refl_max"])) if r is not None else np.nan
             f[f"y_prate_{lead}"] = (
@@ -1064,6 +1113,13 @@ def _persist_series_for_target(df, tgt: str) -> np.ndarray:
     for col in ("radar_site_prate_max_t0", "_persist_prate_t0"):
         if col in df.columns:
             return df[col].to_numpy(dtype=float)
+    return np.full(len(df), np.nan)
+
+
+def _advect_series_for_target(df, tgt: str) -> np.ndarray:
+    col = f"_advect_{tgt[2:]}" if tgt.startswith("y_") else f"_advect_{tgt}"
+    if col in df.columns:
+        return df[col].to_numpy(dtype=float)
     return np.full(len(df), np.nan)
 
 
@@ -1314,8 +1370,13 @@ def wet_mask(y: np.ndarray, persist: np.ndarray | None = None, thr: float = WET_
     return w
 
 
-def full_refl_eval(y: np.ndarray, pred: np.ndarray, persist: np.ndarray | None = None) -> dict:
-    """Overall + wet-only regression and CSI metrics with matching persistence baseline."""
+def full_refl_eval(
+    y: np.ndarray,
+    pred: np.ndarray,
+    persist: np.ndarray | None = None,
+    advect: np.ndarray | None = None,
+) -> dict:
+    """Overall + wet-only regression and CSI metrics with matching persistence and advection baselines."""
     res = reg_metrics(y, pred)
     res["csi35"] = csi(y, pred, 35.0)
     res["csi20"] = csi(y, pred, 20.0)
@@ -1339,6 +1400,18 @@ def full_refl_eval(y: np.ndarray, pred: np.ndarray, persist: np.ndarray | None =
         else:
             pb["wet_only"] = {"n": 0}
         res["persistence_baseline"] = pb
+    if advect is not None and np.isfinite(advect).any():
+        ab = reg_metrics(y, advect)
+        ab["csi35"] = csi(y, advect, 35.0)
+        ab["csi20"] = csi(y, advect, 20.0)
+        if wm.any() and np.isfinite(advect[wm]).any():
+            awo = reg_metrics(y[wm], advect[wm])
+            awo["csi35"] = csi(y[wm], advect[wm], 35.0)
+            awo["csi20"] = csi(y[wm], advect[wm], 20.0)
+            ab["wet_only"] = awo
+        else:
+            ab["wet_only"] = {"n": 0}
+        res["advection_baseline"] = ab
     return res
 
 
@@ -1347,6 +1420,7 @@ def prob_metrics(
     prob: np.ndarray,
     thr: float = 0.5,
     persist_bin: np.ndarray | None = None,
+    advect_bin: np.ndarray | None = None,
 ) -> dict:
     m = np.isfinite(y_true_bin) & np.isfinite(prob)
     if m.sum() == 0:
@@ -1380,6 +1454,11 @@ def prob_metrics(
         fin_p = np.isfinite(pm)
         if fin_p.any():
             res["persistence_brier"] = float(np.mean((pm[fin_p].astype(float) - yf[fin_p]) ** 2))
+    if advect_bin is not None:
+        am = advect_bin[m]
+        fin_a = np.isfinite(am)
+        if fin_a.any():
+            res["advection_brier"] = float(np.mean((am[fin_a].astype(float) - yf[fin_a]) ** 2))
     return res
 
 
@@ -1692,6 +1771,97 @@ def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dic
     return out
 
 
+def stage2_advection_baselines(samples_subset: list[dict], radar_of_fn) -> dict:
+    """Evaluate semi-Lagrangian radar advection on the exact same finite pixel domain and wet_only mask as persistence."""
+    out: dict = {}
+    if not samples_subset:
+        return out
+    km_y, km_x = radar_km_per_pixel()
+    rs, cs = resized_site_box_slices()
+    adv_cache: list[tuple[dict, dict | None, dict]] = []
+    motion_active = 0
+    for s in samples_subset:
+        r0 = radar_of_fn(s, 0)
+        if not is_site_radar_valid(r0) or r0 is None:
+            continue
+        r_prev, _prev_off, dt_m = adv.select_advection_prev_radar(
+            lambda off, _s=s: radar_of_fn(_s, off), 0, is_site_radar_valid
+        )
+        adv_fc = adv.forecast_advection_from_radar(
+            r0,
+            r_prev,
+            dt_motion_min=dt_m,
+            lag_min=0,
+            horizons=(30, 60),
+            site_box_slices=(rs, cs),
+            km_per_px_y=km_y,
+            km_per_px_x=km_x,
+            refl_max_clip=REFL_MAX_CLIP,
+        )
+        spd = (adv_fc.get("motion") or {}).get("speed_kmh")
+        if spd is not None and float(spd) > 0.0:
+            motion_active += 1
+        adv_cache.append((s, r0, adv_fc))
+
+    for lead, bkey in ((30, "advection_baseline_refl_p30"), (60, "advection_baseline_refl_p60")):
+        ys, p0s, advs = [], [], []
+        for s, r0, adv_fc in adv_cache:
+            rt = radar_of_fn(s, lead)
+            ag = (adv_fc.get("grids") or {}).get(f"refl_p{lead}")
+            if not is_site_radar_valid(rt) or rt is None or r0 is None or ag is None:
+                continue
+            at = rt["refl"].astype(np.float32)
+            a0 = r0["refl"].astype(np.float32)
+            ok = np.isfinite(at) & np.isfinite(a0) & np.isfinite(ag)
+            if not ok.any():
+                continue
+            ys.append(np.clip(at[ok], 0.0, REFL_MAX_CLIP))
+            p0s.append(np.clip(a0[ok], 0.0, REFL_MAX_CLIP))
+            advs.append(np.clip(ag[ok], 0.0, REFL_MAX_CLIP))
+        if ys:
+            yy, p0, pa = np.concatenate(ys), np.concatenate(p0s), np.concatenate(advs)
+            ab = reg_metrics(yy, pa)
+            ab["n_pixels"] = ab.pop("n", 0)
+            ab["motion_active_samples"] = motion_active
+            ab["csi35"] = csi(yy, pa, 35.0)
+            ab["csi20"] = csi(yy, pa, 20.0)
+            wm = wet_mask(yy, p0, WET_DBZ_THRESHOLD)
+            if wm.any():
+                awo = reg_metrics(yy[wm], pa[wm])
+                awo["n_pixels"] = awo.pop("n", 0)
+                awo["csi35"] = csi(yy[wm], pa[wm], 35.0)
+                awo["csi20"] = csi(yy[wm], pa[wm], 20.0)
+                ab["wet_only"] = awo
+            else:
+                ab["wet_only"] = {"n_pixels": 0}
+            out[bkey] = ab
+
+    ys_pr, advs_pr = [], []
+    for s, r0, adv_fc in adv_cache:
+        rt = radar_of_fn(s, 30)
+        ag_pr = (adv_fc.get("grids") or {}).get("prate_p30")
+        if (
+            not is_site_radar_valid(rt)
+            or rt is None
+            or r0 is None
+            or ag_pr is None
+            or "prate" not in rt
+            or "prate" not in r0
+        ):
+            continue
+        at = rt["prate"].astype(np.float32)
+        a0 = r0["prate"].astype(np.float32)
+        ok = np.isfinite(at) & np.isfinite(a0) & np.isfinite(ag_pr)
+        if ok.any():
+            ys_pr.append(np.clip(at[ok], 0.0, None))
+            advs_pr.append(np.clip(ag_pr[ok], 0.0, None))
+    if ys_pr:
+        pr_ab = reg_metrics(np.concatenate(ys_pr), np.concatenate(advs_pr))
+        pr_ab["n_pixels"] = pr_ab.pop("n", 0)
+        out["advection_baseline_prate_p30"] = pr_ab
+    return out
+
+
 # ---------------------------------------------------------------- promotion & safe pruning
 def evaluate_stage1_split(bundle: dict, df) -> dict:
     if len(df) == 0:
@@ -1707,12 +1877,16 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
         p = pred[mask]
         p0_all = _persist_series_for_target(df, tgt)
         p0 = p0_all[mask]
+        adv_all = _advect_series_for_target(df, tgt)
+        adv_p = adv_all[mask]
         if "refl" in tgt:
-            res = full_refl_eval(y, p, p0)
+            res = full_refl_eval(y, p, p0, advect=adv_p)
         else:
             res = reg_metrics(y, p)
             if np.isfinite(p0).any():
                 res["persistence_baseline"] = reg_metrics(y, p0)
+            if np.isfinite(adv_p).any():
+                res["advection_baseline"] = reg_metrics(y, adv_p)
         out["targets"][tgt] = res
     p0_refl_all = _persist_series_for_target(df, "y_refl_30")
     for pname, tgt, thr_dbz in STAGE1_PROB_SPECS:
@@ -1724,7 +1898,15 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
             continue
         pthr = float(bundle.get("prob_thresholds", {}).get(pname, 0.5))
         p0_bin = np.where(np.isfinite(p0_refl_all[ok]), (p0_refl_all[ok] >= thr_dbz).astype(float), np.nan)
-        out["exceedance"][pname] = prob_metrics((yv[ok] >= thr_dbz).astype(float), probs[pname][ok], thr=pthr, persist_bin=p0_bin)
+        adv_tgt = _advect_series_for_target(df, tgt)[ok]
+        adv_bin = np.where(np.isfinite(adv_tgt), (adv_tgt >= thr_dbz).astype(float), np.nan)
+        out["exceedance"][pname] = prob_metrics(
+            (yv[ok] >= thr_dbz).astype(float),
+            probs[pname][ok],
+            thr=pthr,
+            persist_bin=p0_bin,
+            advect_bin=adv_bin,
+        )
     return out
 
 
@@ -2534,8 +2716,10 @@ def main() -> int:
         "amp": "bfloat16" if use_amp else "off",
     }
     stage2.update(stage2_persistence_baselines(val_s, radar_of))
+    stage2.update(stage2_advection_baselines(val_s, radar_of))
     if bench_s:
         stage2["benchmark_persistence"] = stage2_persistence_baselines(bench_s, radar_of)
+        stage2["benchmark_advection"] = stage2_advection_baselines(bench_s, radar_of)
 
     if sample_imgs is not None:
         try:
