@@ -2040,11 +2040,12 @@ def test_trainer() -> None:
             fc_err_rec = inf.forecast_slot(t0_adv_err, goes_map_err, mrms_map_err, None, None, _DummyModels(), "realtime")
             adv_err_kinds = [a.get("kind") for a in inf._RUN_ANOMALIES]
             check(
-                "infer_live forecast_slot catches unexpected advection failure and sets advection_as_issued.available=False",
+                "infer_live forecast_slot catches unexpected advection failure, sets advection_as_issued.available=False, and marks run degraded",
                 fc_err_rec is not None
                 and (fc_err_rec.get("advection_as_issued") or {}).get("available") is False
                 and "synthetic optical flow explosion" in str((fc_err_rec.get("advection_as_issued") or {}).get("error"))
-                and "advection_baseline_error" in adv_err_kinds,
+                and "advection_baseline_error" in adv_err_kinds
+                and "advection_baseline_error" in inf.DEGRADED_ANOMALY_KINDS,
                 str(fc_err_rec.get("advection_as_issued") if fc_err_rec else None),
             )
         finally:

@@ -1183,6 +1183,16 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
     return out
 
 
+DEGRADED_ANOMALY_KINDS = (
+    "stale_goes",
+    "stale_mrms",
+    "missing_goes_sequence",
+    "feature_schema_mismatch",
+    "model_error",
+    "non_finite_output",
+    "advection_baseline_error",
+)
+
 ALERT_REPEAT_COOLDOWN_SEC = 6 * 3600
 
 
@@ -1396,7 +1406,7 @@ def main() -> int:
     health_anom_kinds = {
         a.get("kind")
         for a in _RUN_ANOMALIES
-        if a.get("kind") in ("stale_goes", "stale_mrms", "missing_goes_sequence", "feature_schema_mismatch", "model_error", "non_finite_output")
+        if a.get("kind") in DEGRADED_ANOMALY_KINDS
     }
     for hk in sorted(k for k in health_anom_kinds if k):
         if hk not in degraded_reasons:
