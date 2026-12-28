@@ -130,32 +130,52 @@ CSV and JSON Lines).
 
 - **Discovery.** Finds historical events (`historical/<event>`) and live days
   (`live/YYYY/MM/DD`) and indexes GOES and radar frames onto 10-minute slots.
-  Pre-MRMS events use the Level II grids produced by `grid_nexrad.py`.
+  Live surface data reads deduplicated `surface_asos_daily.csv` once across all
+  live days rather than re-reading per-10-minute snapshots. Pre-MRMS events use
+  the Level II grids produced by `grid_nexrad.py`.
 - **Samples.** A sample is a GOES sequence at t-30, t-20, t-10 and t0 paired
-  with radar at t0, t+30 and t+60.
-- **Split.** Holds out the latest ~20% of events/days (by start time) for
-  validation; falls back to a chronological 80/20 split with a one-hour gap.
-- **Stage 1: LightGBM.** One regressor per target: site-box maximum
-  reflectivity at +30/+60 min and site-box maximum precipitation rate at
-  +30/+60 min. Features: GOES band statistics over the site box and boxes to
-  the west, southwest, south and northwest; split-window / water-vapour band
-  differences; 30-minute cloud-top trends; ASOS surface values and trends; local
-  station readings and trends; hour and day-of-year encodings; and the radar
-  value at t0 (the persistence feature). Up to 600 trees, early stopping on
-  validation. Reports MAE, RMSE, CSI at 20 and 35 dBZ, and the persistence and
-  training-mean baselines.
+  with radar at t-30, t0, t+30 and t+60.
+- **Stratified split & fixed benchmark.** Separates data into three disjoint
+  splits: `train`, `val` (for early stopping and epoch selection, stratified to
+  include both historical storms and live days while keeping live days in
+  training), and a persisted `benchmark` (`checkpoints/benchmark_groups.json`,
+  or `WEATHER_ML_BENCHMARK_GROUPS`) holding out storm and quiet data that never
+  participates in training or model selection so day-to-day runs stay directly
+  comparable. Falls back to a chronological split with 1-hour gaps on tiny
+  datasets.
+- **Stage 1: LightGBM.** Residual-over-persistence regressors (`y - persist_t0`,
+  reconstructed and clipped to physical `>= 0` bounds at predict time) for
+  site-box maximum reflectivity and precipitation rate at +30/+60 min, paired
+  with satellite/surface-only direct fallback regressors (when `t0` radar is
+  unavailable) and binary exceedance classifiers for `P(>= 20 dBZ)` and
+  `P(>= 35 dBZ)` at +30/+60 min. Features: GOES band statistics over the
+  site box and boxes to the west, southwest, south and northwest; split-window /
+  water-vapour band differences; 30-minute cloud-top trends; ASOS surface values
+  and trends; local station readings and trends; hour and day-of-year encodings;
+  and `t0` radar persistence / 30-minute trend. Reports overall and wet-only
+  (`>= 20 dBZ`) MAE, RMSE, CSI at 20 and 35 dBZ, Brier scores, and the
+  persistence and training-mean baselines on both `val` and `benchmark`.
 - **Stage 2: PyTorch U-Net.** Input is the 4 GOES frames x 7 bands (28
   channels), resized to 232x368 and normalised with training-set statistics.
   A 4-level U-Net (base width 32, GroupNorm, SiLU) outputs three maps:
   reflectivity at +30, reflectivity at +60 and precipitation rate at +30.
   Loss is a masked, echo-weighted MSE on the reflectivity channels plus 0.5 x
-  masked L1 on log-scaled precipitation. AdamW, cosine schedule, bf16 autocast
-  on CUDA, 12 epochs by default, batch size 8. The checkpoint with the best
-  validation +30 min reflectivity RMSE is kept as `best.pt`. Also writes a
-  validation sample figure.
-- **Outputs.** `checkpoints/stage1_lgbm/`, `checkpoints/stage2_unet/`,
-  `checkpoints/runs/<run_id>/` (last 5 kept) and `checkpoints/latest_summary.json`.
-- `--smoke-test` runs a small subset with fewer trees and 2 epochs.
+  masked L1 on log-scaled precipitation. AdamW, cosine schedule, seeded RNGs,
+  bf16 autocast on CUDA, 12 epochs by default, batch size 8. The checkpoint with
+  the best validation +30 min reflectivity RMSE is kept as `best.pt`. Reports
+  overall and wet-only metrics plus persistence baselines on `val` and
+  `benchmark`, and writes a validation sample figure.
+- **Staged outputs & promotion gate.** Every run writes exclusively to
+  `checkpoints/runs/<run_id>/`. A candidate run is promoted atomically via
+  `checkpoints/current.json` (and mirrored into legacy `checkpoints/stage1_lgbm/`
+  and `checkpoints/stage2_unet/`) only if it is not a smoke test, outputs are
+  finite, and benchmark/validation error does not regress against the incumbent
+  production model evaluated on the exact same split (`--force-promote` overrides
+  for intentional migrations; `--no-promote` stages without promoting). Run
+  pruning always preserves the active and previous rollback checkpoints.
+- `--smoke-test` runs a small subset with fewer trees and 2 epochs, writing
+  `checkpoints/latest_smoke_summary.json` without touching `current.json` or
+  `latest_summary.json`.
 
 ### 3. NEXRAD gridding (`trainer/src/grid_nexrad.py`)
 
@@ -166,23 +186,33 @@ bins the column-maximum reflectivity onto the MRMS 0.01-degree grid (within
 ### 4. Live inference and scoring (`trainer/src/infer_live.py`)
 
 Runs on CPU (`CUDA_VISIBLE_DEVICES=""` before torch is imported) so it never
-competes with a local LLM on the GPU. Each run:
+competes with a local LLM on the GPU. Resolves the active promoted models from
+`checkpoints/current.json` (falling back to legacy checkpoint paths). Each run:
 
 1. **Forecast** the latest live GOES sequence with both stages, once per unique
-   t0 slot. Records go to `logs/inference_forecasts.jsonl`; Stage 2 grids are
-   cached in `cache/live_preds/` (kept 48 h).
-2. **Score** every forecast whose t+30 / t+60 MRMS frame now exists: model vs
-   actual vs persistence, for Stage 1 at the site, Stage 2 at the site and
-   Stage 2 over the full grid. Appended to `logs/inference_scores.jsonl`.
-3. **Anomalies** to `logs/inference_anomalies.jsonl` (deduplicated): stale GOES
-   or MRMS, missing GOES sequence, model errors, non-finite or out-of-range
+   t0 slot (using a 10-minute MRMS lag fallback when `t0` radar is slightly
+   behind GOES, or the direct Stage 1 fallback if radar is absent). Records go
+   to `logs/inference_forecasts.jsonl`; Stage 2 grids are cached in
+   `cache/live_preds/` (kept 48 h).
+2. **Schema guard** separates true schema bugs (`stage1_absent_columns`) from
+   normal empty sensor readings (`stage1_nan_columns`); if any expected Stage 1
+   column is absent, inference logs a `feature_schema_mismatch` error anomaly
+   and skips Stage 1 rather than emitting corrupt predictions.
+3. **Score** every forecast whose t+30 / t+60 MRMS frame now exists: model vs
+   actual vs persistence (plus Stage 1 exceedance Brier scores), for Stage 1 at
+   the site, Stage 2 at the site and Stage 2 over the full grid. Appended to
+   `logs/inference_scores.jsonl`.
+4. **Anomalies** to `logs/inference_anomalies.jsonl` (deduplicated per slot, or
+   bucketed hourly for run-level errors): stale GOES or MRMS, missing GOES
+   sequence, feature-schema mismatch, model errors, non-finite or out-of-range
    predictions, large forecast error (> 15 dBZ), severe false alarms and missed
    storms.
-4. **Rollup** to `logs/inference_latest_rollup.json` with 24-hour and all-time
-   aggregates, including MAE skill vs persistence.
+5. **Rollup** to `logs/inference_latest_rollup.json` with 24-hour and all-time
+   overall and wet-only (`>= 20 dBZ`) aggregates, including MAE skill vs
+   persistence.
 
-Feature extraction and the U-Net architecture are imported from
-`train_weather.py`, so inference cannot drift from training.
+Feature row construction, Stage 1 bundle prediction and the U-Net architecture
+are imported from `train_weather.py`, so inference cannot drift from training.
 
 ### 5. Scheduling and GPU handoff (`trainer/src/*.ps1`, `trainer/tasks/`)
 
@@ -209,6 +239,7 @@ Feature extraction and the U-Net architecture are imported from
 |-- docs/
 |   `-- acars-wx-logger.md       # ACARS/VDL2 weather logger design, schema, setup
 |-- scripts/
+|   |-- regression_test.py       # deterministic unit + synthetic end-to-end tests
 |   |-- test_acars_wx_logger.py  # synthetic tests for the ACARS/VDL2 weather logger
 |   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
@@ -225,7 +256,7 @@ Feature extraction and the U-Net architecture are imported from
     |-- .env.example
     |-- src/
     |   |-- wm_config.py         # loads .env; paths, site, domain, grid, radar site
-    |   |-- train_weather.py     # Stage 1 LightGBM + Stage 2 U-Net
+    |   |-- train_weather.py     # Stage 1 LightGBM + Stage 2 U-Net + promotion gate
     |   |-- infer_live.py        # hourly forecast, scoring, anomalies, rollup
     |   |-- grid_nexrad.py       # Level II -> MRMS grid
     |   |-- verify_env.py        # environment and sample-data check
@@ -249,8 +280,8 @@ fill them in:
   backfill containers).
 - `trainer/.env.example` -> `trainer/.env` (or `.env` at the repo root):
   working directory, data root and fallback, site coordinates and box size,
-  domain bounds, optional grid overrides, NEXRAD site, Python path, LM Studio
-  fallback model.
+  domain bounds, optional grid overrides, optional fixed benchmark group list,
+  NEXRAD site, Python path, LM Studio fallback model.
 
 `.env` files and `collector/events.json` are git-ignored. Never commit
 credentials, coordinates, local storm catalogs, internal addresses or hostnames.

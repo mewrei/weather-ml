@@ -5,11 +5,15 @@ Discovers historical events (<data root>/historical/<event>) and accumulated liv
 (<data root>/live/YYYY/MM/DD), aligns GOES-16/19 ABI 7-band frames with radar targets
 (MRMS, or gridded NEXRAD Level II for events that predate the MRMS archive) on 10-minute slots,
 then trains:
-  Stage 1: LightGBM baseline -> site-area max reflectivity at +30/+60 min
-           (+ max precip rate when MRMS has it).
+  Stage 1: LightGBM residual-over-persistence regressors (+ direct satellite/surface fallback
+           and binary 20/35 dBZ exceedance classifiers) -> site-area max reflectivity at
+           +30/+60 min (+ max precip rate when MRMS has it).
   Stage 2: compact mixed-precision (bf16) 2D U-Net -> +30/+60 min reflectivity
            and +30 min precip rate maps.
-Wrap-up writes checkpoints\latest_summary.json and prunes old runs/logs.
+
+Artifacts are staged inside checkpoints/runs/<run_id>/ and promoted atomically via
+checkpoints/current.json (plus legacy mirror slots) only when sanity checks and the
+incumbent benchmark comparison pass. --smoke-test never touches production checkpoints.
 """
 from __future__ import annotations
 
@@ -19,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import sys
@@ -39,6 +44,8 @@ CACHE = ROOT / "cache"
 NEXRAD_CACHE = CACHE / "nexrad_mrms"
 FRAME_CACHE = CACHE / "frames"
 CKPT = ROOT / "checkpoints"
+CURRENT_PTR = CKPT / "current.json"
+BENCHMARK_FILE = CKPT / "benchmark_groups.json"
 LOGS = ROOT / "logs"
 
 NLAT, NLON = cfg.NLAT, cfg.NLON
@@ -51,6 +58,20 @@ HIST_OFFSETS = (-30, -20, -10, 0)  # stacked input frames
 LEADS = (0, 30, 60)
 BANDS = ["CMI_C02", "CMI_C07", "CMI_C08", "CMI_C09", "CMI_C13", "CMI_C14", "CMI_C15"]
 
+OUT_CH = ["refl_p30", "refl_p60", "prate_p30"]
+REFL_SCALE = 70.0
+REFL_MAX_CLIP = 85.0
+PRATE_SCALE = 100.0
+WET_DBZ_THRESHOLD = 20.0
+
+STAGE1_TARGETS = ("y_refl_30", "y_refl_60", "y_prate_30", "y_prate_60")
+STAGE1_PROB_SPECS = (
+    ("prob_refl20_30", "y_refl_30", 20.0),
+    ("prob_refl35_30", "y_refl_30", 35.0),
+    ("prob_refl20_60", "y_refl_60", 20.0),
+    ("prob_refl35_60", "y_refl_60", 35.0),
+)
+
 GOES_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})")
 RADAR_RE = re.compile(r"^(\d{8})_(\d{4})\.npz$")
 
@@ -59,8 +80,106 @@ def log(msg: str) -> None:
     print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
+
+
+# ---------------------------------------------------------------- atomic IO & checkpoint pointers
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_write_json(path: Path, obj, **json_kw) -> None:
+    kw = {"indent": 2}
+    kw.update(json_kw)
+    atomic_write_text(path, json.dumps(obj, **kw))
+
+
+def atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def atomic_torch_save(obj, path: Path) -> None:
+    import torch
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def atomic_lgb_save(booster, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    booster.save_model(str(tmp))
+    os.replace(tmp, path)
+
+
+def _resolve_ckpt_rel(ckpt_root: Path, rel_or_abs: str | None) -> Path | None:
+    if not rel_or_abs:
+        return None
+    p = Path(rel_or_abs)
+    return p if p.is_absolute() else (ckpt_root / p)
+
+
+def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
+    """Resolve active Stage 1 directory and Stage 2 checkpoint via current.json (with legacy fallback)."""
+    base = ckpt_root or CKPT
+    ptr_file = base / "current.json"
+    if ptr_file.is_file():
+        try:
+            ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
+            s1 = _resolve_ckpt_rel(base, ptr.get("stage1_dir"))
+            s2 = _resolve_ckpt_rel(base, ptr.get("stage2_best"))
+            summ = _resolve_ckpt_rel(base, ptr.get("summary"))
+            if s1 is not None and s2 is not None and s1.is_dir() and s2.is_file():
+                return {
+                    "source": "current.json",
+                    "run_id": ptr.get("run_id"),
+                    "previous_run_id": ptr.get("previous_run_id"),
+                    "promoted_utc": ptr.get("promoted_utc"),
+                    "stage1_dir": s1,
+                    "stage2_best": s2,
+                    "summary_path": summ if (summ and summ.is_file()) else (base / "latest_summary.json"),
+                }
+        except Exception:
+            pass
+    s1_legacy = base / "stage1_lgbm"
+    s2_legacy = base / "stage2_unet" / "best.pt"
+    return {
+        "source": "legacy",
+        "run_id": None,
+        "previous_run_id": None,
+        "promoted_utc": None,
+        "stage1_dir": s1_legacy,
+        "stage2_best": s2_legacy,
+        "summary_path": base / "latest_summary.json",
+    }
+
+
 def data_root() -> Path:
-    root = cfg.find_data_root("historical")
+    root = cfg.find_data_root("historical") or cfg.find_data_root("live")
+    if root is None:
+        raise SystemExit(cfg.data_root_help())
+    return root
+
+
+def live_data_root() -> Path:
+    """Resolve data root for live inference: prefer live/, fall back to historical/."""
+    root = cfg.find_data_root("live") or cfg.find_data_root("historical")
     if root is None:
         raise SystemExit(cfg.data_root_help())
     return root
@@ -95,6 +214,17 @@ class Group:
         self.radar: dict[dt.datetime, Path] = {}
 
 
+def live_day_surface_files(day: Path) -> list[Path]:
+    """Prefer deduplicated surface_asos_daily.csv over reading 144 per-10-min snapshots."""
+    daily = day / "surface_asos_daily.csv"
+    try:
+        if daily.is_file() and daily.stat().st_size > 0:
+            return [daily]
+    except OSError:
+        pass
+    return sorted(day.glob("*asos*.csv"))
+
+
 def discover(root: Path) -> list[Group]:
     groups: list[Group] = []
     hist = root / "historical"
@@ -111,23 +241,25 @@ def discover(root: Path) -> list[Group]:
             surf = sorted(ev.glob("*asos*.csv"))
             groups.append(Group(ev.name, "historical", goes, radar_dir, src, surf, []))
     live = root / "live"
+    live_surf: list[Path] = []
+    live_local: list[Path] = []
     if live.is_dir():
         for day in sorted(live.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]")):
             if not day.is_dir():
                 continue
             goes = day / "goes"
             radar_dir = day / "mrms" if (day / "mrms").is_dir() else None
-            surf = sorted(day.glob("*asos*.csv"))
+            surf = live_day_surface_files(day)
             # local station jsonl may live in this UTC day or the neighbouring ones
             local = sorted(day.glob("local_station*.jsonl"))
+            live_surf.extend(surf)
+            live_local.extend(local)
             name = "live_" + "-".join(day.parts[-3:])
             if not goes.is_dir() and radar_dir is None:
                 # surface-only folder (e.g. a UTC day whose GOES landed elsewhere): keep its surface data for neighbours
                 continue
             groups.append(Group(name, "live", goes, radar_dir, "mrms" if radar_dir else "none", surf, local))
-    # live surface files: share across all live groups (files are small)
-    live_surf = sorted(live.rglob("*asos*.csv")) if live.is_dir() else []
-    live_local = sorted(live.rglob("local_station*.jsonl")) if live.is_dir() else []
+    # live surface files: share deduplicated daily list across all live groups (loaded once in main())
     for g in groups:
         if g.kind == "live":
             g.surface_files = live_surf
@@ -228,7 +360,7 @@ def cached_goes(path: Path) -> np.ndarray:
 
 def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
     tag = cache_path_tag(path)
-    key = FRAME_CACHE / "radar" / f"v3_{_RADAR_CFG_HASH}_{_safe_cache_component(src)}_{tag}_{_safe_cache_component(path.stem)}.npz"
+    key = FRAME_CACHE / "radar" / f"v4_{_RADAR_CFG_HASH}_{_safe_cache_component(src)}_{tag}_{_safe_cache_component(path.stem)}.npz"
     if key.exists():
         try:
             with np.load(key) as z:
@@ -255,15 +387,18 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
         out["prate"] = np.clip(p, 0, None).astype(np.float16)
     if mesh is not None:
         out["mesh_max"] = np.float32(np.nanmax(mesh)) if np.isfinite(mesh).any() else np.float32(np.nan)
-    # Site box scalars on the native MRMS grid
+    # Site box scalars on the native MRMS grid.
+    # Clamp sub-zero clear-air returns (e.g. -8 dBZ) to 0.0 dBZ so clear-air clutter and all-NaN
+    # clear air share the exact same 0.0 dBZ floor used by Stage 2.
     li, lj = site_box_indices()
     box = refl[np.ix_(li, lj)]
-    # MRMS/NEXRAD NaN inside the site box means "no echo" (both products cover the site), so an all-NaN box is 0 dBZ.
-    out["site_refl_max"] = np.float32(np.nanmax(box)) if np.isfinite(box).any() else np.float32(0.0)
+    raw_site_max = float(np.nanmax(box)) if np.isfinite(box).any() else 0.0
+    out["site_refl_max"] = np.float32(max(0.0, raw_site_max))
     out["site_refl_valid"] = np.float32(np.isfinite(box).mean())
     if pr is not None:
         pb = pr[np.ix_(li, lj)]
-        out["site_prate_max"] = np.float32(np.nanmax(pb)) if np.isfinite(pb).any() else np.float32(0.0)
+        raw_pr_max = float(np.nanmax(pb)) if np.isfinite(pb).any() else 0.0
+        out["site_prate_max"] = np.float32(max(0.0, raw_pr_max))
     key.parent.mkdir(parents=True, exist_ok=True)
     tmp = key.with_name(key.name + f".tmp{os.getpid()}.npz")
     with open(tmp, "wb") as fh:
@@ -288,14 +423,68 @@ def site_box_indices():
     return _SITE_IDX
 
 
-# ---------------------------------------------------------------- surface
+# ---------------------------------------------------------------- surface & GOES features (shared train/serve)
 SURF_VARS = ["tmpf", "dwpf", "relh", "sknt", "gust", "alti", "vsby"]
+SURF_TREND_VARS = ["tmpf", "dwpf", "alti", "sknt"]
+LOCAL_VAR_MAP = [
+    ("temperatureOutdoor", "temp"),
+    ("dewpoint", "dew"),
+    ("humidityOutdoor", "rh"),
+    ("barometricPressureRelative", "pres"),
+    ("windSpeed", "wind"),
+    ("windGust", "gust"),
+    ("rainHourly", "rain1h"),
+    ("solarRadiation", "solar"),
+]
+LOCAL_TREND_RAW = ("temperatureOutdoor", "barometricPressureRelative")
+GOES_BOX_NAMES = ("site", "west", "southwest", "south", "northwest")
+
+
+def _build_canonical_stage1_columns() -> list[str]:
+    cols: list[str] = []
+    for off in HIST_OFFSETS:
+        tag = f"m{-off}" if off < 0 else "0"
+        for bname, _bi in (("c13", 4), ("c08", 2), ("c02", 0), ("c15", 6)):
+            for box_name in GOES_BOX_NAMES:
+                if bname in ("c02", "c15") and box_name != "site":
+                    continue
+                cols.append(f"goes_{bname}_{box_name}_mean_t{tag}")
+                if bname == "c13":
+                    cols.append(f"goes_c13_{box_name}_min_t{tag}")
+                    cols.append(f"goes_c13_{box_name}_p10_t{tag}")
+        cols.append(f"goes_c13_minus_c15_site_t{tag}")
+        cols.append(f"goes_c08_minus_c10_site_t{tag}")
+    cols.append("goes_c13_site_trend30")
+    cols.append("goes_c13_site_min_trend30")
+    for c in SURF_VARS:
+        cols.append(f"sfc_{c}")
+    for c in SURF_TREND_VARS:
+        cols.append(f"sfc_{c}_trend1h")
+    for c, nm in LOCAL_VAR_MAP:
+        cols.append(f"local_{nm}")
+        if c in LOCAL_TREND_RAW:
+            cols.append(f"local_{nm}_trend1h")
+    cols.extend(["hour_sin", "hour_cos", "doy_sin", "doy_cos"])
+    cols.extend(["radar_site_max_t0", "radar_site_prate_max_t0", "radar_site_refl_trend30"])
+    return cols
+
+
+STAGE1_FEATURE_COLUMNS = _build_canonical_stage1_columns()
+STAGE1_DIRECT_FEATURE_COLUMNS = [c for c in STAGE1_FEATURE_COLUMNS if not c.startswith("radar_")]
+
+
+def stage1_schema_hash(cols: list[str]) -> str:
+    return hashlib.sha256("\n".join(cols).encode("utf-8")).hexdigest()[:16]
 
 
 def load_surface(files: list[Path]):
     import pandas as pd
     frames = []
+    seen: set[Path] = set()
     for f in files:
+        if f in seen:
+            continue
+        seen.add(f)
         try:
             df = pd.read_csv(f, na_values=["M"], low_memory=False)
             if "valid" in df.columns:
@@ -306,7 +495,8 @@ def load_surface(files: list[Path]):
         return None
     df = pd.concat(frames, ignore_index=True)
     df["valid"] = pd.to_datetime(df["valid"], errors="coerce")
-    df = df.dropna(subset=["valid"]).drop_duplicates(subset=["station", "valid"]).sort_values("valid")
+    dedup_cols = ["station", "valid"] if "station" in df.columns else ["valid"]
+    df = df.dropna(subset=["valid"]).drop_duplicates(subset=dedup_cols).sort_values("valid")
     for c in SURF_VARS:
         if c not in df.columns:
             df[c] = np.nan
@@ -317,7 +507,11 @@ def load_surface(files: list[Path]):
 def load_local(files: list[Path]):
     import pandas as pd
     rows = []
+    seen: set[Path] = set()
     for f in files:
+        if f in seen:
+            continue
+        seen.add(f)
         try:
             for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
@@ -337,18 +531,29 @@ def load_local(files: list[Path]):
 
 def surface_features(surf, local, t: dt.datetime) -> dict[str, float]:
     import pandas as pd
+    # Pre-populate all canonical surface & local feature keys with NaN so sensor outages
+    # produce normal NaN values rather than absent schema columns.
     feats: dict[str, float] = {}
+    for c in SURF_VARS:
+        feats[f"sfc_{c}"] = np.nan
+    for c in SURF_TREND_VARS:
+        feats[f"sfc_{c}_trend1h"] = np.nan
+    for c, nm in LOCAL_VAR_MAP:
+        feats[f"local_{nm}"] = np.nan
+        if c in LOCAL_TREND_RAW:
+            feats[f"local_{nm}_trend1h"] = np.nan
+
     if surf is not None:
         win = surf[(surf["valid"] <= t + dt.timedelta(minutes=5)) & (surf["valid"] >= t - dt.timedelta(minutes=90))]
         recent = win[win["valid"] >= t - dt.timedelta(minutes=20)]
         past = win[win["valid"] <= t - dt.timedelta(minutes=50)]
         if "station" in win.columns:
             rec_stn = recent.groupby("station")[SURF_VARS].mean() if len(recent) else None
-            past_stn = past.groupby("station")[["tmpf", "dwpf", "alti", "sknt"]].mean() if len(past) else None
+            past_stn = past.groupby("station")[SURF_TREND_VARS].mean() if len(past) else None
             for c in SURF_VARS:
                 v = rec_stn[c].dropna() if rec_stn is not None else ()
                 feats[f"sfc_{c}"] = float(v.mean()) if len(v) else np.nan
-            for c in ["tmpf", "dwpf", "alti", "sknt"]:
+            for c in SURF_TREND_VARS:
                 if rec_stn is not None and past_stn is not None:
                     delta = (rec_stn[c] - past_stn[c]).dropna()
                     feats[f"sfc_{c}_trend1h"] = float(delta.mean()) if len(delta) else np.nan
@@ -357,20 +562,19 @@ def surface_features(surf, local, t: dt.datetime) -> dict[str, float]:
         else:
             for c in SURF_VARS:
                 feats[f"sfc_{c}"] = float(recent[c].mean()) if len(recent) else np.nan
-            for c in ["tmpf", "dwpf", "alti", "sknt"]:
+            for c in SURF_TREND_VARS:
                 now = float(recent[c].mean()) if len(recent) else np.nan
                 before = float(past[c].mean()) if len(past) else np.nan
                 feats[f"sfc_{c}_trend1h"] = now - before
     if local is not None:
         win = local[(local["valid"] <= t + dt.timedelta(minutes=2)) & (local["valid"] >= t - dt.timedelta(minutes=70))]
-        for c, nm in [("temperatureOutdoor", "temp"), ("dewpoint", "dew"), ("humidityOutdoor", "rh"), ("barometricPressureRelative", "pres"),
-                      ("windSpeed", "wind"), ("windGust", "gust"), ("rainHourly", "rain1h"), ("solarRadiation", "solar")]:
+        for c, nm in LOCAL_VAR_MAP:
             if c in win.columns and len(win):
                 v = pd.to_numeric(win[c], errors="coerce")
                 ok = v.notna()
                 vals = v[ok]
                 feats[f"local_{nm}"] = float(vals.iloc[-1]) if len(vals) else np.nan
-                if c in ("temperatureOutdoor", "barometricPressureRelative"):
+                if c in LOCAL_TREND_RAW:
                     if len(vals) >= 2:
                         ts = win.loc[ok, "valid"]
                         dt_h = (ts.iloc[-1] - ts.iloc[0]).total_seconds() / 3600.0
@@ -380,7 +584,6 @@ def surface_features(surf, local, t: dt.datetime) -> dict[str, float]:
     return feats
 
 
-# ---------------------------------------------------------------- GOES box stats
 def goes_pixel_boxes():
     """Approximate pixel boxes on the resized GOES image using bbox fractions (GOES crop == same lat/lon bbox)."""
     def rc(lat, lon):
@@ -408,41 +611,183 @@ def goes_pixel_boxes():
 def goes_features(frames: dict[int, np.ndarray]) -> dict[str, float]:
     boxes = goes_pixel_boxes()
     feats: dict[str, float] = {}
-    for off, fr in frames.items():
+    for off in HIST_OFFSETS:
         tag = f"m{-off}" if off < 0 else "0"
-        f = fr.astype(np.float32)
+        fr = frames.get(off)
+        f = fr.astype(np.float32) if fr is not None else None
         for bname, bi in (("c13", 4), ("c08", 2), ("c02", 0), ("c15", 6)):
-            for bname2, (r0, r1, c0, c1) in boxes.items():
+            for bname2 in GOES_BOX_NAMES:
                 if bname in ("c02", "c15") and bname2 != "site":
                     continue
-                patch = f[bi, r0:r1, c0:c1]
-                feats[f"goes_{bname}_{bname2}_mean_t{tag}"] = float(np.nanmean(patch))
+                r0, r1, c0, c1 = boxes[bname2]
+                patch = f[bi, r0:r1, c0:c1] if f is not None else None
+                has_fin = patch is not None and np.isfinite(patch).any()
+                feats[f"goes_{bname}_{bname2}_mean_t{tag}"] = float(np.nanmean(patch)) if has_fin else np.nan
                 if bname == "c13":
-                    feats[f"goes_c13_{bname2}_min_t{tag}"] = float(np.nanmin(patch))
-                    feats[f"goes_c13_{bname2}_p10_t{tag}"] = float(np.nanpercentile(patch, 10))
+                    feats[f"goes_c13_{bname2}_min_t{tag}"] = float(np.nanmin(patch)) if has_fin else np.nan
+                    feats[f"goes_c13_{bname2}_p10_t{tag}"] = float(np.nanpercentile(patch, 10)) if has_fin else np.nan
         # split-window / water vapour differences over Site (index 3 is CMI_C09; column name kept for saved Stage 1 compatibility)
         r0, r1, c0, c1 = boxes["site"]
-        feats[f"goes_c13_minus_c15_site_t{tag}"] = float(np.nanmean(f[4, r0:r1, c0:c1] - f[6, r0:r1, c0:c1]))
-        feats[f"goes_c08_minus_c10_site_t{tag}"] = float(np.nanmean(f[2, r0:r1, c0:c1] - f[3, r0:r1, c0:c1]))
+        if f is not None:
+            d13_15 = f[4, r0:r1, c0:c1] - f[6, r0:r1, c0:c1]
+            d08_09 = f[2, r0:r1, c0:c1] - f[3, r0:r1, c0:c1]
+            feats[f"goes_c13_minus_c15_site_t{tag}"] = float(np.nanmean(d13_15)) if np.isfinite(d13_15).any() else np.nan
+            feats[f"goes_c08_minus_c10_site_t{tag}"] = float(np.nanmean(d08_09)) if np.isfinite(d08_09).any() else np.nan
+        else:
+            feats[f"goes_c13_minus_c15_site_t{tag}"] = np.nan
+            feats[f"goes_c08_minus_c10_site_t{tag}"] = np.nan
+    r0, r1, c0, c1 = boxes["site"]
     if 0 in frames and -30 in frames:
-        r0, r1, c0, c1 = boxes["site"]
-        a = frames[0].astype(np.float32); b = frames[-30].astype(np.float32)
-        feats["goes_c13_site_trend30"] = float(np.nanmean(a[4, r0:r1, c0:c1]) - np.nanmean(b[4, r0:r1, c0:c1]))
-        feats["goes_c13_site_min_trend30"] = float(np.nanmin(a[4, r0:r1, c0:c1]) - np.nanmin(b[4, r0:r1, c0:c1]))
+        a = frames[0].astype(np.float32)[4, r0:r1, c0:c1]
+        b = frames[-30].astype(np.float32)[4, r0:r1, c0:c1]
+        if np.isfinite(a).any() and np.isfinite(b).any():
+            feats["goes_c13_site_trend30"] = float(np.nanmean(a) - np.nanmean(b))
+            feats["goes_c13_site_min_trend30"] = float(np.nanmin(a) - np.nanmin(b))
+        else:
+            feats["goes_c13_site_trend30"] = np.nan
+            feats["goes_c13_site_min_trend30"] = np.nan
+    else:
+        feats["goes_c13_site_trend30"] = np.nan
+        feats["goes_c13_site_min_trend30"] = np.nan
     return feats
 
 
-# ---------------------------------------------------------------- sample index
+def build_feature_row(
+    frames: dict[int, np.ndarray],
+    surf,
+    local,
+    t: dt.datetime,
+    r0: dict | None,
+    r_prev30: dict | None = None,
+) -> dict[str, float]:
+    """Single shared Stage 1 feature builder used identically by training and live inference."""
+    row: dict[str, float] = {col: np.nan for col in STAGE1_FEATURE_COLUMNS}
+    row.update(goes_features(frames))
+    row.update(surface_features(surf, local, t))
+    hour = t.hour + t.minute / 60.0
+    row["hour_sin"] = math.sin(2 * math.pi * hour / 24.0)
+    row["hour_cos"] = math.cos(2 * math.pi * hour / 24.0)
+    doy = t.timetuple().tm_yday
+    row["doy_sin"] = math.sin(2 * math.pi * doy / 365.25)
+    row["doy_cos"] = math.cos(2 * math.pi * doy / 365.25)
+    r0_refl = max(0.0, float(r0["site_refl_max"])) if (r0 is not None and "site_refl_max" in r0) else np.nan
+    r0_prate = max(0.0, float(r0["site_prate_max"])) if (r0 is not None and "site_prate_max" in r0) else np.nan
+    row["radar_site_max_t0"] = r0_refl
+    row["radar_site_prate_max_t0"] = r0_prate
+    if math.isfinite(r0_refl) and r_prev30 is not None and "site_refl_max" in r_prev30:
+        row["radar_site_refl_trend30"] = r0_refl - max(0.0, float(r_prev30["site_refl_max"]))
+    else:
+        row["radar_site_refl_trend30"] = np.nan
+    return row
+
+
+# ---------------------------------------------------------------- shared Stage 1 model bundle
+def load_stage1_bundle(s1_dir: Path) -> dict:
+    """Load Stage 1 regressors, direct fallbacks, exceedance classifiers, and schema metadata."""
+    import lightgbm as lgb
+
+    fc_path = s1_dir / "feature_columns.json"
+    feat_cols = json.loads(fc_path.read_text(encoding="utf-8"))
+    meta_path = s1_dir / "schema_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    dfc_path = s1_dir / "direct_feature_columns.json"
+    direct_feat_cols = (
+        json.loads(dfc_path.read_text(encoding="utf-8"))
+        if dfc_path.is_file()
+        else meta.get("direct_feature_columns", [])
+    )
+    models = {}
+    direct_models = {}
+    prob_models = {}
+    for tgt in STAGE1_TARGETS:
+        p = s1_dir / f"{tgt}.txt"
+        if p.is_file():
+            models[tgt] = lgb.Booster(model_file=str(p))
+        dp = s1_dir / f"direct_{tgt}.txt"
+        if dp.is_file():
+            direct_models[tgt] = lgb.Booster(model_file=str(dp))
+    for pname, _tgt, _thr in STAGE1_PROB_SPECS:
+        pp = s1_dir / f"{pname}.txt"
+        if pp.is_file():
+            prob_models[pname] = lgb.Booster(model_file=str(pp))
+    return {
+        "dir": s1_dir,
+        "feat_cols": feat_cols,
+        "direct_feat_cols": direct_feat_cols,
+        "schema_hash": meta.get("schema_hash"),
+        "target_mode": meta.get("target_mode", "direct"),
+        "prob_thresholds": meta.get("prob_thresholds", {}),
+        "models": models,
+        "direct_models": direct_models,
+        "prob_models": prob_models,
+        "meta": meta,
+    }
+
+
+def check_stage1_schema(bundle: dict, available_columns) -> list[str]:
+    """Return any required feature columns missing from available_columns (empty list == valid)."""
+    avail = set(available_columns)
+    absent = [c for c in bundle["feat_cols"] if c not in avail]
+    for c in bundle.get("direct_feat_cols") or []:
+        if c not in avail and c not in absent:
+            absent.append(c)
+    expected_hash = bundle.get("schema_hash")
+    if expected_hash and stage1_schema_hash(bundle["feat_cols"]) != expected_hash:
+        absent.append("__schema_hash_mismatch__")
+    return absent
+
+
+def _persist_series_for_target(df, tgt: str) -> np.ndarray:
+    if "refl" in tgt:
+        return df["radar_site_max_t0"].to_numpy(dtype=float) if "radar_site_max_t0" in df.columns else np.full(len(df), np.nan)
+    for col in ("radar_site_prate_max_t0", "_persist_prate_t0"):
+        if col in df.columns:
+            return df[col].to_numpy(dtype=float)
+    return np.full(len(df), np.nan)
+
+
+def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Predict Stage 1 clipped targets (and exceedance probabilities) for a DataFrame of feature rows."""
+    absent = check_stage1_schema(bundle, df.columns)
+    if absent:
+        raise ValueError(f"Stage 1 feature schema mismatch; absent columns: {absent}")
+    if len(df) == 0:
+        return {k: np.empty(0, dtype=float) for k in bundle["models"]}, {k: np.empty(0, dtype=float) for k in bundle["prob_models"]}
+    X = df.reindex(columns=bundle["feat_cols"]).astype(float)
+    Xd = df.reindex(columns=bundle["direct_feat_cols"]).astype(float) if bundle["direct_feat_cols"] else None
+    preds: dict[str, np.ndarray] = {}
+    for tgt, booster in bundle["models"].items():
+        raw = np.asarray(booster.predict(X), dtype=float)
+        if bundle["target_mode"] == "residual":
+            p0 = _persist_series_for_target(df, tgt)
+            out = p0 + raw
+            miss = ~np.isfinite(p0)
+            if miss.any():
+                if tgt in bundle["direct_models"] and Xd is not None:
+                    out[miss] = np.asarray(bundle["direct_models"][tgt].predict(Xd.loc[miss]), dtype=float)
+                else:
+                    out[miss] = np.nan
+        else:
+            out = raw
+        hi = REFL_MAX_CLIP if "refl" in tgt else None
+        preds[tgt] = np.clip(out, 0.0, hi)
+
+    probs: dict[str, np.ndarray] = {}
+    for pname, pbooster in bundle["prob_models"].items():
+        probs[pname] = np.clip(np.asarray(pbooster.predict(X), dtype=float), 0.0, 1.0)
+    return preds, probs
+
+
+# ---------------------------------------------------------------- sample index & stratified split
 def build_samples(groups: list[Group], smoke: bool):
     samples = []
     counts = {}
     for g in groups:
-        n_pair = 0
         n_seq = 0
         for t in sorted(g.goes):
             if not all((t + dt.timedelta(minutes=o)) in g.goes for o in HIST_OFFSETS):
                 continue
-            tgts = {lead: g.radar.get(t + dt.timedelta(minutes=lead)) for lead in LEADS}
+            tgts = {lead: g.radar.get(t + dt.timedelta(minutes=lead)) for lead in (-30, *LEADS)}
             if tgts[30] is None and tgts[60] is None:
                 continue
             n_seq += 1
@@ -455,27 +800,158 @@ def build_samples(groups: list[Group], smoke: bool):
     return samples, counts
 
 
-def split_samples(samples):
+def _group_storm_stats(by_group: dict[str, list], radar_arr: dict | None) -> dict[str, dict]:
+    stats: dict[str, dict] = {}
+    for gname, lst in by_group.items():
+        max_dbz = 0.0
+        wet_n = 0
+        if radar_arr is not None:
+            for s in lst:
+                sample_max = 0.0
+                for lead in (0, 30, 60):
+                    p = s["radar"].get(lead)
+                    r = radar_arr.get((p, s["radar_src"])) if p is not None else None
+                    if r is not None and "site_refl_max" in r:
+                        v = float(r["site_refl_max"])
+                        if math.isfinite(v):
+                            sample_max = max(sample_max, v)
+                max_dbz = max(max_dbz, sample_max)
+                if sample_max >= WET_DBZ_THRESHOLD:
+                    wet_n += 1
+        else:
+            # fallback before radar frames are loaded: treat historical storm catalog events as stormy
+            if lst[0].get("kind") == "historical":
+                max_dbz = 35.0
+                wet_n = len(lst)
+        stats[gname] = {
+            "kind": lst[0].get("kind", "live"),
+            "t_min": min(s["t"] for s in lst),
+            "n": len(lst),
+            "max_site_dbz": round(max_dbz, 2),
+            "wet_samples": wet_n,
+            "is_stormy": wet_n > 0 or max_dbz >= WET_DBZ_THRESHOLD,
+        }
+    return stats
+
+
+def split_samples(
+    samples: list[dict],
+    radar_arr: dict | None = None,
+    ckpt_dir: Path | None = None,
+    persist_benchmark: bool = False,
+):
+    """Stratified 3-way split: train, val (early stopping / epoch choice), and fixed storm+dry benchmark."""
     by_group: dict[str, list] = {}
     for s in samples:
         by_group.setdefault(s["group"], []).append(s)
-    names = sorted(by_group, key=lambda n: min(s["t"] for s in by_group[n]))
-    if len(names) >= 2:
-        # hold out the latest ~20% of groups (at least one), by chronology of group start
-        n_val = max(1, round(0.2 * len(names)))
-        val_names = set(names[-n_val:])
-        # prefer holding out a severe-weather historical event if the latest groups are quiet live days with few samples
-        note = f"split by event/day: val groups = {sorted(val_names)}"
-        train = [s for s in samples if s["group"] not in val_names]
-        val = [s for s in samples if s["group"] in val_names]
-        if not train:
-            train, val = val, []
-        return train, val, note, "by_event_day"
-    ordered = sorted(samples, key=lambda s: s["t"])
-    k = int(round(0.8 * len(ordered)))
-    # gap of 6 samples (~1h) between train and val to reduce leakage
-    note = f"fewer than 2 events/days have paired frames ({names}); falling back to chronological 80/20 split with a 1-hour gap"
-    return ordered[:k], ordered[min(len(ordered), k + 6):], note, "chronological_80_20"
+    gstats = _group_storm_stats(by_group, radar_arr)
+    names = sorted(by_group, key=lambda n: (gstats[n]["t_min"], n))
+
+    if len(names) < 2:
+        ordered = sorted(samples, key=lambda s: s["t"])
+        n = len(ordered)
+        if n >= 24:
+            k1 = int(round(0.7 * n))
+            k2 = int(round(0.85 * n))
+            train = ordered[:k1]
+            val = ordered[min(n, k1 + 6):k2]
+            bench = ordered[min(n, k2 + 6):]
+            note = f"single group ({names}); chronological 70/15/15 split with 1-hour gaps"
+            return train, val, bench, note, "chronological_70_15_15"
+        k = int(round(0.8 * n))
+        note = f"fewer than 2 events/days have paired frames ({names}); falling back to chronological 80/20 split with a 1-hour gap"
+        return ordered[:k], ordered[min(n, k + 6):], [], note, "chronological_80_20"
+
+    # 1. Fixed benchmark selection (storm event + complete live day when available)
+    bench_names: set[str] = set()
+    bench_file = (ckpt_dir / "benchmark_groups.json") if ckpt_dir is not None else None
+    env_bench = [x.strip() for x in (cfg.env("WEATHER_ML_BENCHMARK_GROUPS", "") or "").split(",") if x.strip()]
+    total_stormy = sum(1 for n in names if gstats[n]["is_stormy"])
+
+    if env_bench:
+        bench_names = {n for n in env_bench if n in by_group}
+    elif bench_file is not None and bench_file.is_file():
+        try:
+            saved = json.loads(bench_file.read_text(encoding="utf-8"))
+            cand = [n for n in saved.get("groups", []) if n in by_group]
+            has_storm = any(gstats[n]["is_stormy"] for n in cand)
+            if cand and len(cand) < len(names) - 1 and (has_storm or total_stormy < 3):
+                bench_names = set(cand)
+        except Exception:
+            pass
+
+    if not bench_names and len(names) >= 4:
+        hist_names = [n for n in names if gstats[n]["kind"] == "historical"]
+        live_names = [n for n in names if gstats[n]["kind"] == "live"]
+        stormy_hist = sorted(
+            [n for n in hist_names if gstats[n]["is_stormy"]],
+            key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
+        )
+        if len(stormy_hist) >= 3:
+            bench_names.add(stormy_hist[len(stormy_hist) // 2])
+        elif len(hist_names) >= 3:
+            bench_names.add(hist_names[len(hist_names) // 2])
+        if len(live_names) >= 3:
+            # pick an early full UTC day (avoid index -1 partial current day and index 0 partial first day)
+            bench_names.add(live_names[1])
+        if not bench_names:
+            stormy_all = sorted(
+                [n for n in names if gstats[n]["is_stormy"]],
+                key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
+            )
+            if len(stormy_all) >= 3:
+                bench_names.add(stormy_all[len(stormy_all) // 2])
+            else:
+                bench_names.add(names[-2])
+        if persist_benchmark and bench_file is not None and bench_names:
+            atomic_write_json(
+                bench_file,
+                {
+                    "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                    "groups": sorted(bench_names),
+                    "group_stats": {n: gstats[n] for n in sorted(bench_names)},
+                },
+                default=str,
+            )
+
+    # 2. Stratified validation selection from remaining groups (keeps both storms and live days in train AND val)
+    rem = [n for n in names if n not in bench_names]
+    rem_hist = [n for n in rem if gstats[n]["kind"] == "historical"]
+    rem_live = [n for n in rem if gstats[n]["kind"] == "live"]
+    val_names: set[str] = set()
+
+    if len(rem_hist) >= 2:
+        n_vh = max(1, min(len(rem_hist) - 1, round(0.15 * len(rem_hist))))
+        stormy_rh = sorted(
+            [n for n in rem_hist if gstats[n]["is_stormy"]],
+            key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
+        )
+        pool = stormy_rh if stormy_rh else rem_hist
+        # pick from upper-middle intensity so val always tests storm skill without starving train
+        start_idx = max(0, (2 * len(pool)) // 3 - (n_vh - 1))
+        for n in pool[start_idx:start_idx + n_vh]:
+            val_names.add(n)
+        for n in reversed(rem_hist):
+            if len(val_names) >= n_vh:
+                break
+            val_names.add(n)
+
+    if len(rem_live) >= 2:
+        # guarantee at least half of remaining live days stay in train so local_station & quiet background are learned
+        n_vl = max(1, min(len(rem_live) // 2, round(0.2 * len(rem_live))))
+        for n in rem_live[-n_vl:]:
+            val_names.add(n)
+
+    if not val_names and len(rem) >= 2:
+        val_names.add(rem[-1])
+
+    train = [s for s in samples if s["group"] not in val_names and s["group"] not in bench_names]
+    val = [s for s in samples if s["group"] in val_names]
+    bench = [s for s in samples if s["group"] in bench_names]
+    if not train:
+        train, val = val, []
+    note = f"stratified event/day split: val={sorted(val_names)} benchmark={sorted(bench_names)}"
+    return train, val, bench, note, "stratified_event_day"
 
 
 # ---------------------------------------------------------------- metrics
@@ -496,7 +972,81 @@ def csi(y, p, thr=35.0):
             "pod": float(hits / (hits + miss)) if hits + miss else None, "far": float(fa / (hits + fa)) if hits + fa else None}
 
 
-# ---------------------------------------------------------------- main
+def wet_mask(y: np.ndarray, persist: np.ndarray | None = None, thr: float = WET_DBZ_THRESHOLD) -> np.ndarray:
+    """Cases where actual or persistence reaches >= thr dBZ."""
+    w = np.isfinite(y) & (y >= thr)
+    if persist is not None:
+        w = w | (np.isfinite(persist) & (persist >= thr))
+    return w
+
+
+def full_refl_eval(y: np.ndarray, pred: np.ndarray, persist: np.ndarray | None = None) -> dict:
+    """Overall + wet-only regression and CSI metrics with matching persistence baseline."""
+    res = reg_metrics(y, pred)
+    res["csi35"] = csi(y, pred, 35.0)
+    res["csi20"] = csi(y, pred, 20.0)
+    wm = wet_mask(y, persist, WET_DBZ_THRESHOLD)
+    if wm.any():
+        wo = reg_metrics(y[wm], pred[wm])
+        wo["csi35"] = csi(y[wm], pred[wm], 35.0)
+        wo["csi20"] = csi(y[wm], pred[wm], 20.0)
+        res["wet_only"] = wo
+    else:
+        res["wet_only"] = {"n": 0}
+    if persist is not None and np.isfinite(persist).any():
+        pb = reg_metrics(y, persist)
+        pb["csi35"] = csi(y, persist, 35.0)
+        pb["csi20"] = csi(y, persist, 20.0)
+        if wm.any() and np.isfinite(persist[wm]).any():
+            pwo = reg_metrics(y[wm], persist[wm])
+            pwo["csi35"] = csi(y[wm], persist[wm], 35.0)
+            pwo["csi20"] = csi(y[wm], persist[wm], 20.0)
+            pb["wet_only"] = pwo
+        else:
+            pb["wet_only"] = {"n": 0}
+        res["persistence_baseline"] = pb
+    return res
+
+
+def prob_metrics(y_true_bin: np.ndarray, prob: np.ndarray, thr: float = 0.5) -> dict:
+    m = np.isfinite(y_true_bin) & np.isfinite(prob)
+    if m.sum() == 0:
+        return {"n": 0}
+    yb = y_true_bin[m].astype(bool)
+    pb = prob[m].astype(float)
+    brier = float(np.mean((pb - yb.astype(float)) ** 2))
+    po = pb >= thr
+    hits = int(np.sum(yb & po)); miss = int(np.sum(yb & ~po)); fa = int(np.sum(~yb & po))
+    denom = hits + miss + fa
+    return {
+        "n": int(m.sum()),
+        "positives": int(yb.sum()),
+        "prob_threshold": round(float(thr), 3),
+        "brier": brier,
+        "hits": hits,
+        "misses": miss,
+        "false_alarms": fa,
+        "csi": float(hits / denom) if denom else None,
+        "pod": float(hits / (hits + miss)) if (hits + miss) else None,
+        "far": float(fa / (hits + fa)) if (hits + fa) else None,
+    }
+
+
+def best_prob_threshold(y_true_bin: np.ndarray, prob: np.ndarray) -> float:
+    m = np.isfinite(y_true_bin) & np.isfinite(prob)
+    if m.sum() == 0 or int(np.sum(y_true_bin[m] > 0.5)) == 0:
+        return 0.5
+    best_t, best_c = 0.5, -1.0
+    for t in (0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60, 0.70):
+        pm = prob_metrics(y_true_bin, prob, thr=t)
+        c = pm.get("csi")
+        if c is not None and c > best_c:
+            best_c = c
+            best_t = t
+    return best_t
+
+
+# ---------------------------------------------------------------- Stage 2 architecture & dataset
 def build_unet():
     """Return the Stage 2 U-Net class (module level so inference can import the exact same architecture)."""
     import torch
@@ -532,19 +1082,430 @@ def build_unet():
     return UNet
 
 
+class Stage2Dataset:
+    """Top-level dataset class (picklable on Windows spawn DataLoader workers)."""
+
+    def __init__(self, lst: list[dict], goes_arr: dict | None, radar_arr: dict | None, g_mean: np.ndarray, g_std: np.ndarray):
+        self.lst = lst
+        self.goes_arr = goes_arr
+        self.radar_arr = radar_arr
+        self.g_mean = g_mean
+        self.g_std = g_std
+
+    def __len__(self) -> int:
+        return len(self.lst)
+
+    def _get_goes(self, path: Path) -> np.ndarray:
+        if self.goes_arr is not None and path in self.goes_arr:
+            return self.goes_arr[path]
+        return cached_goes(path)
+
+    def _get_radar(self, s: dict, lead: int) -> dict | None:
+        p = s["radar"].get(lead)
+        if p is None:
+            return None
+        if self.radar_arr is not None and (p, s["radar_src"]) in self.radar_arr:
+            return self.radar_arr[(p, s["radar_src"])]
+        return cached_radar(p, s["radar_src"])
+
+    def __getitem__(self, i: int):
+        import torch
+        s = self.lst[i]
+        frames = {o: self._get_goes(s["goes"][o]) for o in HIST_OFFSETS}
+        x = normalize_goes_stack(frames, self.g_mean, self.g_std)
+        y = np.zeros((3, OUT_H, OUT_W), np.float32)
+        m = np.zeros((3, OUT_H, OUT_W), np.float32)
+        for ci, (lead, key) in enumerate([(30, "refl"), (60, "refl"), (30, "prate")]):
+            r = self._get_radar(s, lead)
+            if r is None or key not in r:
+                continue
+            a = r[key].astype(np.float32)
+            ok = np.isfinite(a)
+            if key == "refl":
+                # NaN reflectivity in MRMS = no echo / no coverage below detection: treat as 0 dBZ where the
+                # radar frame exists, but only inside coverage; NEXRAD grids have NaN outside 300 km -> mask those.
+                if s["radar_src"] == "nexrad_gridded":
+                    y[ci][ok] = np.clip(a[ok], 0, None) / REFL_SCALE
+                    m[ci][ok] = 1.0
+                else:
+                    y[ci] = np.clip(np.nan_to_num(a, nan=0.0), 0, None) / REFL_SCALE
+                    m[ci] = 1.0
+            else:
+                y[ci][ok] = np.log1p(np.clip(a[ok], 0, None)) / math.log1p(PRATE_SCALE)
+                m[ci][ok] = 1.0
+        return torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(m)
+
+
+def evaluate_stage2_model(
+    model,
+    samples_subset: list[dict],
+    goes_arr: dict | None,
+    radar_arr: dict | None,
+    g_mean: np.ndarray,
+    g_std: np.ndarray,
+    device,
+    batch_size: int = 8,
+    workers: int = 0,
+    refl_scale: float = REFL_SCALE,
+    prate_scale: float = PRATE_SCALE,
+):
+    """Evaluate a Stage 2 U-Net on a sample list, reporting overall and wet-only metrics."""
+    import torch
+    from torch.utils.data import DataLoader
+
+    if not samples_subset:
+        return {}, None
+    dl = DataLoader(Stage2Dataset(samples_subset, goes_arr, radar_arr, g_mean, g_std),
+                    batch_size=batch_size, shuffle=False, num_workers=workers)
+    use_amp = device.type == "cuda"
+    model.eval()
+    P = [[] for _ in OUT_CH]
+    Y = [[] for _ in OUT_CH]
+    sample_imgs = None
+    finite_all = True
+    with torch.no_grad():
+        for x, y, m in dl:
+            x = x.to(device, non_blocking=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                p = model(x)
+            p_np = p.float().cpu().numpy()
+            if not np.isfinite(p_np).all():
+                finite_all = False
+            y_np = y.numpy()
+            m_np = m.numpy()
+            for ci in range(3):
+                ok = m_np[:, ci] > 0
+                P[ci].append(p_np[:, ci][ok])
+                Y[ci].append(y_np[:, ci][ok])
+            if sample_imgs is None:
+                sample_imgs = (x.float().cpu().numpy()[0], p_np[0], y_np[0], m_np[0])
+    res: dict = {"finite": finite_all}
+    for ci, name in enumerate(OUT_CH):
+        if not P[ci] or sum(len(a) for a in P[ci]) == 0:
+            res[name] = {"n_pixels": 0}
+            continue
+        pp = np.concatenate(P[ci])
+        yy = np.concatenate(Y[ci])
+        if name.startswith("refl"):
+            pp = np.clip(pp * refl_scale, 0.0, None)
+            yy = np.clip(yy * refl_scale, 0.0, None)
+            r = reg_metrics(yy, pp)
+            r["csi35"] = csi(yy, pp, 35.0)
+            r["csi20"] = csi(yy, pp, 20.0)
+            wm = yy >= WET_DBZ_THRESHOLD
+            if wm.any():
+                wo = reg_metrics(yy[wm], pp[wm])
+                wo["csi35"] = csi(yy[wm], pp[wm], 35.0)
+                wo["csi20"] = csi(yy[wm], pp[wm], 20.0)
+                wo["n_pixels"] = wo.pop("n", 0)
+                r["wet_only"] = wo
+            else:
+                r["wet_only"] = {"n_pixels": 0}
+        else:
+            pp = np.clip(np.expm1(np.clip(pp, -5.0, 5.0) * math.log1p(prate_scale)), 0.0, None)
+            yy = np.clip(np.expm1(yy * math.log1p(prate_scale)), 0.0, None)
+            r = reg_metrics(yy, pp)
+        r["n_pixels"] = r.pop("n", 0)
+        res[name] = r
+    return res, sample_imgs
+
+
+def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dict:
+    out: dict = {}
+    if not samples_subset:
+        return out
+    for lead, bkey in ((30, "persistence_baseline_refl_p30"), (60, "persistence_baseline_refl_p60")):
+        ys, ps = [], []
+        for s in samples_subset:
+            rt, r0 = radar_of_fn(s, lead), radar_of_fn(s, 0)
+            if rt is None or r0 is None:
+                continue
+            at, a0 = rt["refl"].astype(np.float32), r0["refl"].astype(np.float32)
+            if s["radar_src"] == "nexrad_gridded":
+                ok = np.isfinite(at) & np.isfinite(a0)
+                if not ok.any():
+                    continue
+                ys.append(np.clip(at[ok], 0, None))
+                ps.append(np.clip(a0[ok], 0, None))
+            else:
+                ys.append(np.clip(np.nan_to_num(at, nan=0.0), 0, None).ravel())
+                ps.append(np.clip(np.nan_to_num(a0, nan=0.0), 0, None).ravel())
+        if ys:
+            yy, pp = np.concatenate(ys), np.concatenate(ps)
+            pb = reg_metrics(yy, pp)
+            pb["csi35"] = csi(yy, pp, 35.0)
+            pb["csi20"] = csi(yy, pp, 20.0)
+            wm = wet_mask(yy, pp, WET_DBZ_THRESHOLD)
+            if wm.any():
+                pwo = reg_metrics(yy[wm], pp[wm])
+                pwo["csi35"] = csi(yy[wm], pp[wm], 35.0)
+                pwo["csi20"] = csi(yy[wm], pp[wm], 20.0)
+                pb["wet_only"] = pwo
+            else:
+                pb["wet_only"] = {"n": 0}
+            out[bkey] = pb
+    ys_pr, ps_pr = [], []
+    for s in samples_subset:
+        rt, r0 = radar_of_fn(s, 30), radar_of_fn(s, 0)
+        if rt is None or r0 is None or "prate" not in rt or "prate" not in r0:
+            continue
+        at, a0 = rt["prate"].astype(np.float32), r0["prate"].astype(np.float32)
+        ok = np.isfinite(at) & np.isfinite(a0)
+        if ok.any():
+            ys_pr.append(np.clip(at[ok], 0, None))
+            ps_pr.append(np.clip(a0[ok], 0, None))
+    if ys_pr:
+        out["persistence_baseline_prate_p30"] = reg_metrics(np.concatenate(ys_pr), np.concatenate(ps_pr))
+    return out
+
+
+# ---------------------------------------------------------------- promotion & safe pruning
+def evaluate_stage1_split(bundle: dict, df) -> dict:
+    if len(df) == 0:
+        return {}
+    preds, probs = predict_stage1_df(bundle, df)
+    out: dict = {"targets": {}, "exceedance": {}}
+    for tgt, pred in preds.items():
+        mask = np.isfinite(df[tgt].to_numpy(dtype=float)) & np.isfinite(pred)
+        if not mask.any():
+            out["targets"][tgt] = {"n": 0}
+            continue
+        y = df[tgt].to_numpy(dtype=float)[mask]
+        p = pred[mask]
+        p0_all = _persist_series_for_target(df, tgt)
+        p0 = p0_all[mask]
+        if "refl" in tgt:
+            res = full_refl_eval(y, p, p0)
+        else:
+            res = reg_metrics(y, p)
+            if np.isfinite(p0).any():
+                res["persistence_baseline"] = reg_metrics(y, p0)
+        out["targets"][tgt] = res
+    for pname, tgt, thr_dbz in STAGE1_PROB_SPECS:
+        if pname not in probs or tgt not in df.columns:
+            continue
+        yv = df[tgt].to_numpy(dtype=float)
+        ok = np.isfinite(yv)
+        if not ok.any():
+            continue
+        pthr = float(bundle.get("prob_thresholds", {}).get(pname, 0.5))
+        out["exceedance"][pname] = prob_metrics((yv[ok] >= thr_dbz).astype(float), probs[pname][ok], thr=pthr)
+    return out
+
+
+def _composite_s1_rmse(eval_dict: dict) -> float | None:
+    vals = []
+    for tgt in ("y_refl_30", "y_refl_60"):
+        v = (eval_dict.get("targets", {}).get(tgt) or {}).get("rmse")
+        if v is not None and math.isfinite(float(v)):
+            vals.append(float(v))
+    return float(np.mean(vals)) if vals else None
+
+
+def decide_promotion(
+    *,
+    smoke: bool,
+    no_promote: bool,
+    force_promote: bool,
+    cand_s1_bundle: dict,
+    cand_s2_metrics: dict,
+    eval_df,
+    eval_samples: list[dict],
+    goes_arr: dict,
+    radar_arr: dict,
+    device,
+    workers: int,
+    active_info: dict,
+) -> dict:
+    """Compare staged candidate models against incumbent production models on the exact same split."""
+    if smoke:
+        return {"promoted": False, "reason": "smoke_test_never_promotes"}
+    if no_promote:
+        return {"promoted": False, "reason": "no_promote_flag"}
+    if not cand_s1_bundle.get("models"):
+        return {"promoted": False, "reason": "sanity_failed_no_stage1_models"}
+    if not cand_s2_metrics.get("finite", True):
+        return {"promoted": False, "reason": "sanity_failed_stage2_non_finite"}
+
+    cand_s1_eval = evaluate_stage1_split(cand_s1_bundle, eval_df) if len(eval_df) else {}
+    cand_s1_rmse = _composite_s1_rmse(cand_s1_eval)
+    cand_s2_rmse = (cand_s2_metrics.get("refl_p30") or {}).get("rmse")
+
+    if force_promote:
+        return {
+            "promoted": True,
+            "reason": "force_promote",
+            "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        }
+
+    inc_s1_dir: Path = active_info["stage1_dir"]
+    inc_s2_best: Path = active_info["stage2_best"]
+    if not inc_s1_dir.is_dir() or not inc_s2_best.is_file():
+        return {
+            "promoted": True,
+            "reason": "initial_promotion_no_incumbent",
+            "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        }
+
+    if not eval_samples:
+        return {
+            "promoted": True,
+            "reason": "no_holdout_samples_for_comparison",
+            "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        }
+
+    # Evaluate incumbent Stage 1 & Stage 2 on the identical evaluation split
+    inc_s1_rmse = None
+    inc_s2_rmse = None
+    compat_notes = []
+    try:
+        inc_bundle = load_stage1_bundle(inc_s1_dir)
+        absent = check_stage1_schema(inc_bundle, eval_df.columns)
+        if absent:
+            compat_notes.append(f"incumbent_stage1_schema_incompatible:{len(absent)}")
+        else:
+            inc_s1_eval = evaluate_stage1_split(inc_bundle, eval_df)
+            inc_s1_rmse = _composite_s1_rmse(inc_s1_eval)
+    except Exception as exc:
+        compat_notes.append(f"incumbent_stage1_error:{type(exc).__name__}")
+
+    try:
+        import torch
+        ck = torch.load(inc_s2_best, map_location=device, weights_only=False)
+        UNet = build_unet()
+        inc_m = UNet().to(device)
+        inc_m.load_state_dict(ck["model"])
+        inc_g_mean = np.asarray(ck["g_mean"], np.float32)
+        inc_g_std = np.asarray(ck["g_std"], np.float32)
+        inc_refl_scale = float(ck.get("refl_scale", REFL_SCALE))
+        inc_prate_scale = float(ck.get("prate_scale", PRATE_SCALE))
+        inc_s2_ev, _ = evaluate_stage2_model(
+            inc_m, eval_samples, goes_arr, radar_arr, inc_g_mean, inc_g_std,
+            device=device, workers=workers, refl_scale=inc_refl_scale, prate_scale=inc_prate_scale,
+        )
+        if not inc_s2_ev.get("finite", True):
+            compat_notes.append("incumbent_stage2_non_finite")
+        else:
+            inc_s2_rmse = (inc_s2_ev.get("refl_p30") or {}).get("rmse")
+        del inc_m
+    except Exception as exc:
+        compat_notes.append(f"incumbent_stage2_error:{type(exc).__name__}")
+
+    if compat_notes and inc_s1_rmse is None and inc_s2_rmse is None:
+        return {
+            "promoted": True,
+            "reason": "incumbent_incompatible:" + ",".join(compat_notes),
+            "candidate_stage1_refl_rmse": cand_s1_rmse,
+            "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        }
+
+    # Promotion gate: allow small 3% + 0.05 dBZ statistical tolerance on each stage
+    regressions = []
+    if cand_s1_rmse is not None and inc_s1_rmse is not None:
+        if cand_s1_rmse > inc_s1_rmse * 1.03 + 0.05:
+            regressions.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
+    if cand_s2_rmse is not None and inc_s2_rmse is not None:
+        if cand_s2_rmse > inc_s2_rmse * 1.03 + 0.05:
+            regressions.append(f"stage2_refl_p30_rmse {cand_s2_rmse:.3f} > incumbent {inc_s2_rmse:.3f}")
+
+    return {
+        "promoted": len(regressions) == 0,
+        "reason": "passed_promotion_gate" if not regressions else ("rejected_regression: " + "; ".join(regressions)),
+        "incumbent_run_id": active_info.get("run_id"),
+        "incumbent_stage1_refl_rmse": inc_s1_rmse,
+        "candidate_stage1_refl_rmse": cand_s1_rmse,
+        "incumbent_stage2_refl_p30_rmse": inc_s2_rmse,
+        "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
+        "notes": compat_notes,
+    }
+
+
+def promote_staged_run(run_id: str, run_dir: Path, prev_run_id: str | None) -> dict:
+    """Atomically switch checkpoints/current.json and mirror artifacts into legacy compatibility slots."""
+    s1_src = run_dir / "stage1_lgbm"
+    s2_src = run_dir / "stage2_unet"
+
+    # Mirror into legacy compatibility directories first via atomic file replacement
+    s1_legacy = CKPT / "stage1_lgbm"
+    s2_legacy = CKPT / "stage2_unet"
+    s1_legacy.mkdir(parents=True, exist_ok=True)
+    s2_legacy.mkdir(parents=True, exist_ok=True)
+    for f in sorted(s1_src.iterdir()):
+        if f.is_file():
+            atomic_copy(f, s1_legacy / f.name)
+    for name in ("best.pt", "last.pt", "latest_metrics.json", "val_sample.png"):
+        src_f = s2_src / name
+        if src_f.is_file():
+            atomic_copy(src_f, s2_legacy / name)
+
+    ptr = {
+        "run_id": run_id,
+        "previous_run_id": prev_run_id if prev_run_id != run_id else None,
+        "promoted_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "stage1_dir": f"runs/{run_id}/stage1_lgbm",
+        "stage2_best": f"runs/{run_id}/stage2_unet/best.pt",
+        "summary": f"runs/{run_id}/summary.json",
+    }
+    atomic_write_json(CURRENT_PTR, ptr)
+    return ptr
+
+
+def prune_run_dirs(ckpt_root: Path, keep_full: int = 5, keep_smoke: int = 2) -> list[str]:
+    """Prune old checkpoints/runs/* directories while NEVER deleting active or rollback targets."""
+    runs_root = ckpt_root / "runs"
+    if not runs_root.is_dir():
+        return []
+    protected: set[str] = set()
+    ptr_file = ckpt_root / "current.json"
+    if ptr_file.is_file():
+        try:
+            ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
+            for k in ("run_id", "previous_run_id"):
+                if ptr.get(k):
+                    protected.add(str(ptr[k]))
+        except Exception:
+            pass
+
+    all_dirs = sorted([p for p in runs_root.iterdir() if p.is_dir()], key=lambda p: p.name)
+    smoke_dirs = [p for p in all_dirs if p.name.endswith("_smoke")]
+    full_dirs = [p for p in all_dirs if not p.name.endswith("_smoke")]
+
+    removed: list[str] = []
+    for old in [*smoke_dirs[:-keep_smoke], *full_dirs[:-keep_full]]:
+        if old.name in protected:
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+        removed.append(old.name)
+    return removed
+
+
+# ---------------------------------------------------------------- main
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--workers", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--force-promote", action="store_true", help="promote staged checkpoints regardless of incumbent score")
+    ap.add_argument("--no-promote", action="store_true", help="stage checkpoints under runs/<run_id>/ without promoting")
     args = ap.parse_args()
+
     smoke = args.smoke_test
+    set_seed(args.seed)
     t_start = time.time()
     run_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S") + ("_smoke" if smoke else "")
     run_dir = CKPT / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    s1_dir = run_dir / "stage1_lgbm"
+    s2_dir = run_dir / "stage2_unet"
+    s1_dir.mkdir(parents=True, exist_ok=True)
+    s2_dir.mkdir(parents=True, exist_ok=True)
+
     root = data_root()
-    log(f"data root: {root}  run_id={run_id}  smoke={smoke}")
+    active_before = resolve_active_checkpoints(CKPT)
+    log(f"data root: {root}  run_id={run_id}  smoke={smoke}  seed={args.seed}  incumbent={active_before.get('run_id') or active_before.get('source')}")
 
     groups = discover(root)
     samples, counts = build_samples(groups, smoke)
@@ -557,16 +1518,13 @@ def main() -> int:
             by_g.setdefault(s["group"], []).append(s)
         sub = []
         per = max(20, 240 // max(1, len(by_g)))
-        for n, lst in by_g.items():
+        for _n, lst in by_g.items():
             idx = np.linspace(0, len(lst) - 1, min(per, len(lst))).astype(int)
             sub.extend(lst[i] for i in idx)
         samples = sorted(sub, key=lambda s: (s["group"], s["t"]))
         log(f"smoke subset: {len(samples)} samples")
 
-    train_s, val_s, split_note, split_kind = split_samples(samples)
-    log(split_note + f" | train={len(train_s)} val={len(val_s)}")
-
-    # ---- load frames (threaded IO; cached locally on the SSD)
+    # ---- load frames (threaded IO; cached locally on the SSD) before splitting so storm stats are exact
     goes_paths = {p for s in samples for p in s["goes"].values()}
     radar_paths = {(p, s["radar_src"]) for s in samples for p in s["radar"].values() if p is not None}
     t0 = time.time()
@@ -576,10 +1534,21 @@ def main() -> int:
         radar_arr = dict(zip(rp, ex.map(lambda x: cached_radar(*x), rp)))
     log(f"loaded {len(goes_arr)} GOES + {len(radar_arr)} radar frames in {time.time() - t0:.1f}s")
 
+    train_s, val_s, bench_s, split_note, split_kind = split_samples(
+        samples, radar_arr=radar_arr, ckpt_dir=CKPT, persist_benchmark=not smoke
+    )
+    log(split_note + f" | train={len(train_s)} val={len(val_s)} benchmark={len(bench_s)}")
+
+    # Load shared live surface/local observations ONCE instead of reloading per live day over SMB
     surf_cache: dict[str, tuple] = {}
-    gmap = {g.name: g for g in groups}
+    shared_live_data: tuple | None = None
     for g in groups:
-        surf_cache[g.name] = (load_surface(g.surface_files), load_local(g.local_files))
+        if g.kind == "live":
+            if shared_live_data is None:
+                shared_live_data = (load_surface(g.surface_files), load_local(g.local_files))
+            surf_cache[g.name] = shared_live_data
+        else:
+            surf_cache[g.name] = (load_surface(g.surface_files), load_local(g.local_files))
 
     def radar_of(s, lead):
         p = s["radar"].get(lead)
@@ -590,83 +1559,193 @@ def main() -> int:
     import pandas as pd
 
     def featurize(lst):
+        if not lst:
+            return pd.DataFrame(columns=[*STAGE1_FEATURE_COLUMNS, "_persist_prate_t0", *STAGE1_TARGETS, "group"])
         rows = []
         for s in lst:
             frames = {o: goes_arr[p] for o, p in s["goes"].items()}
-            f = goes_features(frames)
             surf, local = surf_cache[s["group"]]
-            f.update(surface_features(surf, local, s["t"]))
-            hour = s["t"].hour + s["t"].minute / 60
-            f["hour_sin"] = math.sin(2 * math.pi * hour / 24); f["hour_cos"] = math.cos(2 * math.pi * hour / 24)
-            doy = s["t"].timetuple().tm_yday
-            f["doy_sin"] = math.sin(2 * math.pi * doy / 365.25); f["doy_cos"] = math.cos(2 * math.pi * doy / 365.25)
             r0 = radar_of(s, 0)
-            f["radar_site_max_t0"] = float(r0["site_refl_max"]) if r0 is not None else np.nan
-            f["_persist_prate_t0"] = float(r0["site_prate_max"]) if (r0 is not None and "site_prate_max" in r0) else np.nan
+            rm30 = radar_of(s, -30)
+            f = build_feature_row(frames, surf, local, s["t"], r0, rm30)
+            f["_persist_prate_t0"] = f["radar_site_prate_max_t0"]
             for lead in (30, 60):
                 r = radar_of(s, lead)
-                f[f"y_refl_{lead}"] = float(r["site_refl_max"]) if r is not None else np.nan
-                f[f"y_prate_{lead}"] = float(r["site_prate_max"]) if (r is not None and "site_prate_max" in r) else np.nan
+                f[f"y_refl_{lead}"] = max(0.0, float(r["site_refl_max"])) if r is not None else np.nan
+                f[f"y_prate_{lead}"] = max(0.0, float(r["site_prate_max"])) if (r is not None and "site_prate_max" in r) else np.nan
             f["group"] = s["group"]
             rows.append(f)
         return pd.DataFrame(rows)
 
     t0 = time.time()
     df_tr = featurize(train_s)
-    df_va = featurize(val_s) if val_s else df_tr.iloc[0:0]
-    ycols = [c for c in df_tr.columns if c.startswith("y_")]
-    feat_cols = [c for c in df_tr.columns if c not in ycols and not c.startswith("_") and c != "group"]
-    s1_dir = CKPT / "stage1_lgbm"
-    s1_dir.mkdir(parents=True, exist_ok=True)
-    stage1 = {"features": len(feat_cols), "targets": {}}
-    importances = {}
-    for tgt in ["y_refl_30", "y_refl_60", "y_prate_30", "y_prate_60"]:
-        tr = df_tr[np.isfinite(df_tr[tgt])]
-        if len(tr) < 10:
-            stage1["targets"][tgt] = {"skipped": f"only {len(tr)} labelled training rows"}
+    df_va = featurize(val_s)
+    df_bm = featurize(bench_s)
+    feat_cols = list(STAGE1_FEATURE_COLUMNS)
+    direct_feat_cols = list(STAGE1_DIRECT_FEATURE_COLUMNS)
+    schema_hash = stage1_schema_hash(feat_cols)
+
+    stage1: dict = {
+        "features": len(feat_cols),
+        "direct_features": len(direct_feat_cols),
+        "schema_hash": schema_hash,
+        "target_mode": "residual",
+        "targets": {},
+        "exceedance_classifiers": {},
+    }
+    importances: dict = {}
+    prob_thresholds: dict[str, float] = {}
+
+    lgb_reg_kw = dict(
+        n_estimators=60 if smoke else 600,
+        learning_rate=0.05,
+        num_leaves=15 if smoke else 31,
+        min_child_samples=5 if smoke else 20,
+        subsample=0.8,
+        subsample_freq=1,
+        colsample_bytree=0.8,
+        random_state=args.seed,
+        verbose=-1,
+    )
+
+    for tgt in STAGE1_TARGETS:
+        pers_col = "radar_site_max_t0" if "refl" in tgt else "radar_site_prate_max_t0"
+        tr_res = df_tr[np.isfinite(df_tr[tgt]) & np.isfinite(df_tr[pers_col])]
+        tr_dir = df_tr[np.isfinite(df_tr[tgt])]
+        if len(tr_res) < 10:
+            stage1["targets"][tgt] = {"skipped": f"only {len(tr_res)} paired t0->target training rows"}
             continue
-        # persistence baseline feature included: radar_site_max_t0
-        model = lgb.LGBMRegressor(n_estimators=60 if smoke else 600, learning_rate=0.05, num_leaves=15 if smoke else 31,
-                                  min_child_samples=5 if smoke else 20, subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
-                                  random_state=42, verbose=-1)
-        va = df_va[np.isfinite(df_va[tgt])] if len(df_va) else df_va
+
+        # 1. Primary residual-over-persistence regressor: learns (y - persistence_t0)
+        y_tr_delta = tr_res[tgt] - tr_res[pers_col]
+        model = lgb.LGBMRegressor(**lgb_reg_kw)
+        va_res = df_va[np.isfinite(df_va[tgt]) & np.isfinite(df_va[pers_col])] if len(df_va) else df_va
         fit_kw = {}
-        if len(va) >= 5 and not smoke:
-            fit_kw = {"eval_set": [(va[feat_cols], va[tgt])], "callbacks": [lgb.early_stopping(50, verbose=False)]}
-        model.fit(tr[feat_cols], tr[tgt], **fit_kw)
-        model.booster_.save_model(str(s1_dir / f"{tgt}.txt"))
+        if len(va_res) >= 5 and not smoke:
+            fit_kw = {
+                "eval_set": [(va_res[feat_cols], va_res[tgt] - va_res[pers_col])],
+                "callbacks": [lgb.early_stopping(50, verbose=False)],
+            }
+        model.fit(tr_res[feat_cols], y_tr_delta, **fit_kw)
+        atomic_lgb_save(model.booster_, s1_dir / f"{tgt}.txt")
         importances[tgt] = dict(sorted(zip(feat_cols, map(int, model.feature_importances_)), key=lambda kv: -kv[1])[:25])
-        res = {"train_rows": int(len(tr)), "val_rows": int(len(va))}
-        if len(va):
-            pred = model.predict(va[feat_cols])
-            y = va[tgt].to_numpy(dtype=float)
-            res.update(reg_metrics(y, pred))
-            if "refl" in tgt:
-                res["csi35"] = csi(y, pred, 35.0)
-                res["csi20"] = csi(y, pred, 20.0)
-            pers_col = "radar_site_max_t0" if "refl" in tgt else "_persist_prate_t0"
-            pers = va[pers_col].to_numpy(dtype=float) if pers_col in va.columns else None
-            if pers is not None and np.isfinite(pers).any():
-                pb = reg_metrics(y, pers)
-                if "refl" in tgt:
-                    pb["csi35"] = csi(y, pers, 35.0)
-                    pb["csi20"] = csi(y, pers, 20.0)
-                res["persistence_baseline"] = pb
-            clim = np.full_like(y, float(tr[tgt].mean()))
-            res["train_mean_baseline"] = reg_metrics(y, clim)
+
+        # 2. Satellite + surface direct fallback regressor (used when t0 radar is unavailable/offline)
+        if len(tr_dir) >= 10:
+            dmodel = lgb.LGBMRegressor(**lgb_reg_kw)
+            va_dir = df_va[np.isfinite(df_va[tgt])] if len(df_va) else df_va
+            dfit_kw = {}
+            if len(va_dir) >= 5 and not smoke:
+                dfit_kw = {
+                    "eval_set": [(va_dir[direct_feat_cols], va_dir[tgt])],
+                    "callbacks": [lgb.early_stopping(50, verbose=False)],
+                }
+            dmodel.fit(tr_dir[direct_feat_cols], tr_dir[tgt], **dfit_kw)
+            atomic_lgb_save(dmodel.booster_, s1_dir / f"direct_{tgt}.txt")
+
+        stage1["targets"][tgt] = {"train_rows": int(len(tr_res)), "val_rows": int(len(va_res)), "benchmark_rows": int(np.isfinite(df_bm[tgt]).sum()) if len(df_bm) else 0}
+
+    # 3. Binary storm-exceedance classifiers: P(>=20 dBZ) and P(>=35 dBZ) at +30/+60 min
+    lgb_clf_kw = dict(
+        objective="binary",
+        n_estimators=60 if smoke else 400,
+        learning_rate=0.05,
+        num_leaves=15 if smoke else 31,
+        min_child_samples=5 if smoke else 20,
+        subsample=0.8,
+        subsample_freq=1,
+        colsample_bytree=0.8,
+        class_weight="balanced",
+        random_state=args.seed,
+        verbose=-1,
+    )
+    for pname, tgt, thr_dbz in STAGE1_PROB_SPECS:
+        tr_c = df_tr[np.isfinite(df_tr[tgt])]
+        y_bin = (tr_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(int)
+        n_pos = int(y_bin.sum())
+        n_neg = int(len(y_bin) - n_pos)
+        if len(tr_c) < 10 or n_pos < 2 or n_neg < 2:
+            stage1["exceedance_classifiers"][pname] = {"skipped": f"insufficient class balance (pos={n_pos}, neg={n_neg})"}
+            continue
+        clf = lgb.LGBMClassifier(**lgb_clf_kw)
+        va_c = df_va[np.isfinite(df_va[tgt])] if len(df_va) else df_va
+        cfit_kw = {}
+        if len(va_c) >= 5 and not smoke:
+            yv_bin = (va_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(int)
+            if 0 < int(yv_bin.sum()) < len(yv_bin):
+                cfit_kw = {
+                    "eval_set": [(va_c[feat_cols], yv_bin)],
+                    "callbacks": [lgb.early_stopping(50, verbose=False)],
+                }
+        clf.fit(tr_c[feat_cols], y_bin, **cfit_kw)
+        atomic_lgb_save(clf.booster_, s1_dir / f"{pname}.txt")
+        pthr = 0.5
+        if len(va_c):
+            pv = np.clip(clf.booster_.predict(va_c[feat_cols].astype(float)), 0.0, 1.0)
+            pthr = best_prob_threshold((va_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(float), pv)
+        prob_thresholds[pname] = pthr
+        stage1["exceedance_classifiers"][pname] = {
+            "target": tgt,
+            "threshold_dbz": thr_dbz,
+            "train_rows": int(len(tr_c)),
+            "train_positives": n_pos,
+            "prob_threshold": pthr,
+        }
+
+    schema_meta = {
+        "schema_version": 2,
+        "schema_hash": schema_hash,
+        "target_mode": "residual",
+        "clip_min_zero": True,
+        "refl_max_clip": REFL_MAX_CLIP,
+        "feature_count": len(feat_cols),
+        "direct_feature_columns": direct_feat_cols,
+        "prob_thresholds": prob_thresholds,
+        "run_id": run_id,
+    }
+    atomic_write_json(s1_dir / "feature_columns.json", feat_cols)
+    atomic_write_json(s1_dir / "direct_feature_columns.json", direct_feat_cols)
+    atomic_write_json(s1_dir / "schema_meta.json", schema_meta)
+    atomic_write_json(s1_dir / "feature_importances.json", importances)
+
+    # Evaluate staged Stage 1 bundle through the exact shared inference code path
+    cand_s1_bundle = load_stage1_bundle(s1_dir)
+    va_s1_eval = evaluate_stage1_split(cand_s1_bundle, df_va)
+    bm_s1_eval = evaluate_stage1_split(cand_s1_bundle, df_bm)
+
+    for tgt in STAGE1_TARGETS:
+        if tgt not in cand_s1_bundle["models"]:
+            continue
+        res = dict(stage1["targets"].get(tgt, {}))
+        if tgt in va_s1_eval.get("targets", {}):
+            res.update(va_s1_eval["targets"][tgt])
+            y_va = df_va[tgt].to_numpy(dtype=float)
+            fin_va = np.isfinite(y_va)
+            if fin_va.any():
+                clim = np.full(int(fin_va.sum()), float(df_tr[tgt].dropna().mean()))
+                res["train_mean_baseline"] = reg_metrics(y_va[fin_va], clim)
+        if tgt in bm_s1_eval.get("targets", {}):
+            res["benchmark"] = bm_s1_eval["targets"][tgt]
         stage1["targets"][tgt] = res
         log(f"stage1 {tgt}: {json.dumps({k: v for k, v in res.items() if not isinstance(v, dict)})}")
-    (s1_dir / "feature_importances.json").write_text(json.dumps(importances, indent=2), encoding="utf-8")
-    (s1_dir / "metrics.json").write_text(json.dumps(stage1, indent=2), encoding="utf-8")
-    (s1_dir / "feature_columns.json").write_text(json.dumps(feat_cols, indent=2), encoding="utf-8")
+
+    for pname, _tgt, _thr in STAGE1_PROB_SPECS:
+        if pname not in cand_s1_bundle["prob_models"]:
+            continue
+        info = dict(stage1["exceedance_classifiers"].get(pname, {}))
+        if pname in va_s1_eval.get("exceedance", {}):
+            info["val"] = va_s1_eval["exceedance"][pname]
+        if pname in bm_s1_eval.get("exceedance", {}):
+            info["benchmark"] = bm_s1_eval["exceedance"][pname]
+        stage1["exceedance_classifiers"][pname] = info
+
     stage1["elapsed_s"] = round(time.time() - t0, 1)
     stage1["model_dir"] = str(s1_dir)
+    atomic_write_json(s1_dir / "metrics.json", stage1)
 
     # ======================= Stage 2: U-Net =======================
     import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    from torch.utils.data import DataLoader, Dataset
+    from torch.utils.data import DataLoader
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"stage2 device: {device} {torch.cuda.get_device_name(0) if device.type == 'cuda' else ''}")
@@ -681,96 +1760,34 @@ def main() -> int:
     g_std = (np.nanstd(stack, axis=(0, 2, 3)) + 1e-3).astype(np.float32)
     del stack
 
-    OUT_CH = ["refl_p30", "refl_p60", "prate_p30"]
-    REFL_SCALE = 70.0
-
-    class DS(Dataset):
-        def __init__(self, lst):
-            self.lst = lst
-
-        def __len__(self):
-            return len(self.lst)
-
-        def __getitem__(self, i):
-            s = self.lst[i]
-            frames = {o: goes_arr[s["goes"][o]] for o in HIST_OFFSETS}
-            x = normalize_goes_stack(frames, g_mean, g_std)
-            y = np.zeros((3, OUT_H, OUT_W), np.float32)
-            m = np.zeros((3, OUT_H, OUT_W), np.float32)
-            for ci, (lead, key) in enumerate([(30, "refl"), (60, "refl"), (30, "prate")]):
-                r = radar_of(s, lead)
-                if r is None or key not in r:
-                    continue
-                a = r[key].astype(np.float32)
-                ok = np.isfinite(a)
-                if key == "refl":
-                    # NaN reflectivity in MRMS = no echo / no coverage below detection: treat as 0 dBZ where the
-                    # radar frame exists, but only inside coverage; NEXRAD grids have NaN outside 300 km -> mask those.
-                    if s["radar_src"] == "nexrad_gridded":
-                        y[ci][ok] = np.clip(a[ok], 0, None) / REFL_SCALE
-                        m[ci][ok] = 1.0
-                    else:
-                        y[ci] = np.clip(np.nan_to_num(a, nan=0.0), 0, None) / REFL_SCALE
-                        m[ci] = 1.0
-                else:
-                    y[ci][ok] = np.log1p(a[ok]) / math.log1p(100.0)
-                    m[ci][ok] = 1.0
-            return torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(m)
-
     UNet = build_unet()
 
     def masked_loss(pred, y, m):
         # reflectivity channels: weighted MSE emphasising strong echoes; precip: L1 in log space
-        w = m * (1.0 + 4.0 * (y > 20.0 / REFL_SCALE).float())
+        w = m * (1.0 + 4.0 * (y > WET_DBZ_THRESHOLD / REFL_SCALE).float())
         se = ((pred[:, :2] - y[:, :2]) ** 2 * w[:, :2]).sum() / w[:, :2].sum().clamp(min=1.0)
         l1 = ((pred[:, 2:] - y[:, 2:]).abs() * m[:, 2:]).sum() / m[:, 2:].sum().clamp(min=1.0)
         return se + 0.5 * l1
 
     epochs = args.epochs if args.epochs else (2 if smoke else 12)
     batch = 8
+    gen = torch.Generator()
+    gen.manual_seed(args.seed)
     model = UNet().to(device)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
-    dl_tr = DataLoader(DS(train_s), batch_size=batch, shuffle=True, num_workers=args.workers, pin_memory=device.type == "cuda")
-    dl_va = DataLoader(DS(val_s), batch_size=batch, shuffle=False, num_workers=args.workers) if val_s else None
+    dl_tr = DataLoader(
+        Stage2Dataset(train_s, goes_arr, radar_arr, g_mean, g_std),
+        batch_size=batch,
+        shuffle=True,
+        num_workers=args.workers,
+        pin_memory=device.type == "cuda",
+        generator=gen,
+    )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * len(dl_tr)))
-    s2_dir = CKPT / "stage2_unet"
-    s2_dir.mkdir(parents=True, exist_ok=True)
     use_amp = device.type == "cuda"
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
-
-    def evaluate():
-        model.eval()
-        P = [[] for _ in OUT_CH]; Y = [[] for _ in OUT_CH]
-        sample_imgs = None
-        with torch.no_grad():
-            for x, y, m in (dl_va or []):
-                x = x.to(device, non_blocking=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    p = model(x)
-                p = p.float().cpu().numpy(); y = y.numpy(); m = m.numpy()
-                for ci in range(3):
-                    ok = m[:, ci] > 0
-                    P[ci].append(p[:, ci][ok]); Y[ci].append(y[:, ci][ok])
-                if sample_imgs is None:
-                    sample_imgs = (x.float().cpu().numpy()[0], p[0], y[0], m[0])
-        res = {}
-        for ci, name in enumerate(OUT_CH):
-            if not P[ci] or sum(len(a) for a in P[ci]) == 0:
-                res[name] = {"n_pixels": 0}
-                continue
-            pp = np.concatenate(P[ci]); yy = np.concatenate(Y[ci])
-            if name.startswith("refl"):
-                pp = pp * REFL_SCALE; yy = yy * REFL_SCALE
-                r = reg_metrics(yy, pp)
-                r["csi35"] = csi(yy, pp, 35.0); r["csi20"] = csi(yy, pp, 20.0)
-            else:
-                pp = np.expm1(pp * math.log1p(100.0)); yy = np.expm1(yy * math.log1p(100.0))
-                r = reg_metrics(yy, pp)
-            r["n_pixels"] = r.pop("n", 0)
-            res[name] = r
-        return res, sample_imgs
 
     history = []
     best_score = float("inf")
@@ -789,64 +1806,69 @@ def main() -> int:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step(); sched.step()
             tot += float(loss.detach()); nb += 1
-        vm, _ = evaluate() if dl_va else ({}, None)
-        score = vm.get("refl_p30", {}).get("rmse", tot / max(nb, 1)) if vm else tot / max(nb, 1)
-        history.append({"epoch": ep, "train_loss": tot / max(nb, 1), "val_refl_p30_rmse": vm.get("refl_p30", {}).get("rmse")})
-        log(f"stage2 epoch {ep}/{epochs} train_loss={tot / max(nb, 1):.4f} val_refl_p30_rmse={vm.get('refl_p30', {}).get('rmse')}")
-        ck = {"model": model.state_dict(), "epoch": ep, "g_mean": g_mean, "g_std": g_std, "out_channels": OUT_CH,
-              "input": "4 GOES frames (t-30,-20,-10,0) x 7 bands, resized to (232,368)", "refl_scale": REFL_SCALE, "run_id": run_id}
-        torch.save(ck, s2_dir / "last.pt")
-        if score < best_score:
-            best_score = score
-            torch.save(ck, best_path)
+        vm, _ = evaluate_stage2_model(
+            model, val_s, goes_arr, radar_arr, g_mean, g_std, device=device, batch_size=batch, workers=args.workers
+        ) if val_s else ({}, None)
+        score = (vm.get("refl_p30") or {}).get("rmse")
+        if score is None:
+            score = tot / max(nb, 1)
+        history.append({"epoch": ep, "train_loss": tot / max(nb, 1), "val_refl_p30_rmse": (vm.get("refl_p30") or {}).get("rmse")})
+        log(f"stage2 epoch {ep}/{epochs} train_loss={tot / max(nb, 1):.4f} val_refl_p30_rmse={(vm.get('refl_p30') or {}).get('rmse')}")
+        ck = {
+            "model": model.state_dict(),
+            "epoch": ep,
+            "seed": args.seed,
+            "g_mean": g_mean,
+            "g_std": g_std,
+            "out_channels": OUT_CH,
+            "input": "4 GOES frames (t-30,-20,-10,0) x 7 bands, resized to (232,368)",
+            "refl_scale": REFL_SCALE,
+            "prate_scale": PRATE_SCALE,
+            "run_id": run_id,
+        }
+        atomic_torch_save(ck, s2_dir / "last.pt")
+        if math.isfinite(float(score)) and score < best_score:
+            best_score = float(score)
+            atomic_torch_save(ck, best_path)
+
     best_epoch = epochs
+    if not best_path.is_file() and (s2_dir / "last.pt").is_file():
+        atomic_copy(s2_dir / "last.pt", best_path)
     if best_path.exists():
         best_ck = torch.load(best_path, map_location=device, weights_only=False)
         model.load_state_dict(best_ck["model"])
         best_epoch = int(best_ck.get("epoch", epochs))
-    val_metrics, sample_imgs = evaluate() if dl_va else ({}, None)
-    peak_vram = torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None
-    stage2 = {"device": str(device), "params": n_params, "epochs": epochs, "best_epoch": best_epoch,
-              "train_samples": len(train_s), "val_samples": len(val_s),
-              "history": history, "val_metrics": val_metrics, "best_checkpoint": str(best_path), "peak_vram_mib": peak_vram,
-              "elapsed_s": round(time.time() - t0, 1), "amp": "bfloat16" if use_amp else "off"}
 
-    # persistence baselines for +30/+60 reflectivity and +30 precip maps on validation (matching valid pixel masks)
-    if val_s:
-        for lead, bkey in ((30, "persistence_baseline_refl_p30"), (60, "persistence_baseline_refl_p60")):
-            ys, ps = [], []
-            for s in val_s:
-                rt, r0 = radar_of(s, lead), radar_of(s, 0)
-                if rt is None or r0 is None:
-                    continue
-                at, a0 = rt["refl"].astype(np.float32), r0["refl"].astype(np.float32)
-                if s["radar_src"] == "nexrad_gridded":
-                    ok = np.isfinite(at) & np.isfinite(a0)
-                    if not ok.any():
-                        continue
-                    ys.append(np.clip(at[ok], 0, None))
-                    ps.append(np.clip(a0[ok], 0, None))
-                else:
-                    ys.append(np.clip(np.nan_to_num(at, nan=0.0), 0, None).ravel())
-                    ps.append(np.clip(np.nan_to_num(a0, nan=0.0), 0, None).ravel())
-            if ys:
-                yy, pp = np.concatenate(ys), np.concatenate(ps)
-                pb = reg_metrics(yy, pp)
-                pb["csi35"] = csi(yy, pp, 35.0)
-                pb["csi20"] = csi(yy, pp, 20.0)
-                stage2[bkey] = pb
-        ys_pr, ps_pr = [], []
-        for s in val_s:
-            rt, r0 = radar_of(s, 30), radar_of(s, 0)
-            if rt is None or r0 is None or "prate" not in rt or "prate" not in r0:
-                continue
-            at, a0 = rt["prate"].astype(np.float32), r0["prate"].astype(np.float32)
-            ok = np.isfinite(at) & np.isfinite(a0)
-            if ok.any():
-                ys_pr.append(at[ok])
-                ps_pr.append(a0[ok])
-        if ys_pr:
-            stage2["persistence_baseline_prate_p30"] = reg_metrics(np.concatenate(ys_pr), np.concatenate(ps_pr))
+    val_metrics, sample_imgs = evaluate_stage2_model(
+        model, val_s, goes_arr, radar_arr, g_mean, g_std, device=device, batch_size=batch, workers=args.workers
+    ) if val_s else ({}, None)
+    bench_metrics, bench_imgs = evaluate_stage2_model(
+        model, bench_s, goes_arr, radar_arr, g_mean, g_std, device=device, batch_size=batch, workers=args.workers
+    ) if bench_s else ({}, None)
+    if sample_imgs is None:
+        sample_imgs = bench_imgs
+
+    peak_vram = torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None
+    stage2: dict = {
+        "device": str(device),
+        "params": n_params,
+        "epochs": epochs,
+        "best_epoch": best_epoch,
+        "seed": args.seed,
+        "train_samples": len(train_s),
+        "val_samples": len(val_s),
+        "benchmark_samples": len(bench_s),
+        "history": history,
+        "val_metrics": val_metrics,
+        "benchmark_metrics": bench_metrics,
+        "best_checkpoint": str(best_path),
+        "peak_vram_mib": peak_vram,
+        "elapsed_s": round(time.time() - t0, 1),
+        "amp": "bfloat16" if use_amp else "off",
+    }
+    stage2.update(stage2_persistence_baselines(val_s, radar_of))
+    if bench_s:
+        stage2["benchmark_persistence"] = stage2_persistence_baselines(bench_s, radar_of)
 
     if sample_imgs is not None:
         try:
@@ -870,42 +1892,91 @@ def main() -> int:
             plt.close(fig)
         except Exception as e:
             log(f"val_sample.png failed: {e!r}")
-    (s2_dir / "latest_metrics.json").write_text(json.dumps(stage2, indent=2, default=float), encoding="utf-8")
-    shutil.copy2(s2_dir / "latest_metrics.json", run_dir / "stage2_metrics.json")
-    shutil.copy2(s1_dir / "metrics.json", run_dir / "stage1_metrics.json")
 
-    # ======================= wrap-up =======================
-    del model, opt, dl_tr, dl_va
+    atomic_write_json(s2_dir / "latest_metrics.json", stage2, default=float)
+    atomic_copy(s2_dir / "latest_metrics.json", run_dir / "stage2_metrics.json")
+    atomic_copy(s1_dir / "metrics.json", run_dir / "stage1_metrics.json")
+
+    # ======================= promotion gate =======================
+    eval_samples = bench_s if bench_s else val_s
+    eval_df = df_bm if len(bench_s) else df_va
+    eval_cand_s2 = bench_metrics if bench_s else val_metrics
+    promotion = decide_promotion(
+        smoke=smoke,
+        no_promote=args.no_promote,
+        force_promote=args.force_promote,
+        cand_s1_bundle=cand_s1_bundle,
+        cand_s2_metrics=eval_cand_s2,
+        eval_df=eval_df,
+        eval_samples=eval_samples,
+        goes_arr=goes_arr,
+        radar_arr=radar_arr,
+        device=device,
+        workers=args.workers,
+        active_info=active_before,
+    )
+    promotion["eval_split"] = "benchmark" if bench_s else "val"
+
+    del model, opt, dl_tr
     import gc
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    ptr_written = None
+    if promotion.get("promoted"):
+        ptr_written = promote_staged_run(run_id, run_dir, active_before.get("run_id"))
+        promotion["pointer"] = ptr_written
+        log(f"PROMOTED run {run_id} -> {CURRENT_PTR} ({promotion.get('reason')})")
+    else:
+        log(f"NOT PROMOTED run {run_id}: {promotion.get('reason')}")
+
+    active_after = resolve_active_checkpoints(CKPT)
     summary = {
         "timestamp_local": dt.datetime.now().isoformat(timespec="seconds"),
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "run_id": run_id,
         "smoke_test": smoke,
+        "seed": args.seed,
         "data_root": str(root),
         "groups": counts,
         "samples_used": len(samples),
-        "split": {"kind": split_kind, "note": split_note, "train_samples": len(train_s), "val_samples": len(val_s),
-                  "train_groups": sorted({s["group"] for s in train_s}), "val_groups": sorted({s["group"] for s in val_s})},
+        "split": {
+            "kind": split_kind,
+            "note": split_note,
+            "train_samples": len(train_s),
+            "val_samples": len(val_s),
+            "benchmark_samples": len(bench_s),
+            "train_groups": sorted({s["group"] for s in train_s}),
+            "val_groups": sorted({s["group"] for s in val_s}),
+            "benchmark_groups": sorted({s["group"] for s in bench_s}),
+        },
         "stage1_lgbm": stage1,
         "stage2_unet": stage2,
-        "best_checkpoints": {"stage1": [str(p) for p in sorted(s1_dir.glob("y_*.txt"))], "stage2": str(best_path)},
+        "promotion": promotion,
+        "active_checkpoints": {
+            "run_id": active_after.get("run_id"),
+            "source": active_after.get("source"),
+            "stage1_dir": str(active_after.get("stage1_dir")),
+            "stage2_best": str(active_after.get("stage2_best")),
+        },
+        "best_checkpoints": {
+            "stage1": [str(p) for p in sorted(s1_dir.glob("y_*.txt"))],
+            "stage2": str(best_path),
+        },
         "elapsed_s": round(time.time() - t_start, 1),
     }
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
-    tmp = CKPT / "latest_summary.json.tmp"
-    tmp.write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
-    os.replace(tmp, CKPT / "latest_summary.json")
+    atomic_write_json(run_dir / "summary.json", summary, default=float)
+    if smoke:
+        atomic_write_json(CKPT / "latest_smoke_summary.json", summary, default=float)
+    else:
+        atomic_write_json(CKPT / "latest_summary.json", summary, default=float)
 
-    # prune: keep last 5 timestamped run dirs; keep last 5 stage2 epoch snapshots if any
-    runs = sorted((CKPT / "runs").glob("*"), key=lambda p: p.name)
-    for old in runs[:-5]:
-        shutil.rmtree(old, ignore_errors=True)
-    log(f"done in {summary['elapsed_s']}s; summary -> {CKPT / 'latest_summary.json'}")
+    pruned_runs = prune_run_dirs(CKPT, keep_full=5, keep_smoke=2)
+    if pruned_runs:
+        log(f"pruned old run dirs: {pruned_runs}")
+    target_summary = CKPT / ("latest_smoke_summary.json" if smoke else "latest_summary.json")
+    log(f"done in {summary['elapsed_s']}s; promoted={promotion.get('promoted')} summary -> {target_summary}")
     return 0
 
 

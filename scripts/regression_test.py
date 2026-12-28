@@ -428,6 +428,291 @@ def test_trainer() -> None:
         check("unet random input finite", bool(torch.isfinite(yr).all()))
         check("unet random input bounded", float(yr.abs().max()) < 100.0, str(float(yr.abs().max())))
 
+    # ---- Wave 1 checks: shared Stage 1 feature contract, splits, clamping, pruning, anomalies
+    synth_frames = {o: np.full((7, tw.OUT_H, tw.OUT_W), 275.0, dtype=np.float16) for o in tw.HIST_OFFSETS}
+    t_now = dt.datetime(2026, 6, 1, 18, 0, 0)
+    row_empty = tw.build_feature_row(synth_frames, None, None, t_now, None, None)
+    row_alias = inf.build_stage1_row(synth_frames, None, None, t_now, None, None)
+    check(
+        "shared stage1 row emits all canonical columns when sensors absent",
+        list(row_empty.keys()) == tw.STAGE1_FEATURE_COLUMNS and len(tw.STAGE1_FEATURE_COLUMNS) >= 124,
+        str(len(row_empty)),
+    )
+    check(
+        "infer_live build_stage1_row delegates identically to train_weather",
+        list(row_alias.keys()) == list(row_empty.keys())
+        and all(
+            (math.isnan(row_alias[k]) and math.isnan(row_empty[k])) or abs(row_alias[k] - row_empty[k]) < 1e-9
+            for k in row_empty
+        ),
+    )
+    check(
+        "surface_features pre-populates sfc_* and local_* keys as NaN",
+        all(k in row_empty and math.isnan(row_empty[k]) for k in ("sfc_tmpf", "sfc_gust", "local_temp", "local_pres_trend1h")),
+    )
+
+    k1 = inf.anomaly_key("stale_mrms", t0=None, now=dt.datetime(2026, 6, 1, 10, 15))
+    k2 = inf.anomaly_key("stale_mrms", t0=None, now=dt.datetime(2026, 6, 1, 11, 15))
+    ks = inf.anomaly_key("stale_mrms", t0=dt.datetime(2026, 6, 1, 10, 0), horizon=30)
+    check("timeless anomaly key buckets by UTC hour", k1 != k2 and "run_hour:2026-06-01T10" in k1, f"{k1} vs {k2}")
+    check("slot anomaly key stays slot-scoped", ks == "stale_mrms|2026-06-01T10:00:00Z|30", ks)
+
+    wm_eval = tw.full_refl_eval(
+        np.array([0.0, 0.0, 25.0, 40.0]),
+        np.array([0.0, 1.0, 24.0, 36.0]),
+        np.array([0.0, 0.0, 20.0, 30.0]),
+    )
+    check("wet_only subset counts only >=20 dBZ cases", wm_eval["wet_only"]["n"] == 2, str(wm_eval["wet_only"]))
+    check("wet_only csi35 computed", wm_eval["wet_only"]["csi35"]["hits"] == 1, str(wm_eval["wet_only"]["csi35"]))
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        # 1. live_day_surface_files prefers surface_asos_daily.csv over 144 snapshots
+        day_dir = tdir / "live" / "2026" / "06" / "01"
+        day_dir.mkdir(parents=True)
+        (day_dir / "surface_asos_0000.csv").write_text("station,valid,tmpf\nAAAA,2026-06-01 00:00,70\n", encoding="utf-8")
+        (day_dir / "surface_asos_0010.csv").write_text("station,valid,tmpf\nAAAA,2026-06-01 00:10,70\n", encoding="utf-8")
+        (day_dir / "surface_asos_daily.csv").write_text("station,valid,tmpf\nAAAA,2026-06-01 00:10,70\n", encoding="utf-8")
+        picked = tw.live_day_surface_files(day_dir)
+        check("live_day_surface_files prefers daily csv", picked == [day_dir / "surface_asos_daily.csv"], str(picked))
+
+        # 2. cached_radar clamps sub-zero clear-air dBZ (-8.5) to 0.0 when torch is available
+        if torch is not None:
+            old_fc = tw.FRAME_CACHE
+            try:
+                tw.FRAME_CACHE = tdir / "frame_cache"
+                rpath = tdir / "mrms" / "20260601_1200.npz"
+                rpath.parent.mkdir(parents=True)
+                neg_grid = np.full((tw.NLAT, tw.NLON), -8.5, dtype=np.float16)
+                np.savez_compressed(rpath, reflectivity=neg_grid)
+                cr = tw.cached_radar(rpath, "mrms")
+                check("cached_radar clamps negative clear-air dBZ to 0.0", float(cr["site_refl_max"]) == 0.0, str(cr["site_refl_max"]))
+            finally:
+                tw.FRAME_CACHE = old_fc
+
+        # 3. stratified split + persisted fixed benchmark across growing live days
+        fake_samples = []
+        fake_radar = {}
+        base_t = dt.datetime(2025, 5, 1, 0, 0)
+        for gi, (gname, gkind, peak) in enumerate([
+            ("ev_storm_a", "historical", 42.0),
+            ("ev_storm_b", "historical", 48.0),
+            ("ev_storm_c", "historical", 36.0),
+            ("ev_storm_d", "historical", 52.0),
+            ("live_2026-06-01", "live", 0.0),
+            ("live_2026-06-02", "live", 0.0),
+            ("live_2026-06-03", "live", 0.0),
+        ]):
+            for si in range(4):
+                rp = Path(f"/synth/{gname}/{si}.npz")
+                fake_radar[(rp, "mrms")] = {"site_refl_max": np.float32(peak)}
+                fake_samples.append({
+                    "group": gname,
+                    "kind": gkind,
+                    "t": base_t + dt.timedelta(days=gi * 5, minutes=si * 10),
+                    "radar_src": "mrms",
+                    "goes": {},
+                    "radar": {0: rp, 30: rp, 60: rp},
+                })
+        ckpt_tmp = tdir / "ckpts"
+        tr1, va1, bm1, _note1, skind1 = tw.split_samples(fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_tmp, persist_benchmark=True)
+        tr_g = {s["group"] for s in tr1}
+        va_g = {s["group"] for s in va1}
+        bm_g = {s["group"] for s in bm1}
+        check("stratified split kind", skind1 == "stratified_event_day", skind1)
+        check("stratified splits pairwise disjoint", not (tr_g & va_g) and not (tr_g & bm_g) and not (va_g & bm_g))
+        check("val includes storm group", any(g.startswith("ev_storm_") for g in va_g), str(va_g))
+        check("benchmark includes storm group", any(g.startswith("ev_storm_") for g in bm_g), str(bm_g))
+        check("train includes live day", any(g.startswith("live_") for g in tr_g), str(tr_g))
+
+        # Add a new live day and verify benchmark_groups.json keeps benchmark identical
+        rp_new = Path("/synth/live_2026-06-04/0.npz")
+        fake_radar[(rp_new, "mrms")] = {"site_refl_max": np.float32(0.0)}
+        fake_samples_day2 = [*fake_samples, {
+            "group": "live_2026-06-04",
+            "kind": "live",
+            "t": base_t + dt.timedelta(days=50),
+            "radar_src": "mrms",
+            "goes": {},
+            "radar": {0: rp_new, 30: rp_new, 60: rp_new},
+        }]
+        _tr2, _va2, bm2, _note2, _skind2 = tw.split_samples(fake_samples_day2, radar_arr=fake_radar, ckpt_dir=ckpt_tmp, persist_benchmark=True)
+        check("persisted benchmark stays fixed as live days grow", {s["group"] for s in bm2} == bm_g, f"{bm_g} vs {{s['group'] for s in bm2}}")
+
+        # 4. prune_run_dirs never deletes active or rollback run_ids
+        runs_dir = ckpt_tmp / "runs"
+        for rid in ("20260101_050000", "20260102_050000", "20260103_050000", "20260104_050000",
+                    "20260105_050000", "20260106_050000", "20260107_050000",
+                    "20260107_060000_smoke", "20260107_070000_smoke", "20260107_080000_smoke"):
+            (runs_dir / rid).mkdir(parents=True, exist_ok=True)
+        tw.atomic_write_json(ckpt_tmp / "current.json", {"run_id": "20260101_050000", "previous_run_id": "20260102_050000"})
+        tw.prune_run_dirs(ckpt_tmp, keep_full=3, keep_smoke=1)
+        remaining = {p.name for p in runs_dir.iterdir()}
+        check(
+            "prune_run_dirs protects active and previous_run_id",
+            "20260101_050000" in remaining and "20260102_050000" in remaining and len([x for x in remaining if x.endswith("_smoke")]) == 1,
+            str(sorted(remaining)),
+        )
+
+
+def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float) -> None:
+    import numpy as np
+    goes_dir.mkdir(parents=True, exist_ok=True)
+    mrms_dir.mkdir(parents=True, exist_ok=True)
+    doy = slot.timetuple().tm_yday
+    gfile = goes_dir / f"OR_ABI-L2-MCMIPC-M6_G19_s{slot.year:04d}{doy:03d}{slot.hour:02d}{slot.minute:02d}150.npz"
+    if not gfile.exists():
+        # colder cloud tops when peak_dbz is higher so features have realistic signal
+        ir_temp = 285.0 - 1.2 * peak_dbz
+        bands = np.full((7, 24, 36), ir_temp, dtype=np.float16)
+        bands[0] = np.float16(0.25)
+        np.savez_compressed(gfile, bands=bands)
+    mfile = mrms_dir / f"{slot:%Y%m%d_%H%M}.npz"
+    if not mfile.exists():
+        refl = np.zeros((nlat, nlon), dtype=np.float16)
+        pr = np.zeros((nlat, nlon), dtype=np.float16)
+        if peak_dbz > 0:
+            r_mid, c_mid = nlat // 2, nlon // 2
+            refl[max(0, r_mid - 2):r_mid + 3, max(0, c_mid - 2):c_mid + 3] = np.float16(peak_dbz)
+            pr[max(0, r_mid - 2):r_mid + 3, max(0, c_mid - 2):c_mid + 3] = np.float16(prate)
+        else:
+            refl[:, :] = np.float16(np.nan)
+        np.savez_compressed(mfile, reflectivity=refl, precip_rate=pr, missing=np.array([], dtype=str))
+
+
+def test_end_to_end_pipeline() -> None:
+    """Synthetic CPU-only end-to-end test: smoke isolation -> full train & promote -> live infer & score -> schema guard."""
+    import json
+    try:
+        import numpy as np  # noqa: F401
+        import pandas as pd  # noqa: F401
+        import sklearn  # noqa: F401
+        import lightgbm as lgb  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError as exc:
+        skip("end-to-end synthetic train+infer pipeline", f"missing optional ML package: {exc.name}")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        data_dir = base / "data"
+        work_dir = base / "work"
+        step_deg = 0.1
+        nlat = int(round(4.0 / step_deg))
+        nlon = int(round(6.0 / step_deg))
+
+        # 3 historical storm events (16 slots -> 7 paired +60 samples/event so all +30/+60 targets >= 10 train rows)
+        for idx, (ev_name, base_peak) in enumerate([
+            ("20240501_storm1", 38.0),
+            ("20240515_storm2", 44.0),
+            ("20240601_storm3", 26.0),
+        ]):
+            t0 = dt.datetime(2024, 5, 1 + idx * 10, 18, 0)
+            ev_dir = data_dir / "historical" / ev_name
+            surf_rows = ["station,valid,tmpf,dwpf,relh,sknt,gust,alti,vsby"]
+            for k in range(16):
+                ts = t0 + dt.timedelta(minutes=10 * k)
+                pk = base_peak if (2 <= k <= 12) else 8.0
+                _write_synth_slot(ev_dir / "goes", ev_dir / "mrms", ts, nlat, nlon, pk, max(0.0, (pk - 15.0) * 0.6))
+                surf_rows.append(f"AAAA,{ts:%Y-%m-%d %H:%M},{72.0 - 0.3 * k},64.0,75.0,12.0,20.0,29.85,8.0")
+            (ev_dir / "surface_asos.csv").write_text("\n".join(surf_rows) + "\n", encoding="utf-8")
+
+        # 2 live days anchored to current UTC so infer_live --backfill-score-recent scores matured +30/+60 slots
+        now_utc = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
+        now_slot = now_utc - dt.timedelta(minutes=now_utc.minute % 10)
+        yday_start = (now_slot - dt.timedelta(days=1)).replace(hour=12, minute=0)
+        live_windows = [
+            [yday_start + dt.timedelta(minutes=10 * k) for k in range(16)],
+            [now_slot - dt.timedelta(minutes=10 * k) for k in range(16, 0, -1)],
+        ]
+        by_day_surf: dict[Path, list[str]] = {}
+        by_day_local: dict[Path, list[str]] = {}
+        for wi, slots in enumerate(live_windows):
+            for k, ts in enumerate(slots):
+                day_dir = data_dir / "live" / f"{ts:%Y}" / f"{ts:%m}" / f"{ts:%d}"
+                pk = 24.0 if (wi == 0 and 4 <= k <= 8) else 0.0
+                _write_synth_slot(day_dir / "goes", day_dir / "mrms", ts, nlat, nlon, pk, 1.5 if pk > 0 else 0.0)
+                by_day_surf.setdefault(day_dir, ["station,valid,tmpf,dwpf,relh,sknt,gust,alti,vsby"]).append(
+                    f"AAAA,{ts:%Y-%m-%d %H:%M},55.0,41.0,60.0,5.0,M,30.12,10.0"
+                )
+                by_day_local.setdefault(day_dir, []).append(json.dumps({
+                    "eventDate": ts.isoformat() + "Z",
+                    "temperatureOutdoor": 56.0 + 0.1 * k,
+                    "dewpoint": 42.0,
+                    "humidityOutdoor": 58.0,
+                    "barometricPressureRelative": 30.10,
+                    "windSpeed": 4.0,
+                    "rainHourly": 0.0,
+                    "solarRadiation": 200.0,
+                }))
+        for day_dir, lines in by_day_surf.items():
+            (day_dir / "surface_asos_daily.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for day_dir, lines in by_day_local.items():
+            (day_dir / "local_station.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        e2e_env = apply_synth_env({
+            "CUDA_VISIBLE_DEVICES": "",
+            "WEATHER_ML_ROOT": str(work_dir),
+            "WEATHER_ML_DATA_ROOT": str(data_dir),
+            "WEATHER_ML_GRID_STEP": str(step_deg),
+        })
+
+        # Step A: --smoke-test must never create current.json or latest_summary.json
+        p_smoke = run_py([str(TRAINER_SRC / "train_weather.py"), "--smoke-test", "--epochs", "1"], e2e_env)
+        check("e2e smoke-test exits 0", p_smoke.returncode == 0, (p_smoke.stdout + p_smoke.stderr)[-1200:])
+        check("e2e smoke-test writes latest_smoke_summary.json", (work_dir / "checkpoints" / "latest_smoke_summary.json").is_file())
+        check("e2e smoke-test does NOT create current.json", not (work_dir / "checkpoints" / "current.json").exists())
+        check("e2e smoke-test does NOT touch latest_summary.json", not (work_dir / "checkpoints" / "latest_summary.json").exists())
+
+        # Step B: full training run stages artifacts and promotes current.json atomically
+        p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7"], e2e_env)
+        check("e2e full train exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
+        ptr_path = work_dir / "checkpoints" / "current.json"
+        summ_path = work_dir / "checkpoints" / "latest_summary.json"
+        check("e2e full train writes current.json", ptr_path.is_file())
+        check("e2e full train writes latest_summary.json", summ_path.is_file())
+        ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
+        summ = json.loads(summ_path.read_text(encoding="utf-8"))
+        check("e2e run promoted", summ.get("promotion", {}).get("promoted") is True, str(summ.get("promotion")))
+        s1_promoted = work_dir / "checkpoints" / ptr["stage1_dir"]
+        check("e2e residual, direct, and exceedance models staged",
+              (s1_promoted / "y_refl_30.txt").is_file()
+              and (s1_promoted / "direct_y_refl_30.txt").is_file()
+              and (s1_promoted / "prob_refl20_30.txt").is_file()
+              and (s1_promoted / "schema_meta.json").is_file())
+
+        # Step C: live CPU inference + retrospective scoring
+        p_infer = run_py([str(TRAINER_SRC / "infer_live.py"), "--backfill-score-recent"], e2e_env)
+        check("e2e infer_live exits 0", p_infer.returncode == 0, (p_infer.stdout + p_infer.stderr)[-1200:])
+        rollup = json.loads((work_dir / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
+        check("e2e rollup status ok", rollup.get("status") == "ok", str(rollup.get("status")))
+        check("e2e rollup uses current.json", (rollup.get("model") or {}).get("checkpoint_source") == "current.json", str(rollup.get("model")))
+        lf = rollup.get("latest_forecast") or {}
+        check("e2e zero absent schema columns", lf.get("stage1_absent_columns") == [], str(lf.get("stage1_absent_columns")))
+        s1_vals = list((lf.get("stage1") or {}).values())
+        check("e2e stage1 predictions present and >= 0", len(s1_vals) == 4 and all(v >= 0.0 for v in s1_vals), str(s1_vals))
+        s1_probs = list((lf.get("stage1_prob") or {}).values())
+        check("e2e stage1 exceedance probs in [0, 1]", len(s1_probs) >= 2 and all(0.0 <= v <= 1.0 for v in s1_probs), str(s1_probs))
+        check("e2e retrospective scores recorded", rollup.get("scores_added_this_run", 0) >= 2, str(rollup.get("scores_added_this_run")))
+        check("e2e wet_only rollup block present", "wet_only" in ((rollup.get("scores_all_time") or {}).get("h30") or {}))
+
+        # Step D: schema drift guard blocks Stage 1 instead of producing false storms
+        fc_file = s1_promoted / "feature_columns.json"
+        cols = json.loads(fc_file.read_text(encoding="utf-8"))
+        cols[0] = "legacy_renamed_feature_col"
+        fc_file.write_text(json.dumps(cols), encoding="utf-8")
+        # add one newer GOES slot so infer_live forecasts a fresh t0
+        day_now = data_dir / "live" / f"{now_slot:%Y}" / f"{now_slot:%m}" / f"{now_slot:%d}"
+        _write_synth_slot(day_now / "goes", day_now / "mrms", now_slot, nlat, nlon, 0.0, 0.0)
+        p_drift = run_py([str(TRAINER_SRC / "infer_live.py")], e2e_env)
+        check("e2e drift run exits cleanly with recorded anomaly", p_drift.returncode == 0, (p_drift.stdout + p_drift.stderr)[-800:])
+        rollup_drift = json.loads((work_dir / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
+        lf_drift = rollup_drift.get("latest_forecast") or {}
+        check("e2e drift guard skips Stage 1 predictions", lf_drift.get("stage1") == {}, str(lf_drift.get("stage1")))
+        check("e2e drift guard logs feature_schema_mismatch anomaly",
+              (rollup_drift.get("anomaly_counts_by_kind") or {}).get("feature_schema_mismatch", 0) >= 1,
+              str(rollup_drift.get("anomaly_counts_by_kind")))
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -444,6 +729,7 @@ def main() -> int:
         suites.append(("acars_wx_logger", test_acars_wx_logger))
     if not args.collector_only:
         suites.append(("trainer", test_trainer))
+        suites.append(("end_to_end", test_end_to_end_pipeline))
 
     failed = 0
     for name, fn in suites:

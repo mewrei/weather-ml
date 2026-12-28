@@ -5,16 +5,19 @@ Runs entirely on CPU (CUDA is hidden before torch is imported) so LM Studio keep
 
 Each run:
   1. Forecast: latest live GOES-19 4-frame sequence (t-30,-20,-10,t0) + surface obs ->
-     Stage 1 LightGBM (site max refl / precip rate at +30/+60) and Stage 2 U-Net
-     (+30/+60 reflectivity maps, +30 precip map). Appended to logs\inference_forecasts.jsonl
-     once per unique t0 slot; predicted grids cached in cache\live_preds\.
+     Stage 1 LightGBM (site max refl / precip rate at +30/+60 + exceedance probabilities)
+     and Stage 2 U-Net (+30/+60 reflectivity maps, +30 precip map). Appended to
+     logs\inference_forecasts.jsonl once per unique t0 slot; predicted grids cached in
+     cache\live_preds\.
   2. Score: for every forecast whose t0+30 / t0+60 MRMS frame now exists, append scores
      (model vs actual vs persistence) to logs\inference_scores.jsonl, keyed by (t0, horizon).
   3. Anomalies -> logs\inference_anomalies.jsonl (deduplicated).
-  4. Rollup -> logs\inference_latest_rollup.json.
+  4. Rollup -> logs\inference_latest_rollup.json (overall and wet-only >=20 dBZ aggregates).
 
-Feature extraction, radar caching, site box and the U-Net architecture are imported from
-train_weather.py so they cannot drift from training.
+Active checkpoints are resolved from checkpoints\current.json (falling back to legacy
+checkpoints\stage1_lgbm and checkpoints\stage2_unet\best.pt). Feature construction,
+schema checks, Stage 1 prediction, radar caching, site box and the U-Net architecture
+are imported directly from train_weather.py so inference cannot drift from training.
 
 Usage: python infer_live.py [--backfill-score-recent] [--force]
 """
@@ -47,8 +50,6 @@ FORECASTS = LOGS / "inference_forecasts.jsonl"
 SCORES = LOGS / "inference_scores.jsonl"
 ANOMALIES = LOGS / "inference_anomalies.jsonl"
 ROLLUP = LOGS / "inference_latest_rollup.json"
-S1_DIR = CKPT / "stage1_lgbm"
-S2_BEST = CKPT / "stage2_unet" / "best.pt"
 
 SLOT = tw.SLOT
 HIST_OFFSETS = tw.HIST_OFFSETS
@@ -120,7 +121,7 @@ def append_jsonl(p: Path, rec: dict) -> None:
 
 
 def write_json_atomic(p: Path, obj) -> None:
-    tmp = p.with_name(p.name + ".tmp")
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
     tmp.write_text(json.dumps(clean(obj), indent=2, default=str), encoding="utf-8")
     os.replace(tmp, p)
 
@@ -129,14 +130,25 @@ def write_json_atomic(p: Path, obj) -> None:
 _EXISTING_ANOMALIES: set[str] | None = None
 
 
+def anomaly_key(kind: str, t0: dt.datetime | None = None, horizon: int | None = None, now: dt.datetime | None = None) -> str:
+    """Deduplication key: slot-scoped when t0 is given, UTC-hour-bucketed for run-level (t0=None) failures."""
+    if t0 is not None:
+        t_part = iso(t0) or "-"
+    else:
+        ts = now or utcnow()
+        t_part = f"run_hour:{ts:%Y-%m-%dT%H}"
+    return f"{kind}|{t_part}|{horizon if horizon is not None else '-'}"
+
+
 def anomaly(kind: str, severity: str, details: dict, t0: dt.datetime | None = None, horizon: int | None = None) -> None:
     global _EXISTING_ANOMALIES
-    key = f"{kind}|{iso(t0) or '-'}|{horizon if horizon is not None else '-'}"
+    now = utcnow()
+    key = anomaly_key(kind, t0=t0, horizon=horizon, now=now)
     if _EXISTING_ANOMALIES is None:
         _EXISTING_ANOMALIES = {k for a in read_jsonl(ANOMALIES) if (k := a.get("key"))}
     if key in _EXISTING_ANOMALIES:
         return
-    rec = {"timestamp_utc": iso(utcnow()), "t0_utc": iso(t0), "horizon_min": horizon, "severity": severity,
+    rec = {"timestamp_utc": iso(now), "t0_utc": iso(t0), "horizon_min": horizon, "severity": severity,
            "kind": kind, "details": clean(details), "key": key}
     append_jsonl(ANOMALIES, rec)
     _EXISTING_ANOMALIES.add(key)
@@ -180,7 +192,9 @@ def live_days(root: Path, now: dt.datetime, back_days: int = 2) -> list[Path]:
 def index_live(root: Path, now: dt.datetime):
     goes: dict[dt.datetime, Path] = {}
     mrms: dict[dt.datetime, Path] = {}
-    days = live_days(root, now)
+    days = live_days(root, now, back_days=3)
+    surf_files: list[Path] = []
+    local_files: list[Path] = []
     for day in days:
         gd = day / "goes"
         if gd.is_dir():
@@ -194,13 +208,9 @@ def index_live(root: Path, now: dt.datetime):
                 s = tw.radar_slot(f.name)
                 if s is not None:
                     mrms[s] = f
-    live = root / "live"
-    surf_files = sorted(live.rglob("*asos*.csv")) if live.is_dir() else []
-    local_files = sorted(live.rglob("local_station*.jsonl")) if live.is_dir() else []
-    # keep surface IO small: only files modified in the last 3 days
-    cutoff = time.time() - 3 * 86400
-    surf_files = [f for f in surf_files if f.stat().st_mtime >= cutoff]
-    local_files = [f for f in local_files if f.stat().st_mtime >= cutoff]
+        # Prefer surface_asos_daily.csv per recent live day instead of rglob over 144 snapshots/day
+        surf_files.extend(tw.live_day_surface_files(day))
+        local_files.extend(sorted(day.glob("local_station*.jsonl")))
     return goes, mrms, surf_files, local_files, days
 
 
@@ -232,22 +242,33 @@ def refl_for_compare(r: dict) -> np.ndarray:
 
 # ------------------------------------------------------------------ models
 class Models:
-    def __init__(self):
+    def __init__(self, ckpt_root: Path | None = None):
+        active = tw.resolve_active_checkpoints(ckpt_root or CKPT)
+        s1_dir: Path = active["stage1_dir"]
+        s2_best: Path = active["stage2_best"]
+        summary_path: Path = active["summary_path"]
+
         self.errors: list[str] = []
-        self.s1 = {}
+        self.s1_bundle: dict | None = None
+        self.s1: dict = {}
         self.feat_cols: list[str] = []
         self.s2 = None
         self.g_mean = self.g_std = None
-        self.refl_scale = 70.0
-        self.meta = {}
+        self.refl_scale = tw.REFL_SCALE
+        self.prate_scale = tw.PRATE_SCALE
+        self.meta = {
+            "checkpoint_source": active.get("source"),
+            "promoted_run_id": active.get("run_id"),
+            "promoted_utc": active.get("promoted_utc"),
+        }
         try:
-            fc = S1_DIR / "feature_columns.json"
-            self.feat_cols = json.loads(fc.read_text(encoding="utf-8"))
-            import lightgbm as lgb
-            for tgt in ["y_refl_30", "y_refl_60", "y_prate_30", "y_prate_60"]:
-                p = S1_DIR / f"{tgt}.txt"
-                if p.exists():
-                    self.s1[tgt] = lgb.Booster(model_file=str(p))
+            bundle = tw.load_stage1_bundle(s1_dir)
+            self.s1_bundle = bundle
+            self.s1 = bundle["models"]
+            self.feat_cols = bundle["feat_cols"]
+            self.meta["stage1_target_mode"] = bundle.get("target_mode")
+            self.meta["stage1_schema_hash"] = bundle.get("schema_hash")
+            self.meta["stage1_prob_models"] = sorted(bundle.get("prob_models", {}))
             if not self.s1:
                 self.errors.append("no Stage 1 LightGBM models found")
         except Exception as e:
@@ -255,7 +276,7 @@ class Models:
         try:
             import torch
             torch.set_num_threads(max(1, min(8, os.cpu_count() or 4)))
-            ck = torch.load(S2_BEST, map_location="cpu", weights_only=False)
+            ck = torch.load(s2_best, map_location="cpu", weights_only=False)
             UNet = tw.build_unet()
             m = UNet()
             m.load_state_dict(ck["model"])
@@ -263,41 +284,36 @@ class Models:
             self.s2 = m
             self.g_mean = np.asarray(ck["g_mean"], np.float32)
             self.g_std = np.asarray(ck["g_std"], np.float32)
-            self.refl_scale = float(ck.get("refl_scale", 70.0))
+            self.refl_scale = float(ck.get("refl_scale", tw.REFL_SCALE))
+            self.prate_scale = float(ck.get("prate_scale", tw.PRATE_SCALE))
             self.meta["stage2_run_id"] = ck.get("run_id")
             self.meta["stage2_epoch"] = ck.get("epoch")
             self.meta["stage2_out_channels"] = list(ck.get("out_channels", []))
         except Exception as e:
             self.errors.append(f"stage2 load failed: {e!r}")
         try:
-            st = S2_BEST.stat()
+            st = s2_best.stat()
             self.meta["stage2_best_mtime_utc"] = iso(dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc).replace(tzinfo=None))
             self.meta["stage2_best_bytes"] = st.st_size
         except OSError:
             pass
         try:
-            summ = json.loads((CKPT / "latest_summary.json").read_text(encoding="utf-8"))
+            summ = json.loads(summary_path.read_text(encoding="utf-8"))
             self.meta["summary_run_id"] = summ.get("run_id")
             self.meta["summary_smoke_test"] = summ.get("smoke_test")
         except Exception:
             pass
-        s1_files = sorted(S1_DIR.glob("y_*.txt"))
+        s1_files = sorted(s1_dir.glob("y_*.txt")) if s1_dir.is_dir() else []
         if s1_files:
             self.meta["stage1_mtime_utc"] = iso(dt.datetime.fromtimestamp(max(p.stat().st_mtime for p in s1_files), dt.timezone.utc).replace(tzinfo=None))
-        self.meta["model_version"] = f"{self.meta.get('stage2_run_id') or self.meta.get('summary_run_id')}@{self.meta.get('stage2_best_mtime_utc')}"
+        run_tag = self.meta.get("promoted_run_id") or self.meta.get("stage2_run_id") or self.meta.get("summary_run_id")
+        self.meta["model_version"] = f"{run_tag}@{self.meta.get('stage2_best_mtime_utc')}"
 
 
 # ------------------------------------------------------------------ forecast
-def build_stage1_row(frames, surf, local, t0, mrms_t0_native):
-    import pandas as pd
-    f = tw.goes_features(frames)
-    f.update(tw.surface_features(surf, local, t0))
-    hour = t0.hour + t0.minute / 60
-    f["hour_sin"] = math.sin(2 * math.pi * hour / 24); f["hour_cos"] = math.cos(2 * math.pi * hour / 24)
-    doy = t0.timetuple().tm_yday
-    f["doy_sin"] = math.sin(2 * math.pi * doy / 365.25); f["doy_cos"] = math.cos(2 * math.pi * doy / 365.25)
-    f["radar_site_max_t0"] = float(mrms_t0_native["site_refl_max"]) if mrms_t0_native is not None else np.nan
-    return f
+def build_stage1_row(frames, surf, local, t0, mrms_t0_native, mrms_m30_native=None):
+    """Thin alias forwarding directly to train_weather.build_feature_row (single shared implementation)."""
+    return tw.build_feature_row(frames, surf, local, t0, mrms_t0_native, mrms_m30_native)
 
 
 def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> dict | None:
@@ -316,25 +332,61 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
         "device": "cpu",
     }
     frames = {o: tw.cached_goes(goes[s]) for o, s in seq.items()}
-    r0 = tw.cached_radar(mrms[t0], "mrms") if t0 in mrms else None
-    rec["mrms_t0_available"] = r0 is not None
+    # Allow a 10-minute MRMS arrival fallback for persistence when t0 MRMS is slightly behind GOES
+    r0_slot = t0 if t0 in mrms else ((t0 - SLOT) if (t0 - SLOT) in mrms else None)
+    r0 = tw.cached_radar(mrms[r0_slot], "mrms") if r0_slot is not None else None
+    rm30_slot = t0 - dt.timedelta(minutes=30)
+    rm30 = tw.cached_radar(mrms[rm30_slot], "mrms") if rm30_slot in mrms else None
+    rec["mrms_t0_available"] = t0 in mrms
+    rec["mrms_persistence_slot_utc"] = iso(r0_slot)
+    rec["mrms_persistence_lag_min"] = int((t0 - r0_slot).total_seconds() // 60) if r0_slot is not None else None
     if r0 is not None:
         rec["persistence"] = {"site_refl_max_t0": float(r0["site_refl_max"]),
                               "site_prate_max_t0": float(r0["site_prate_max"]) if "site_prate_max" in r0 else None,
                               "resized": grid_stats(refl_for_compare(r0))}
 
-    # ---- Stage 1
+    # ---- Stage 1 (shared row builder + strict schema guard)
     s1_out = {}
-    try:
-        import pandas as pd
-        row = build_stage1_row(frames, surf, local, t0, r0)
-        X = pd.DataFrame([row]).reindex(columns=models.feat_cols).astype(float)
-        rec["stage1_missing_features"] = int(X.isna().sum(axis=1).iloc[0])
-        for tgt, booster in models.s1.items():
-            s1_out[tgt] = float(booster.predict(X)[0])
-    except Exception as e:
-        anomaly("model_error", "error", {"stage": "stage1", "error": repr(e)}, t0)
+    s1_prob_out = {}
+    if models.s1_bundle is not None and models.s1:
+        try:
+            import pandas as pd
+            row = build_stage1_row(frames, surf, local, t0, r0, rm30)
+            absent_cols = tw.check_stage1_schema(models.s1_bundle, row.keys())
+            nan_cols = [
+                c for c in models.feat_cols
+                if c in row and (row[c] is None or not math.isfinite(float(row[c])))
+            ]
+            rec["stage1_absent_columns"] = absent_cols
+            rec["stage1_nan_columns"] = nan_cols
+            rec["stage1_missing_features"] = len(absent_cols) + len(nan_cols)
+            if absent_cols:
+                anomaly(
+                    "feature_schema_mismatch",
+                    "error",
+                    {
+                        "absent_columns": absent_cols[:30],
+                        "absent_count": len(absent_cols),
+                        "model_version": models.meta.get("model_version"),
+                    },
+                    t0,
+                )
+            else:
+                df_row = pd.DataFrame([row])
+                preds_df, probs_df = tw.predict_stage1_df(models.s1_bundle, df_row)
+                for tgt, arr in preds_df.items():
+                    if len(arr) and math.isfinite(float(arr[0])):
+                        s1_out[tgt] = float(arr[0])
+                for pname, arr in probs_df.items():
+                    if len(arr) and math.isfinite(float(arr[0])):
+                        s1_prob_out[pname] = float(arr[0])
+        except Exception as e:
+            anomaly("model_error", "error", {"stage": "stage1", "error": repr(e)}, t0)
+    else:
+        anomaly("model_error", "error", {"stage": "stage1", "error": "Stage 1 bundle not loaded"}, t0)
     rec["stage1"] = s1_out
+    if s1_prob_out:
+        rec["stage1_prob"] = s1_prob_out
 
     # ---- Stage 2
     s2_out = {}
@@ -347,19 +399,22 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
             with torch.no_grad():
                 p = models.s2(x).float().numpy()[0]
             s2_out["forward_s"] = round(time.time() - tstart, 3)
-            refl30 = p[0] * models.refl_scale
-            refl60 = p[1] * models.refl_scale
-            prate30 = np.expm1(p[2] * math.log1p(100.0))
+            refl30_raw = p[0] * models.refl_scale
+            refl60_raw = p[1] * models.refl_scale
+            prate30_raw = np.expm1(np.clip(p[2], -5.0, 5.0) * math.log1p(models.prate_scale))
+            refl30 = np.clip(refl30_raw, 0.0, None)
+            refl60 = np.clip(refl60_raw, 0.0, None)
+            prate30 = np.clip(prate30_raw, 0.0, None)
             s2_out["refl_p30"] = grid_stats(refl30)
             s2_out["refl_p60"] = grid_stats(refl60)
-            s2_out["prate_p30"] = grid_stats(np.clip(prate30, 0, None))
-            s2_out["raw_min"] = {"refl_p30": float(np.min(refl30)), "refl_p60": float(np.min(refl60)), "prate_p30": float(np.min(prate30))}
-            s2_out["raw_max"] = {"refl_p30": float(np.max(refl30)), "refl_p60": float(np.max(refl60)), "prate_p30": float(np.max(prate30))}
+            s2_out["prate_p30"] = grid_stats(prate30)
+            s2_out["raw_min"] = {"refl_p30": float(np.min(refl30_raw)), "refl_p60": float(np.min(refl60_raw)), "prate_p30": float(np.min(prate30_raw))}
+            s2_out["raw_max"] = {"refl_p30": float(np.max(refl30_raw)), "refl_p60": float(np.max(refl60_raw)), "prate_p30": float(np.max(prate30_raw))}
             finite = bool(np.isfinite(p).all())
             s2_out["finite"] = finite
             PREDS.mkdir(parents=True, exist_ok=True)
             pred_path = PREDS / f"{t0:%Y%m%d_%H%M}.npz"
-            tmp = pred_path.with_name(pred_path.name + ".tmp.npz")
+            tmp = pred_path.with_name(f".{pred_path.name}.tmp.{os.getpid()}.npz")
             np.savez_compressed(tmp, refl_p30=refl30.astype(np.float16), refl_p60=refl60.astype(np.float16),
                                 prate_p30=prate30.astype(np.float16), t0_utc=iso(t0),
                                 model_version=str(models.meta.get("model_version")))
@@ -390,7 +445,7 @@ def forecast_slot(t0, goes, mrms, surf, local, models: Models, reason: str) -> d
         if v is None or not math.isfinite(float(v)):
             continue
         if "prate" in k:
-            if float(v) < -0.5:  # allow tiny numerical negatives on precip rate
+            if float(v) < -0.5:  # allow tiny numerical negatives on raw unclipped precip rate
                 oor[k] = v
         elif float(v) < -40 or float(v) > 85:
             oor[k] = v
@@ -461,6 +516,17 @@ def score_pending(mrms) -> list[dict]:
                     "actual_site_refl_max": actual, "persistence_site_refl_max_t0": persist}
             s1 = fc.get("stage1") or {}
             srec["stage1_refl"] = err_block(s1.get(f"y_refl_{h}"), actual, persist)
+            s1p = fc.get("stage1_prob") or {}
+            if s1p:
+                prob_blk = {}
+                for thr_i in (20, 35):
+                    pk = f"prob_refl{thr_i}_{h}"
+                    pv = s1p.get(pk)
+                    if pv is not None and math.isfinite(float(pv)):
+                        y_bin = 1.0 if actual >= float(thr_i) else 0.0
+                        prob_blk[pk] = {"prob": float(pv), "actual_exceeded": bool(y_bin > 0.5), "brier": (float(pv) - y_bin) ** 2}
+                if prob_blk:
+                    srec["stage1_prob"] = prob_blk
             if "site_prate_max" in rt:
                 pa = float(rt["site_prate_max"])
                 pp = float(r0["site_prate_max"]) if (r0 is not None and "site_prate_max" in r0) else (fc.get("persistence") or {}).get("site_prate_max_t0")
@@ -475,7 +541,7 @@ def score_pending(mrms) -> list[dict]:
             if grid_file and Path(grid_file).exists():
                 try:
                     with np.load(grid_file) as z:
-                        pg = z[ch].astype(np.float32) if ch in z.files else None
+                        pg = np.clip(z[ch].astype(np.float32), 0.0, None) if ch in z.files else None
                     if pg is not None:
                         act_g = refl_for_compare(rt)
                         rs, cs = site_box_resized()
@@ -535,6 +601,15 @@ def _agg(rows, get_pred_err, get_pers_err):
     return out
 
 
+def _is_wet_score(r: dict) -> bool:
+    act = r.get("actual_site_refl_max")
+    pers = r.get("persistence_site_refl_max_t0")
+    return bool(
+        (act is not None and float(act) >= tw.WET_DBZ_THRESHOLD)
+        or (pers is not None and float(pers) >= tw.WET_DBZ_THRESHOLD)
+    )
+
+
 def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
     scores = read_jsonl(SCORES)
     forecasts = read_jsonl(FORECASTS)
@@ -545,20 +620,26 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
     s24 = recent(scores, "scored_utc")
     a24 = recent(anomalies, "timestamp_utc")
 
+    def horizon_metrics(rh: list[dict]) -> dict:
+        return {
+            "n": len(rh),
+            "stage1_site_refl": _agg(rh, lambda r: (r.get("stage1_refl") or {}).get("abs_err"), lambda r: (r.get("stage1_refl") or {}).get("persist_abs_err")),
+            "stage1_site_prate": _agg(rh, lambda r: (r.get("stage1_prate") or {}).get("abs_err"), lambda r: (r.get("stage1_prate") or {}).get("persist_abs_err")),
+            "stage2_site_refl": _agg(rh, lambda r: (r.get("stage2_refl") or {}).get("abs_err"), lambda r: (r.get("stage2_refl") or {}).get("persist_abs_err")),
+            "stage2_full_grid_refl": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("mae"),
+                                         lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("mae")),
+            "stage2_full_grid_refl_rmse": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("rmse"),
+                                              lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("rmse")),
+        }
+
     def block(rows):
         res = {"scored": len(rows)}
         for h in HORIZONS:
             rh = [r for r in rows if r.get("horizon_min") == h]
-            res[f"h{h}"] = {
-                "n": len(rh),
-                "stage1_site_refl": _agg(rh, lambda r: (r.get("stage1_refl") or {}).get("abs_err"), lambda r: (r.get("stage1_refl") or {}).get("persist_abs_err")),
-                "stage1_site_prate": _agg(rh, lambda r: (r.get("stage1_prate") or {}).get("abs_err"), lambda r: (r.get("stage1_prate") or {}).get("persist_abs_err")),
-                "stage2_site_refl": _agg(rh, lambda r: (r.get("stage2_refl") or {}).get("abs_err"), lambda r: (r.get("stage2_refl") or {}).get("persist_abs_err")),
-                "stage2_full_grid_refl": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("mae"),
-                                             lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("mae")),
-                "stage2_full_grid_refl_rmse": _agg(rh, lambda r: ((r.get("stage2_refl") or {}).get("full_grid") or {}).get("rmse"),
-                                                  lambda r: ((r.get("stage2_refl") or {}).get("full_grid_persistence") or {}).get("rmse")),
-            }
+            rh_wet = [r for r in rh if _is_wet_score(r)]
+            hm = horizon_metrics(rh)
+            hm["wet_only"] = horizon_metrics(rh_wet)
+            res[f"h{h}"] = hm
         return res
 
     scored_keys = {(s.get("t0_utc"), s.get("horizon_min")) for s in scores}
@@ -567,7 +648,7 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
         latest_forecast = max(forecasts, key=lambda f: f.get("t0_utc") or "")
     lf = None
     if latest_forecast:
-        lf = {k: latest_forecast.get(k) for k in ("t0_utc", "created_utc", "reason", "stage1", "model", "persistence")}
+        lf = {k: latest_forecast.get(k) for k in ("t0_utc", "created_utc", "reason", "stage1", "stage1_prob", "stage1_absent_columns", "stage1_nan_columns", "model", "persistence")}
         s2 = latest_forecast.get("stage2") or {}
         lf["stage2"] = {k: s2.get(k) for k in ("refl_p30", "refl_p60", "prate_p30", "forward_s")}
     kinds = {}
@@ -589,7 +670,7 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
         "anomaly_counts_by_kind": kinds,
         "recent_anomalies": [{k: a.get(k) for k in ("timestamp_utc", "t0_utc", "horizon_min", "severity", "kind", "details")} for a in anomalies[-5:]][::-1],
         "notes": "stage2_full_grid_refl reports MAE ('_rmse' block reports RMSE) of the resized (232x368) reflectivity map vs MRMS; "
-                 "persistence = MRMS at t0. Stage 2 site stats use the site box mapped onto the resized grid.",
+                 "persistence = MRMS at t0. wet_only subsets cases where actual or persistence site reflectivity >= 20 dBZ.",
     }
     write_json_atomic(ROLLUP, out)
     return out
@@ -613,7 +694,7 @@ def main() -> int:
         log(why)
 
     try:
-        root = tw.data_root()
+        root = tw.live_data_root()
     except SystemExit as e:
         anomaly("stale_mrms", "error", {"problem": "weather-ml share unreachable", "error": str(e)})
         rollup("share_unreachable", None, {})
@@ -636,7 +717,8 @@ def main() -> int:
     models = Models()
     for e in models.errors:
         anomaly("model_error", "error", {"error": e, "model": models.meta})
-    log(f"models: {models.meta.get('model_version')} stage1={sorted(models.s1)} stage2={'ok' if models.s2 is not None else 'MISSING'}")
+    log(f"models: {models.meta.get('model_version')} ({models.meta.get('checkpoint_source')}) "
+        f"stage1={sorted(models.s1)} probs={models.meta.get('stage1_prob_models')} stage2={'ok' if models.s2 is not None else 'MISSING'}")
 
     surf = tw.load_surface(surf_files)
     local = tw.load_local(local_files)
@@ -678,9 +760,11 @@ def main() -> int:
             existing.add(iso(t0))
             made.append(rec)
             s1 = rec.get("stage1", {})
+            s1p = rec.get("stage1_prob", {})
             s2 = rec.get("stage2", {})
+            p_info = f" P20(+30)={fmt(s1p.get('prob_refl20_30'))} P35(+30)={fmt(s1p.get('prob_refl35_30'))}" if s1p else ""
             log(f"forecast t0={iso(t0)} ({reason}): S1 refl +30={fmt(s1.get('y_refl_30'))} +60={fmt(s1.get('y_refl_60'))} dBZ, "
-                f"prate +30={fmt(s1.get('y_prate_30'))} +60={fmt(s1.get('y_prate_60'))} | "
+                f"prate +30={fmt(s1.get('y_prate_30'))} +60={fmt(s1.get('y_prate_60'))}{p_info} | "
                 f"S2 site max +30={fmt((s2.get('refl_p30') or {}).get('site_max'))} +60={fmt((s2.get('refl_p60') or {}).get('site_max'))} dBZ | "
                 f"persistence t0 site={fmt((rec.get('persistence') or {}).get('site_refl_max_t0'))}")
 
