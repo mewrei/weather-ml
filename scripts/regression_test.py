@@ -233,15 +233,230 @@ def test_collector() -> None:
     if hasattr(col, "load_events_catalog"):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "missing-events.json"
-            col.EVENTS = missing
+            old_events = col.EVENTS
             try:
-                col.load_events_catalog()
-                raised = False
-            except SystemExit:
-                raised = True
-            check("collector missing events catalog exits", raised)
+                col.EVENTS = missing
+                try:
+                    col.load_events_catalog()
+                    raised = False
+                except SystemExit:
+                    raised = True
+                check("collector missing events catalog exits", raised)
+            finally:
+                col.EVENTS = old_events
     else:
         skip("collector events catalog helper", "helper lands with the pending training fixes")
+
+    # ---- Wave 1.5 collector checks: partial MRMS repair, GOES bad-key isolation, status/healthcheck & alerts
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        # 1. Partial MRMS slot repair preserves valid products and re-fetches only missing ones (atomic non-.npz temp)
+        slot_dt = dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.timezone.utc)
+        mrms_out = tdir / "live" / "2026" / "06" / "01" / "mrms" / "20260601_1200.npz"
+        mrms_out.parent.mkdir(parents=True, exist_ok=True)
+        nlat_c, nlon_c = 12, 16
+        lat_axis = np.linspace(1.9, -1.9, nlat_c, dtype=np.float32)
+        lon_axis = np.linspace(-2.9, 2.9, nlon_c, dtype=np.float32)
+        nan_grid = np.full((nlat_c, nlon_c), np.nan, dtype=np.float16)
+        pr_grid = np.full((nlat_c, nlon_c), 2.5, dtype=np.float16)
+        pf_grid = np.ones((nlat_c, nlon_c), dtype=np.int8)
+        np.savez_compressed(
+            mrms_out,
+            lat=lat_axis,
+            lon=lon_axis,
+            reflectivity=nan_grid,
+            precip_rate=pr_grid,
+            precip_flag=pf_grid,
+            mesh=nan_grid,
+            missing=np.array(["reflectivity", "mesh"]),
+        )
+        check("collector detects partial mrms missing products", set(col.mrms_slot_missing(mrms_out)) == {"reflectivity", "mesh"})
+        check("collector flags partial mrms slot for refetch", col.mrms_slot_needs_refetch(mrms_out) is True)
+
+        fetched_prods: list[str] = []
+        old_nearest, old_read_crop = col.mrms_nearest, col.read_mrms_crop
+        try:
+            def _fake_nearest(prod, s, refresh=False):
+                fetched_prods.append(prod)
+                return (s, f"CONUS/{prod}/20260601-120000.grib2.gz")
+
+            def _fake_read_crop(key):
+                if "Reflectivity" in key:
+                    return np.full((nlat_c, nlon_c), 34.0, dtype=np.float32), lat_axis, lon_axis
+                return np.full((nlat_c, nlon_c), 12.0, dtype=np.float32), lat_axis, lon_axis
+
+            col.mrms_nearest = _fake_nearest
+            col.read_mrms_crop = _fake_read_crop
+            rep = col.mrms_slot_save(slot_dt, mrms_out)
+        finally:
+            col.mrms_nearest = old_nearest
+            col.read_mrms_crop = old_read_crop
+
+        check("collector partial mrms repair completes missing products", rep is not None and rep["missing"] == [], str(rep))
+        check(
+            "collector partial mrms repair skips already-present products",
+            set(fetched_prods) == {col.MRMS_PRODUCTS["reflectivity"], col.MRMS_PRODUCTS["mesh"]},
+            str(fetched_prods),
+        )
+        check("collector repaired mrms slot no longer needs refetch", col.mrms_slot_needs_refetch(mrms_out) is False)
+        check(
+            "collector mrms atomic write leaves no temp files",
+            [p.name for p in mrms_out.parent.iterdir()] == ["20260601_1200.npz"],
+            str([p.name for p in mrms_out.parent.iterdir()]),
+        )
+        with np.load(mrms_out) as z:
+            check(
+                "collector partial mrms repair preserves existing precip_rate and fills reflectivity",
+                abs(float(z["precip_rate"][0, 0]) - 2.5) < 1e-2 and abs(float(z["reflectivity"][0, 0]) - 34.0) < 1e-2,
+            )
+
+        # Verify gap_backfill uses mrms_slot_needs_refetch
+        gb_src = (COLLECTOR_DIR / "gap_backfill.py").read_text(encoding="utf-8")
+        check("gap_backfill uses mrms_slot_needs_refetch", "mrms_slot_needs_refetch" in gb_src)
+
+        # 2. live_goes processes newest scans first, caps retries on a corrupt S3 object, then quarantines it
+        old_data, old_list_hour, old_crop = col.DATA, col.list_hour, col.crop_and_save
+        saved_bad = dict(col._goes_bad_keys)
+        bad_key = "noaa-goes19/ABI-L2-MCMIPC/2026/152/12/OR_ABI-L2-MCMIPC-M6_G19_s20261521211177_e20261521213561_c20261521214047.nc"
+        good_key = "noaa-goes19/ABI-L2-MCMIPC/2026/152/12/OR_ABI-L2-MCMIPC-M6_G19_s20261521221177_e20261521223561_c20261521224047.nc"
+        now_goes = dt.datetime(2026, 6, 1, 12, 25, tzinfo=dt.timezone.utc)
+        call_order: list[str] = []
+        bad_attempts = 0
+        post_quarantine_ok = False
+        try:
+            col.DATA = tdir / "goes_test_data"
+            col._goes_bad_keys.clear()
+            col.list_hour = lambda sat, ts, refresh=False: ("noaa-goes19", [bad_key, good_key] if ts.hour == 12 else [])
+
+            def _fake_crop(k, out_file):
+                nonlocal bad_attempts
+                call_order.append(k)
+                if k == bad_key:
+                    bad_attempts += 1
+                    raise OSError("synthetic corrupt netCDF block")
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
+                with open(tmp, "wb") as fh:
+                    np.savez_compressed(fh, bands=np.zeros((7, 8, 8), dtype=np.float16))
+                col._os_replace_retry(tmp, out_file)
+                return (7, 8, 8)
+
+            col.crop_and_save = _fake_crop
+            for idx in range(col.GOES_KEY_MAX_RETRIES + 2):
+                try:
+                    col.live_goes(now_goes)
+                    if idx >= col.GOES_KEY_MAX_RETRIES:
+                        post_quarantine_ok = True
+                except RuntimeError:
+                    pass
+        finally:
+            col.DATA, col.list_hour, col.crop_and_save = old_data, old_list_hour, old_crop
+            col._goes_bad_keys.clear()
+            col._goes_bad_keys.update(saved_bad)
+
+        check("collector live_goes processes newest scan before older bad key", call_order[0] == good_key, str(call_order[:2]))
+        check(
+            "collector live_goes caps corrupt key retries and recovers after quarantine",
+            bad_attempts == col.GOES_KEY_MAX_RETRIES and post_quarantine_ok,
+            f"attempts={bad_attempts} post_quarantine_ok={post_quarantine_ok}",
+        )
+
+        # 3. evaluate_collector_status, check_collector_health & HTTP webhook alert
+        st_ok, rs_ok = col.evaluate_collector_status({
+            "goes": {"consecutive_errors": 0},
+            "mrms": {"consecutive_errors": 0},
+            "asos": {"consecutive_errors": 0},
+        })
+        st_deg, rs_deg = col.evaluate_collector_status({
+            "goes": {"consecutive_errors": 1},
+            "mrms": {"consecutive_errors": 0},
+            "asos": {"consecutive_errors": 0},
+        })
+        st_fail, rs_fail = col.evaluate_collector_status({
+            "goes": {"consecutive_errors": col.HEALTHCHECK_MAX_CONSECUTIVE_ERRORS},
+            "mrms": {"consecutive_errors": 0},
+            "asos": {"consecutive_errors": 0},
+        })
+        check("collector status ok when core sources healthy", st_ok == "ok" and rs_ok == [], f"{st_ok}:{rs_ok}")
+        check("collector status degraded on single transient error", st_deg == "degraded" and bool(rs_deg), f"{st_deg}:{rs_deg}")
+        check("collector status failing at consecutive error cap", st_fail == "failing" and bool(rs_fail), f"{st_fail}:{rs_fail}")
+
+        hc_root = tdir / "hc_data"
+        status_path = hc_root / "live" / "_status.json"
+        now_ts = dt.datetime.now(dt.timezone.utc)
+        ok_missing, _ = col.check_collector_health(status_path, now=now_ts)
+        check("collector healthcheck rejects missing _status.json", ok_missing is False)
+
+        col.atomic_write_text(status_path, json.dumps({
+            "updated_utc": now_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "overall_status": "starting",
+            "reasons": [],
+            "sources": {},
+        }))
+        ok_grace, _ = col.check_collector_health(status_path, now=now_ts + dt.timedelta(seconds=30))
+        check("collector healthcheck allows starting state before first cycle finishes", ok_grace is True)
+
+        col.atomic_write_text(status_path, json.dumps({
+            "updated_utc": now_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "overall_status": "ok",
+            "reasons": [],
+            "sources": {},
+        }))
+        ok_fresh, _ = col.check_collector_health(status_path, now=now_ts)
+        ok_stale, msg_stale = col.check_collector_health(
+            status_path,
+            now=now_ts + dt.timedelta(seconds=col.HEALTHCHECK_MAX_AGE_SEC + 120),
+        )
+        col.atomic_write_text(status_path, json.dumps({
+            "updated_utc": now_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "overall_status": "failing",
+            "reasons": ["goes failed 3 consecutive cycles"],
+            "sources": {"goes": {"consecutive_errors": col.HEALTHCHECK_MAX_CONSECUTIVE_ERRORS}},
+        }))
+        ok_failing, _ = col.check_collector_health(status_path, now=now_ts)
+        check("collector healthcheck passes fresh ok _status.json", ok_fresh is True)
+        check("collector healthcheck rejects stale _status.json", ok_stale is False and "stale" in msg_stale, msg_stale)
+        check("collector healthcheck rejects failing _status.json", ok_failing is False)
+
+        received_http: list[dict] = []
+
+        class _AlertHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                received_http.append({
+                    "title": self.headers.get("Title"),
+                    "auth": self.headers.get("Authorization"),
+                    "body": self.rfile.read(length).decode("utf-8", "replace"),
+                })
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _AlertHandler)
+        thr = threading.Thread(target=srv.handle_request, daemon=True)
+        thr.start()
+        old_url, old_tok = col.NOTIFY_URL, col.NOTIFY_TOKEN
+        try:
+            col.NOTIFY_URL = f"http://127.0.0.1:{srv.server_port}/weather-ml"
+            col.NOTIFY_TOKEN = "synth-test-bearer"
+            sent = col.send_collector_alert("Collector degraded", "GOES transient S3 timeout", severity="error")
+            thr.join(timeout=3.0)
+        finally:
+            col.NOTIFY_URL, col.NOTIFY_TOKEN = old_url, old_tok
+            srv.server_close()
+        check(
+            "collector send_collector_alert delivers HTTP notification",
+            sent.get("http") is True and len(received_http) == 1 and received_http[0]["title"] == "Collector degraded",
+            str(received_http),
+        )
 
 
 def test_acars_wx_logger() -> None:
@@ -727,6 +942,475 @@ def test_trainer() -> None:
                     str(miss_cand),
                 )
 
+        # ---- Wave 1.5 trainer, scoring, notify & ops checks
+        import json
+        import re
+        import shutil
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        # 8. Windows os.replace retry helper & dotfile/.tmp rejection
+        real_replace = os.replace
+        flaky_calls = 0
+        retry_target = tdir / "retry_atomic.json"
+        try:
+            def _flaky_replace(src_p, dst_p):
+                nonlocal flaky_calls
+                flaky_calls += 1
+                if flaky_calls < 3:
+                    raise PermissionError("synthetic Windows file lock")
+                return real_replace(src_p, dst_p)
+
+            os.replace = _flaky_replace
+            tw.atomic_write_json(retry_target, {"ok": True})
+        finally:
+            os.replace = real_replace
+        check(
+            "atomic_write_json retries transient PermissionError on os.replace",
+            flaky_calls == 3 and json.loads(retry_target.read_text(encoding="utf-8")) == {"ok": True},
+            f"calls={flaky_calls}",
+        )
+        check(
+            "goes_slot and radar_slot reject dotfile and .tmp artifacts",
+            tw.goes_slot(".OR_ABI-L2-MCMIPC-M6_G19_s20260010001177.npz.tmp.99") is None
+            and tw.goes_slot("OR_ABI-L2-MCMIPC-M6_G19_s20260010001177.npz.tmp.99") is None
+            and tw.radar_slot(".20260601_1200.npz") is None
+            and tw.radar_slot("20260601_1200.npz.tmp.99") is None,
+        )
+
+        # 9. Radar coverage validity: missing reflectivity vs clear-air dry vs radar outage + cache mtime invalidation
+        if torch is not None:
+            old_fc2 = tw.FRAME_CACHE
+            try:
+                tw.FRAME_CACHE = tdir / "frame_cache_w15"
+                m_dir = tdir / "mrms_w15"
+                m_dir.mkdir(parents=True, exist_ok=True)
+                nan_full = np.full((tw.NLAT, tw.NLON), np.nan, dtype=np.float16)
+                zero_pr = np.zeros((tw.NLAT, tw.NLON), dtype=np.float16)
+
+                # Partial MRMS slot where reflectivity was missing -> must be NaN / invalid, NEVER 0.0 dBZ
+                p_part = m_dir / "20260601_1300.npz"
+                np.savez_compressed(p_part, reflectivity=nan_full, precip_rate=zero_pr, missing=np.array(["reflectivity"]))
+                cr_part = tw.cached_radar(p_part, "mrms")
+                check(
+                    "cached_radar marks partial mrms missing reflectivity as NaN (not 0 dBZ)",
+                    not tw.is_site_radar_valid(cr_part)
+                    and math.isnan(float(cr_part["site_refl_max"]))
+                    and float(cr_part["site_refl_valid"]) == 0.0
+                    and bool(np.isnan(cr_part["refl"]).all()),
+                    str({k: cr_part.get(k) for k in ("site_refl_max", "site_refl_valid", "refl_missing")}),
+                )
+                check(
+                    "infer_live refl_for_compare keeps invalid radar frame all-NaN",
+                    bool(np.isnan(inf.refl_for_compare(cr_part)).all()),
+                )
+
+                # Repair the partial MRMS file in place -> mtime invalidates stale cache entry automatically
+                repaired_refl = np.full((tw.NLAT, tw.NLON), 32.0, dtype=np.float16)
+                np.savez_compressed(p_part, reflectivity=repaired_refl, precip_rate=zero_pr, missing=np.array([], dtype=str))
+                bump_ts = p_part.stat().st_mtime + 5.0
+                os.utime(p_part, (bump_ts, bump_ts))
+                cr_rep = tw.cached_radar(p_part, "mrms")
+                check(
+                    "cached_radar invalidates cache when repaired mrms file has newer mtime",
+                    tw.is_site_radar_valid(cr_rep) and abs(float(cr_rep["site_refl_max"]) - 32.0) < 0.5,
+                    str(cr_rep.get("site_refl_max")),
+                )
+
+                # Covered clear-air dry MRMS slot (-99 reflectivity -> NaN, finite precip_rate=0) -> valid 0.0 dBZ
+                p_dry = m_dir / "20260601_1310.npz"
+                np.savez_compressed(p_dry, reflectivity=nan_full, precip_rate=zero_pr, missing=np.array([], dtype=str))
+                cr_dry = tw.cached_radar(p_dry, "mrms")
+                check(
+                    "cached_radar keeps covered clear-air dry mrms slot valid at 0.0 dBZ",
+                    tw.is_site_radar_valid(cr_dry)
+                    and float(cr_dry["site_refl_max"]) == 0.0
+                    and float(cr_dry["site_refl_valid"]) == 1.0,
+                    str({k: cr_dry.get(k) for k in ("site_refl_max", "site_refl_valid")}),
+                )
+
+                # True radar outage (-999 reflectivity -> NaN and -3/-999 precip_rate/precip_flag -> NaN/-3) -> invalid NaN
+                p_out = m_dir / "20260601_1320.npz"
+                out_pflag = np.full((tw.NLAT, tw.NLON), -3, dtype=np.int16)
+                np.savez_compressed(
+                    p_out,
+                    reflectivity=nan_full,
+                    precip_rate=nan_full,
+                    precip_flag=out_pflag,
+                    missing=np.array([], dtype=str),
+                )
+                cr_out = tw.cached_radar(p_out, "mrms")
+                check(
+                    "cached_radar marks no-coverage radar outage as invalid NaN",
+                    not tw.is_site_radar_valid(cr_out) and math.isnan(float(cr_out["site_refl_max"])),
+                    str({k: cr_out.get(k) for k in ("site_refl_max", "site_refl_valid")}),
+                )
+            finally:
+                tw.FRAME_CACHE = old_fc2
+
+        # 10. Strict causal <= t0 surface cutoffs (reject t+3m ASOS and t+1m local lookahead)
+        if pd is not None:
+            t_cut = dt.datetime(2026, 6, 1, 15, 0, 0)
+            surf_lookahead = pd.DataFrame([
+                {"station": "AAAA", "valid": t_cut - dt.timedelta(minutes=10), "tmpf": 60.0, "dwpf": 50.0, "relh": 70.0, "sknt": 5.0, "gust": 8.0, "alti": 30.0, "vsby": 10.0},
+                {"station": "AAAA", "valid": t_cut + dt.timedelta(minutes=3), "tmpf": 99.0, "dwpf": 80.0, "relh": 95.0, "sknt": 40.0, "gust": 55.0, "alti": 29.1, "vsby": 1.0},
+            ])
+            local_lookahead = pd.DataFrame({
+                "valid": [t_cut - dt.timedelta(minutes=4), t_cut + dt.timedelta(minutes=1)],
+                "temperatureOutdoor": [61.0, 95.0],
+                "dewpoint": [51.0, 82.0],
+                "humidityOutdoor": [68.0, 99.0],
+                "barometricPressureRelative": [30.02, 29.20],
+                "windSpeed": [4.0, 45.0],
+                "windGust": [6.0, 60.0],
+                "rainHourly": [0.0, 2.5],
+                "solarRadiation": [300.0, 0.0],
+            })
+            cf = tw.surface_features(surf_lookahead, local_lookahead, t_cut)
+            check(
+                "surface_features enforces strict causal <= t0 cutoff on ASOS and local station",
+                abs(float(cf["sfc_tmpf"]) - 60.0) < 1e-6 and abs(float(cf["local_temp"]) - 61.0) < 1e-6,
+                f"sfc_tmpf={cf['sfc_tmpf']} local_temp={cf['local_temp']}",
+            )
+
+        # 11. Shared persistence selector + training t0-10m lag simulation preserving 126-column schema
+        fake_r_by_off = {
+            0: {"site_refl_max": float("nan"), "site_refl_valid": 0.0, "refl_missing": 1},  # partial t0
+            -10: {"site_refl_max": 28.0, "site_refl_valid": 1.0, "site_prate_max": 2.0},
+            -40: {"site_refl_max": 18.0, "site_refl_valid": 1.0, "site_prate_max": 0.5},
+        }
+        sel_res = tw.select_persistence_radar(lambda off: fake_r_by_off.get(off), prefer_lag_min=0, allow_lag10_fallback=True)
+        check(
+            "select_persistence_radar skips invalid t0 and anchors 30-min trend to t0-40m",
+            sel_res["lag_min"] == 10 and sel_res["rm30_offset_min"] == -40 and sel_res["trend_span_min"] == 30.0,
+            str(sel_res),
+        )
+        check(
+            "oof platt calibrator aligns tree count with classifier without 200-tree cap",
+            "min(200," not in Path(tw.__file__).read_text(encoding="utf-8"),
+        )
+        if pd is not None:
+            g_lag = Path("/synth/lag/goes.npz")
+            r_lag0 = Path("/synth/lag/r0.npz")
+            r_lag10 = Path("/synth/lag/rm10.npz")
+            r_lag30 = Path("/synth/lag/rm30.npz")
+            r_lag40 = Path("/synth/lag/rm40.npz")
+            r_tgt = Path("/synth/lag/rt.npz")
+            g_map = {g_lag: np.full((7, tw.OUT_H, tw.OUT_W), 272.0, dtype=np.float16)}
+            r_map = {
+                (r_lag0, "mrms"): {"site_refl_max": np.float32(30.0), "site_refl_valid": np.float32(1.0), "site_prate_max": np.float32(2.0)},
+                (r_lag10, "mrms"): {"site_refl_max": np.float32(22.0), "site_refl_valid": np.float32(1.0), "site_prate_max": np.float32(1.0)},
+                (r_lag30, "mrms"): {"site_refl_max": np.float32(15.0), "site_refl_valid": np.float32(1.0), "site_prate_max": np.float32(0.5)},
+                (r_lag40, "mrms"): {"site_refl_max": np.float32(12.0), "site_refl_valid": np.float32(1.0), "site_prate_max": np.float32(0.2)},
+                (r_tgt, "mrms"): {"site_refl_max": np.float32(35.0), "site_refl_valid": np.float32(1.0), "site_prate_max": np.float32(3.0)},
+            }
+            lag_samples = [
+                {
+                    "group": "ev_lag",
+                    "kind": "historical",
+                    "t": t_now + dt.timedelta(minutes=10 * i),
+                    "radar_src": "mrms",
+                    "goes": {o: g_lag for o in tw.HIST_OFFSETS},
+                    "radar": {-40: r_lag40, -30: r_lag30, -10: r_lag10, 0: r_lag0, 30: r_tgt, 60: r_tgt},
+                }
+                for i in range(24)
+            ]
+            df_lag = tw.featurize_samples(
+                lag_samples, g_map, r_map, {"ev_lag": (None, None)},
+                simulate_lag10_prob=0.35, rng=np.random.default_rng(42),
+            )
+            lags_seen = set(df_lag["_radar_lag_min"].dropna().astype(int).tolist())
+            feat_cols_present = [c for c in df_lag.columns if not c.startswith(("y_", "_")) and c not in ("group", "kind", "radar_src", "t")]
+            check(
+                "featurize lag simulation mixes lag-0 and lag-10 rows without changing 126-column schema",
+                lags_seen == {0, 10} and feat_cols_present == tw.STAGE1_FEATURE_COLUMNS and len(feat_cols_present) == 126,
+                f"lags={lags_seen} ncols={len(feat_cols_present)}",
+            )
+
+        # 12. Stage 2 nexrad_gridded wet_only pixel parity when t0 has uncovered NaN pixels & tightened bootstrap gate
+        if torch is not None:
+            UNet = tw.build_unet()
+            m_nx = UNet()
+            m_nx.eval()
+            g_nx = Path("/synth/nx_wet/goes.npz")
+            r0_nx = Path("/synth/nx_wet/r0.npz")
+            rt_nx = Path("/synth/nx_wet/rt.npz")
+            r0_nx_grid = np.full((tw.OUT_H, tw.OUT_W), np.nan, dtype=np.float16)
+            r0_nx_grid[:, : tw.OUT_W // 2] = np.float16(0.0)  # only left half inside radar range at t0
+            rt_nx_grid = np.full((tw.OUT_H, tw.OUT_W), 26.0, dtype=np.float16)  # >= 20 dBZ across whole grid at t+30
+            r_nx_dict = {
+                (r0_nx, "nexrad_gridded"): {"refl": r0_nx_grid, "site_refl_valid": np.float32(1.0), "site_refl_max": np.float32(0.0)},
+                (rt_nx, "nexrad_gridded"): {"refl": rt_nx_grid, "site_refl_valid": np.float32(1.0), "site_refl_max": np.float32(26.0)},
+            }
+            s_nx = [{
+                "group": "g_nexrad",
+                "kind": "historical",
+                "t": t_now,
+                "radar_src": "nexrad_gridded",
+                "goes": {o: g_nx for o in tw.HIST_OFFSETS},
+                "radar": {0: r0_nx, 30: rt_nx, 60: rt_nx},
+            }]
+            ev_nx, _ = tw.evaluate_stage2_model(
+                m_nx, s_nx, {g_nx: np.full((7, tw.OUT_H, tw.OUT_W), 270.0, np.float16)}, r_nx_dict,
+                np.full(7, 270.0, np.float32), np.full(7, 15.0, np.float32),
+                device=torch.device("cpu"), batch_size=1,
+            )
+            pb_nx = tw.stage2_persistence_baselines(s_nx, lambda s, lead: r_nx_dict.get((s["radar"].get(lead), s["radar_src"])))
+            check(
+                "stage2 nexrad_gridded wet_only pixel count matches persistence when t0 has NaN range mask",
+                ev_nx["refl_p30"]["wet_only"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["wet_only"]["n_pixels"]
+                and ev_nx["refl_p30"]["wet_only"]["n_pixels"] == tw.OUT_H * (tw.OUT_W // 2),
+                f"model={ev_nx['refl_p30']['wet_only']['n_pixels']} persist={pb_nx['persistence_baseline_refl_p30']['wet_only']['n_pixels']}",
+            )
+
+            if pd is not None:
+                inc_s1_dummy = tdir / "legacy_inc_s1"
+                inc_s1_dummy.mkdir(parents=True, exist_ok=True)
+                inc_s2_dummy = tdir / "legacy_inc_s2.pt"
+                inc_s2_dummy.write_bytes(b"placeholder-legacy-pt")
+                legacy_active = {
+                    "source": "legacy",
+                    "run_id": None,
+                    "has_split_provenance": False,
+                    "train_groups": [],
+                    "val_groups": [],
+                    "benchmark_groups": [],
+                    "stage1_dir": inc_s1_dummy,
+                    "stage2_best": inc_s2_dummy,
+                }
+
+                class _ZeroBooster:
+                    def predict(self, x):
+                        return np.zeros(len(x), dtype=float)
+
+                fake_s1_bundle = {
+                    "models": {"y_refl_30": _ZeroBooster()},
+                    "direct_models": {"y_refl_30": _ZeroBooster()},
+                    "feat_cols": ["radar_site_max_t0"],
+                    "direct_feat_cols": ["goes_c13_site_t0"],
+                    "target_mode": "residual",
+                    "prob_models": {},
+                    "prob_calibrators": {},
+                    "prob_thresholds": {},
+                }
+                # Missing persistence baseline (radar_site_max_t0 is NaN, only direct fallback predicts) must reject bootstrap
+                df_no_pers = pd.DataFrame([{"radar_site_max_t0": np.nan, "goes_c13_site_t0": 270.0, "y_refl_30": 15.0}])
+                rej_nopers = tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle=fake_s1_bundle,
+                    cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                    eval_df=df_no_pers,
+                    eval_samples=s_nx,
+                    goes_arr={g_nx: np.full((7, tw.OUT_H, tw.OUT_W), 270.0, np.float16)},
+                    radar_arr=r_nx_dict,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=legacy_active,
+                    eval_groups=["g_nexrad"],
+                    eval_split="benchmark",
+                )
+                check(
+                    "decide_promotion bootstrap rejects None persistence baseline",
+                    rej_nopers["promoted"] is False and "missing_stage1_persistence_baseline" in str(rej_nopers["reason"]),
+                    str(rej_nopers),
+                )
+
+                # High Stage 2 RMSE (18.0 dBZ, previously under 25.0 cap) must be rejected by tightened Stage 2 bootstrap gate
+                df_valid_pers = pd.DataFrame([
+                    {"radar_site_max_t0": 10.0, "goes_c13_site_t0": 270.0, "y_refl_30": 10.0},
+                    {"radar_site_max_t0": 25.0, "goes_c13_site_t0": 255.0, "y_refl_30": 25.0},
+                ])
+                r_dict_valid = {
+                    (r0_p, "mrms"): {"refl": r0_grid, "site_refl_valid": np.float32(1.0), "site_refl_max": np.float32(30.0)},
+                    (rt_p, "mrms"): {"refl": rt_grid, "site_refl_valid": np.float32(1.0), "site_refl_max": np.float32(5.0)},
+                }
+                rej_s2_high = tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle=fake_s1_bundle,
+                    cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 18.0}},
+                    eval_df=df_valid_pers,
+                    eval_samples=s_sub,
+                    goes_arr=g_dict,
+                    radar_arr=r_dict_valid,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=legacy_active,
+                    eval_groups=["g_wet"],
+                    eval_split="benchmark",
+                )
+                check(
+                    "decide_promotion bootstrap rejects Stage 2 RMSE above tightened bound",
+                    rej_s2_high["promoted"] is False and "stage2_refl_p30_rmse 18.000 > bootstrap_limit" in str(rej_s2_high["reason"]),
+                    str(rej_s2_high),
+                )
+
+        # 13. Legacy checkpoint backup on first pre-current.json promotion
+        ckpt_leg = tdir / "ckpts_legacy_backup"
+        (ckpt_leg / "stage1_lgbm").mkdir(parents=True)
+        (ckpt_leg / "stage2_unet").mkdir(parents=True)
+        (ckpt_leg / "stage1_lgbm" / "y_refl_30.txt").write_text("legacy-s1-booster", encoding="utf-8")
+        (ckpt_leg / "stage2_unet" / "best.pt").write_bytes(b"legacy-s2-weights")
+        new_run_d = ckpt_leg / "runs" / "20260602_050000"
+        (new_run_d / "stage1_lgbm").mkdir(parents=True)
+        (new_run_d / "stage2_unet").mkdir(parents=True)
+        (new_run_d / "stage1_lgbm" / "y_refl_30.txt").write_text("new-s1-booster", encoding="utf-8")
+        (new_run_d / "stage2_unet" / "best.pt").write_bytes(b"new-s2-weights")
+        tw.promote_staged_run(
+            "20260602_050000",
+            new_run_d,
+            None,
+            split_info={"train_groups": ["g1"], "val_groups": ["g2"], "benchmark_groups": ["g3"]},
+            summary_obj={"run_id": "20260602_050000", "is_active_production": True},
+            ckpt_root=ckpt_leg,
+        )
+        backup_dir = ckpt_leg / "legacy_pre_promotion_backup"
+        check(
+            "promote_staged_run snapshots pre-current.json legacy checkpoints before overwriting",
+            (backup_dir / "stage1_lgbm" / "y_refl_30.txt").read_text(encoding="utf-8") == "legacy-s1-booster"
+            and (backup_dir / "stage2_unet" / "best.pt").read_bytes() == b"legacy-s2-weights",
+        )
+
+        # 14. Paired skill aggregation (_agg and _agg_prob) excludes unpaired no-radar rows from skill ratio
+        paired_rows = [
+            {"e": 2.0, "p": 4.0, "stage1_prob": {"prob_refl20_30": {"prob": 0.8, "actual_exceeded": True, "brier": 0.04, "persist_brier": 0.16}}},
+            {"e": 4.0, "p": 8.0, "stage1_prob": {"prob_refl20_30": {"prob": 0.6, "actual_exceeded": True, "brier": 0.16, "persist_brier": 0.36}}},
+            {"e": 20.0, "p": None, "stage1_prob": {"prob_refl20_30": {"prob": 0.1, "actual_exceeded": True, "brier": 0.81, "persist_brier": None}}},
+        ]
+        agg_res = inf._agg(paired_rows, lambda r: r["e"], lambda r: r["p"])
+        check(
+            "infer_live _agg computes skill strictly on paired finite subset (n_paired)",
+            agg_res["n_paired"] == 2
+            and agg_res["model_n"] == 3
+            and agg_res["persistence_n"] == 2
+            and abs(agg_res["mae"] - 3.0) < 1e-6
+            and abs(agg_res["persistence_mae"] - 6.0) < 1e-6
+            and abs(agg_res["mae_skill_vs_persistence"] - 0.5) < 1e-6
+            and abs(agg_res["unpaired_model_mae"] - (26.0 / 3.0)) < 1e-6,
+            str(agg_res),
+        )
+        prob_res = inf._agg_prob(paired_rows, "prob_refl20_30")
+        check(
+            "infer_live _agg_prob pairs Brier skill against persistence on identical sample subset",
+            prob_res["n_paired"] == 2
+            and prob_res["model_n"] == 3
+            and abs(prob_res["brier"] - 0.10) < 1e-6
+            and abs(prob_res["persistence_brier"] - 0.26) < 1e-6
+            and abs(prob_res["brier_skill_vs_persistence"] - (1.0 - 0.10 / 0.26)) < 1e-6
+            and "unpaired_model_brier" in prob_res,
+            str(prob_res),
+        )
+
+        # 15. notify.py heartbeat + HTTP + pure-stdlib MQTT v3.1.1 + PowerShell wrapper static invariants
+        import notify as wm_notify
+
+        notify_http_reqs: list[dict] = []
+
+        class _NotifyHttpHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0"))
+                notify_http_reqs.append({
+                    "component": self.headers.get("X-WeatherML-Component"),
+                    "title": self.headers.get("Title"),
+                    "body": self.rfile.read(ln).decode("utf-8", "replace"),
+                })
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        nsrv = HTTPServer(("127.0.0.1", 0), _NotifyHttpHandler)
+        nthr = threading.Thread(target=nsrv.handle_request, daemon=True)
+        nthr.start()
+
+        mqtt_packets: list[bytes] = []
+        msock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        msock.bind(("127.0.0.1", 0))
+        msock.listen(2)
+        mport = msock.getsockname()[1]
+
+        def _fake_mqtt_broker():
+            try:
+                msock.settimeout(3.0)
+                conn, _ = msock.accept()
+                with conn:
+                    conn.settimeout(2.0)
+                    first = conn.recv(256)
+                    mqtt_packets.append(first)
+                    conn.sendall(b"\x20\x02\x00\x00")  # CONNACK accepted
+                    rest = conn.recv(1024)
+                    mqtt_packets.append(rest)
+            except Exception:
+                pass
+
+        mthr = threading.Thread(target=_fake_mqtt_broker, daemon=True)
+        mthr.start()
+
+        old_root_env = os.environ.get("WEATHER_ML_ROOT")
+        old_nurl_env = os.environ.get("WEATHER_ML_NOTIFY_URL")
+        try:
+            os.environ["WEATHER_ML_ROOT"] = str(tdir / "notify_root")
+            os.environ["WEATHER_ML_NOTIFY_URL"] = f"http://127.0.0.1:{nsrv.server_port}/alerts"
+            hb_file = wm_notify.record_heartbeat("training", status="ok", exit_code=0, details={"run_id": "synth"})
+            sent_n = wm_notify.send_alert("Training test alert", "Stage 2 sanity check", component="training", severity="error")
+            mqtt_ok = wm_notify._publish_mqtt_stdlib("127.0.0.1", mport, "weather-ml/alerts/training", b'{"ok":true}', retain=False)
+            nthr.join(timeout=3.0)
+            mthr.join(timeout=3.0)
+        finally:
+            nsrv.server_close()
+            msock.close()
+            if old_root_env is None:
+                os.environ.pop("WEATHER_ML_ROOT", None)
+            else:
+                os.environ["WEATHER_ML_ROOT"] = old_root_env
+            if old_nurl_env is None:
+                os.environ.pop("WEATHER_ML_NOTIFY_URL", None)
+            else:
+                os.environ["WEATHER_ML_NOTIFY_URL"] = old_nurl_env
+
+        check(
+            "notify record_heartbeat writes atomic heartbeat json",
+            hb_file is not None and hb_file.is_file() and json.loads(hb_file.read_text(encoding="utf-8")).get("status") == "ok",
+        )
+        check(
+            "notify send_alert delivers HTTP notification",
+            sent_n.get("http") is True and len(notify_http_reqs) == 1 and notify_http_reqs[0]["component"] == "training",
+            str(notify_http_reqs),
+        )
+        check(
+            "notify stdlib MQTT v3.1.1 publisher completes CONNECT/CONNACK/PUBLISH handshake",
+            mqtt_ok is True and len(mqtt_packets) >= 2 and b"weather-ml/alerts/training" in mqtt_packets[1],
+        )
+
+        # Static checks on PowerShell wrappers (prevent regression of masked exit codes & orphaned lock handling)
+        daily_ps1 = (TRAINER_SRC / "run_daily_training.ps1").read_text(encoding="utf-8")
+        try_body = daily_ps1.split("\ntry {", 1)[1].split("\ncatch {", 1)[0]
+        early_returns = re.findall(r"(?m)^\s*return\b|;\s*return\b", try_body)
+        check(
+            "run_daily_training.ps1 has no early return inside try block (prevents masked exit codes)",
+            len(early_returns) == 0 and daily_ps1.rstrip().endswith("exit $exitCode"),
+            str(early_returns),
+        )
+        check(
+            "run_daily_training.ps1 persists lmstudio_restore.json before lms unload --all",
+            daily_ps1.index("lmstudio_restore.json") < daily_ps1.index("unload --all"),
+        )
+        hourly_ps1 = (TRAINER_SRC / "run_hourly_inference.ps1").read_text(encoding="utf-8")
+        check(
+            "run_hourly_inference.ps1 verifies lock PID and recovers orphaned locks",
+            "Get-WeatherMlLockState" in hourly_ps1 and "Repair-WeatherMlOrphanedLock" in hourly_ps1,
+        )
+        reg_ps1 = (REPO / "trainer" / "tasks" / "register_tasks.ps1").read_text(encoding="utf-8")
+        check(
+            "watchdog_training_lock.ps1 exists and is registered in register_tasks.ps1",
+            (TRAINER_SRC / "watchdog_training_lock.ps1").is_file() and "WeatherML-LockWatchdog" in reg_ps1,
+        )
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
@@ -756,6 +1440,7 @@ def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: i
 def test_end_to_end_pipeline() -> None:
     """Synthetic CPU-only end-to-end test: smoke isolation -> full train & promote -> live infer & score -> bootstrap & summary guards."""
     import json
+    import shutil
     try:
         import numpy as np  # noqa: F401
         import pandas as pd  # noqa: F401
@@ -851,6 +1536,7 @@ def test_end_to_end_pipeline() -> None:
         ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
         summ = json.loads(summ_path.read_text(encoding="utf-8"))
         check("e2e run promoted", summ.get("promotion", {}).get("promoted") is True, str(summ.get("promotion")))
+        check("e2e summary includes lag10_benchmark evaluation", "lag10_benchmark" in (summ.get("stage1_lgbm") or {}), str((summ.get("stage1_lgbm") or {}).keys()))
         check("e2e current.json records split provenance", bool(ptr.get("train_groups")) and bool(ptr.get("benchmark_groups")), str(ptr))
         s1_promoted = work_dir / "checkpoints" / ptr["stage1_dir"]
         check("e2e residual, direct, and exceedance models staged",
@@ -872,6 +1558,7 @@ def test_end_to_end_pipeline() -> None:
         check("e2e rollup uses current.json", (rollup.get("model") or {}).get("checkpoint_source") == "current.json", str(rollup.get("model")))
         lf = rollup.get("latest_forecast") or {}
         check("e2e zero absent schema columns", lf.get("stage1_absent_columns") == [], str(lf.get("stage1_absent_columns")))
+        check("e2e latest_forecast records persistence_as_issued", isinstance(lf.get("persistence_as_issued"), dict))
         s1_vals = list((lf.get("stage1") or {}).values())
         check("e2e stage1 predictions present and >= 0", len(s1_vals) == 4 and all(v >= 0.0 for v in s1_vals), str(s1_vals))
         s1_probs = list((lf.get("stage1_prob") or {}).values())
@@ -879,6 +1566,7 @@ def test_end_to_end_pipeline() -> None:
         check("e2e retrospective scores recorded", rollup.get("scores_added_this_run", 0) >= 2, str(rollup.get("scores_added_this_run")))
         h30_all = (rollup.get("scores_all_time") or {}).get("h30") or {}
         check("e2e wet_only rollup block present", "wet_only" in h30_all)
+        check("e2e by_persistence_lag rollup block present", "by_persistence_lag" in h30_all)
         check("e2e stage1_prob Brier rollup block present", "stage1_prob" in h30_all, str(h30_all.keys()))
         last_fc_line = json.loads((work_dir / "logs" / "inference_forecasts.jsonl").read_text(encoding="utf-8").splitlines()[0])
         check(
@@ -917,15 +1605,17 @@ def test_end_to_end_pipeline() -> None:
             and boot_prom.get("bootstrap_mode") is True
             and "legacy_incumbent_without_split_provenance" in str(boot_prom.get("reason"))
             and ptr_path.is_file()
-            and active_summ_path.is_file(),
+            and active_summ_path.is_file()
+            and (work_dir / "checkpoints" / "legacy_pre_promotion_backup").is_dir(),
             str(boot_prom),
         )
         ptr_boot = json.loads(ptr_path.read_text(encoding="utf-8"))
         s1_promoted = work_dir / "checkpoints" / ptr_boot["stage1_dir"]
 
-        # Step D: schema drift guard blocks Stage 1 instead of producing false storms
+        # Step D: schema drift guard blocks Stage 1 instead of producing false storms (status -> degraded)
         fc_file = s1_promoted / "feature_columns.json"
-        cols = json.loads(fc_file.read_text(encoding="utf-8"))
+        orig_cols = json.loads(fc_file.read_text(encoding="utf-8"))
+        cols = list(orig_cols)
         cols[0] = "legacy_renamed_feature_col"
         fc_file.write_text(json.dumps(cols), encoding="utf-8")
         # add one newer GOES slot so infer_live forecasts a fresh t0
@@ -934,11 +1624,99 @@ def test_end_to_end_pipeline() -> None:
         p_drift = run_py([str(TRAINER_SRC / "infer_live.py")], e2e_env)
         check("e2e drift run exits cleanly with recorded anomaly", p_drift.returncode == 0, (p_drift.stdout + p_drift.stderr)[-800:])
         rollup_drift = json.loads((work_dir / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
+        check("e2e single-stage drift marks rollup status degraded", rollup_drift.get("status") == "degraded", str(rollup_drift.get("status")))
         lf_drift = rollup_drift.get("latest_forecast") or {}
         check("e2e drift guard skips Stage 1 predictions", lf_drift.get("stage1") == {}, str(lf_drift.get("stage1")))
         check("e2e drift guard logs feature_schema_mismatch anomaly",
               (rollup_drift.get("anomaly_counts_by_kind") or {}).get("feature_schema_mismatch", 0) >= 1,
               str(rollup_drift.get("anomaly_counts_by_kind")))
+        fc_file.write_text(json.dumps(orig_cols), encoding="utf-8")
+
+        # Step E: persistence_as_issued integrity, partial target MRMS guard & repair, and hard-failure exit code
+        data_e = base / "data_e"
+        work_e = base / "work_e"
+        shutil.copytree(work_dir / "checkpoints", work_e / "checkpoints")
+        day_yday = data_e / "live" / f"{yday_start:%Y}" / f"{yday_start:%m}" / f"{yday_start:%d}"
+        for k in range(5):
+            ts_y = yday_start + dt.timedelta(minutes=10 * k)
+            # At k=3 (12:30 UTC), MRMS peak is 14.0 dBZ; at k=4 (12:40 UTC = t_e), only GOES arrives initially
+            _write_synth_slot(
+                day_yday / "goes",
+                day_yday / "mrms",
+                ts_y,
+                nlat,
+                nlon,
+                14.0 if k == 3 else 0.0,
+                0.5 if k == 3 else 0.0,
+                write_mrms=(k < 4),
+            )
+        t_e = yday_start + dt.timedelta(minutes=40)
+        env_e = apply_synth_env({
+            "CUDA_VISIBLE_DEVICES": "",
+            "WEATHER_ML_ROOT": str(work_e),
+            "WEATHER_ML_DATA_ROOT": str(data_e),
+            "WEATHER_ML_GRID_STEP": str(step_deg),
+        })
+        p_e1 = run_py([str(TRAINER_SRC / "infer_live.py")], env_e)
+        check("e2e step E initial lagged forecast exits 0", p_e1.returncode == 0, (p_e1.stdout + p_e1.stderr)[-800:])
+
+        # Now mrms[t_e] arrives LATE with 42.0 dBZ, while target mrms[t_e+30m] is PARTIAL (missing reflectivity)
+        _write_synth_slot(day_yday / "goes", day_yday / "mrms", t_e, nlat, nlon, 42.0, 4.0, write_mrms=True)
+        t_e_p30 = t_e + dt.timedelta(minutes=30)
+        partial_target = day_yday / "mrms" / f"{t_e_p30:%Y%m%d_%H%M}.npz"
+        np.savez_compressed(
+            partial_target,
+            reflectivity=np.full((nlat, nlon), np.nan, dtype=np.float16),
+            precip_rate=np.zeros((nlat, nlon), dtype=np.float16),
+            missing=np.array(["reflectivity"]),
+        )
+        p_e2 = run_py([str(TRAINER_SRC / "infer_live.py")], env_e)
+        rollup_e2 = json.loads((work_e / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
+        check(
+            "e2e step E partial target MRMS (missing reflectivity) is NOT scored as 0 dBZ",
+            p_e2.returncode == 0 and rollup_e2.get("scores_added_this_run") == 0,
+            str(rollup_e2.get("scores_added_this_run")),
+        )
+
+        # Repair target mrms[t_e+30m] in place with valid 18.0 dBZ reflectivity and re-score
+        partial_target.unlink()
+        _write_synth_slot(day_yday / "goes", day_yday / "mrms", t_e_p30, nlat, nlon, 18.0, 1.0, write_mrms=True)
+        bump_e = partial_target.stat().st_mtime + 5.0
+        os.utime(partial_target, (bump_e, bump_e))
+        p_e3 = run_py([str(TRAINER_SRC / "infer_live.py")], env_e)
+        check("e2e step E repaired target MRMS scores cleanly", p_e3.returncode == 0, (p_e3.stdout + p_e3.stderr)[-800:])
+        e_scores = [json.loads(line) for line in (work_e / "logs" / "inference_scores.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        check("e2e step E exactly one +30 score recorded", len(e_scores) == 1, str(len(e_scores)))
+        sc0 = e_scores[0]
+        check(
+            "e2e step E scores strictly against persistence_as_issued (14 dBZ lag-10) rather than late t0 MRMS (42 dBZ)",
+            abs(float(sc0["actual_site_refl_max"]) - 18.0) < 1e-3
+            and abs(float(sc0["persistence_site_refl_max_t0"]) - 14.0) < 1e-3
+            and sc0.get("mrms_persistence_lag_min") == 10
+            and abs(float(sc0["diagnostic_true_t0_site_refl_max"]) - 42.0) < 1e-3,
+            str({k: sc0.get(k) for k in ("actual_site_refl_max", "persistence_site_refl_max_t0", "mrms_persistence_lag_min", "diagnostic_true_t0_site_refl_max")}),
+        )
+        rollup_e3 = json.loads((work_e / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
+        lag10_blk = (((rollup_e3.get("scores_all_time") or {}).get("h30") or {}).get("by_persistence_lag") or {}).get("lag_10m") or {}
+        check("e2e step E populates by_persistence_lag.lag_10m rollup bucket", lag10_blk.get("n") == 1, str(lag10_blk))
+
+        # Hard failure: missing checkpoints must set rollup status='failed' and exit non-zero
+        work_fail = base / "work_empty_ckpts"
+        env_fail = apply_synth_env({
+            "CUDA_VISIBLE_DEVICES": "",
+            "WEATHER_ML_ROOT": str(work_fail),
+            "WEATHER_ML_DATA_ROOT": str(data_dir),
+            "WEATHER_ML_GRID_STEP": str(step_deg),
+        })
+        p_fail = run_py([str(TRAINER_SRC / "infer_live.py")], env_fail)
+        rollup_fail = json.loads((work_fail / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
+        check(
+            "e2e missing models causes infer_live to exit non-zero with status='failed'",
+            p_fail.returncode == 1
+            and rollup_fail.get("status") == "failed"
+            and "no_models_loaded" in (rollup_fail.get("status_reasons") or []),
+            f"rc={p_fail.returncode} status={rollup_fail.get('status')} reasons={rollup_fail.get('status_reasons')}",
+        )
 
 
 def main() -> int:

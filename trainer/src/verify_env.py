@@ -37,7 +37,7 @@ if torch.cuda.is_available():
     print("vram free after matmul %.2f GiB" % (free2 / 2**30))
 
 print("\n=== Packages ===")
-for mod in ["torchvision", "numpy", "scipy", "pandas", "sklearn", "lightgbm", "pyarrow", "matplotlib", "tqdm", "xarray", "xradar", "pyart", "metpy"]:
+for mod in ["torchvision", "numpy", "scipy", "pandas", "sklearn", "lightgbm", "psutil", "pyarrow", "matplotlib", "tqdm", "xarray", "xradar", "pyart", "metpy"]:
     try:
         m = importlib.import_module(mod)
         print(f"{mod:12s} {getattr(m, '__version__', '?')}")
@@ -51,7 +51,7 @@ if _DATA is None:
 
 
 def newest(pattern):
-    files = sorted(glob.glob(str(_DATA / pattern)))
+    files = sorted(f for f in glob.glob(str(_DATA / pattern)) if not Path(f).name.startswith("."))
     return files[-1] if files else None
 
 

@@ -84,17 +84,19 @@ Design principles visible in the code:
 
 ### 1. Collector (`collector/`)
 
-A Python container with three modes:
+A Python container with three collection modes plus a container healthcheck mode:
 
 | Mode | Service | What it collects |
 |------|---------|------------------|
-| `live` | `weather-live` | Every 10 minutes (`LIVE_INTERVAL_SEC`, default 600): GOES-19 ABI CONUS scans at 10-minute cadence, cropped to the configured domain and saved as 7-band `.npz` (C02, C07, C08, C09, C13, C14, C15, the bands a GOES HRIT downlink carries); MRMS composite reflectivity, precipitation rate, precipitation flag and MESH for each 10-minute slot (catching up to 3 hours back); IEM ASOS/AWOS observations for the configured stations (with 5-minute temperature/dewpoint filled from the METAR remark T-group); LibreWXR snapshots. A background thread subscribes to the local station's MQTT topics and appends one JSON record per reading to `local_station.jsonl`. |
+| `live` | `weather-live` | Every 10 minutes (`LIVE_INTERVAL_SEC`, default 600): GOES-19 ABI CONUS scans at 10-minute cadence (processed newest-first with per-object error isolation and capped retries on bad S3 objects), cropped to the configured domain and saved atomically as 7-band `.npz` (C02, C07, C08, C09, C13, C14, C15, the bands a GOES HRIT downlink carries); MRMS composite reflectivity, precipitation rate, precipitation flag and MESH for each 10-minute slot (catching up to 3 hours back and automatically repairing partial MRMS slots whose products arrived late); IEM ASOS/AWOS observations for the configured stations (with 5-minute temperature/dewpoint filled from the METAR remark T-group); LibreWXR snapshots. Writes per-source health to `live/_status.json` (with optional MQTT/HTTP alerts). A background thread subscribes to the local station's MQTT topics and appends one JSON record per reading to `local_station.jsonl`. |
 | `backfill` | `weather-backfill` | For each event in `events.json`: GOES-16 or GOES-19 ABI crops plus ASOS surface data. Writes `metadata.json`; exits non-zero if anything is incomplete so `restart: on-failure` retries gaps. |
-| `mrms-backfill` | `weather-mrms-backfill` | Radar labels for each event: MRMS crops on 10-minute slots. Events that start before the MRMS archive begins (2020-10-14) get raw NEXRAD Level II volume scans for `WEATHER_ML_NEXRAD_SITE` instead. |
+| `mrms-backfill` | `weather-mrms-backfill` | Radar labels for each event: MRMS crops on 10-minute slots (repairing any partial slots missing `reflectivity` or auxiliary products). Events that start before the MRMS archive begins (2020-10-14) get raw NEXRAD Level II volume scans for `WEATHER_ML_NEXRAD_SITE` instead. |
+| `healthcheck` | Docker `HEALTHCHECK` | Validates `live/_status.json` freshness (`HEALTHCHECK_MAX_AGE_SEC`) and consecutive source error thresholds (`HEALTHCHECK_MAX_CONSECUTIVE_ERRORS`). |
 
 `gap_backfill.py` repairs gaps in the live dataset after an outage: it fills
-missing GOES and MRMS slots and recreates missing ASOS snapshots for a window
-given on the command line, without overwriting existing files.
+missing GOES and MRMS slots, repairs partial MRMS `.npz` archives in place
+(re-fetching only missing products while preserving existing valid arrays), and
+recreates missing ASOS snapshots for a window given on the command line.
 
 `acars_wx_logger.py` logs weather observations decoded from aircraft datalink
 messages (ACARS and VDL Mode 2: AMDAR profiles, position reports with
@@ -114,13 +116,15 @@ Data layout written under the data root:
     mrms/*.npz                 # or nexrad/<SITE>...* Level II volumes for pre-MRMS events
     surface_asos.csv
     metadata.json, mrms_metadata.json | nexrad_metadata.json
-  live/YYYY/MM/DD/
-    goes/*.npz
-    mrms/YYYYMMDD_HHMM.npz
-    librewxr/*.json
-    surface_asos_HHMM.csv, surface_asos_daily.csv
-    local_station.jsonl
-    acars_wx.jsonl             # ACARS/VDL2 weather observations (optional logger)
+  live/
+    _status.json               # per-source health, last slot timestamps, consecutive error counts
+    YYYY/MM/DD/
+      goes/*.npz
+      mrms/YYYYMMDD_HHMM.npz
+      librewxr/*.json
+      surface_asos_HHMM.csv, surface_asos_daily.csv
+      local_station.jsonl
+      acars_wx.jsonl           # ACARS/VDL2 weather observations (optional logger)
 ```
 
 There is no database: everything is flat files (compressed NumPy archives,
@@ -128,13 +132,19 @@ CSV and JSON Lines).
 
 ### 2. Trainer (`trainer/src/train_weather.py`)
 
-- **Discovery.** Finds historical events (`historical/<event>`) and live days
-  (`live/YYYY/MM/DD`) and indexes GOES and radar frames onto 10-minute slots.
-  Live surface data reads deduplicated `surface_asos_daily.csv` once across all
-  live days rather than re-reading per-10-minute snapshots. Pre-MRMS events use
-  the Level II grids produced by `grid_nexrad.py`.
+- **Discovery & radar coverage validity.** Finds historical events
+  (`historical/<event>`) and live days (`live/YYYY/MM/DD`) and indexes GOES and
+  radar frames onto 10-minute slots (ignoring hidden temp artifacts). Live
+  surface data reads deduplicated `surface_asos_daily.csv` once across all live
+  days rather than re-reading per-10-minute snapshots. Pre-MRMS events use the
+  Level II grids produced by `grid_nexrad.py`. Radar caching (`cached_radar`)
+  distinguishes covered clear-air MRMS (`0.0 dBZ`) from missing reflectivity or
+  no-coverage radar outages (`NaN`), requiring `>= 50%` valid site-box coverage
+  before treating a `t0` or target slot as valid, and invalidates cached frames
+  whenever a repaired `.npz` file has a newer `mtime`.
 - **Samples.** A sample is a GOES sequence at t-30, t-20, t-10 and t0 paired
-  with radar at t-30, t0, t+30 and t+60.
+  with valid target radar at t+30 and t+60 (plus causal radar history at
+  `-50..0` min when available).
 - **Stratified split & fixed benchmark.** Separates data into three disjoint
   splits: `train`, `val` (for early stopping and epoch selection, stratified to
   include both historical storms and live days while keeping live days in
@@ -154,11 +164,13 @@ CSV and JSON Lines).
   `schema_meta.json`, and decision thresholds selected out-of-fold). Features:
   GOES band statistics over the site box and boxes to the west, southwest, south
   and northwest; split-window / water-vapour band differences; 30-minute
-  cloud-top trends; ASOS surface values and trends; local station readings and
-  trends; hour and day-of-year encodings; and `t0` radar persistence / 30-minute
-  trend. Reports overall and wet-only (`>= 20 dBZ`) MAE, RMSE, CSI at 20 and
-  35 dBZ, Brier scores (with climatology and persistence Brier baselines), and
-  the persistence and training-mean baselines on both `val` and `benchmark`.
+  cloud-top trends; strictly causal (`<= t0`) ASOS and local station readings
+  and trends; hour and day-of-year encodings; and causal radar persistence /
+  rate-normalized 30-minute trend (simulating live `t0-10m` MRMS arrival lag on
+  35% of training rows and reporting a dedicated `lag10_benchmark` evaluation).
+  Reports overall and wet-only (`>= 20 dBZ`) MAE, RMSE, CSI at 20 and 35 dBZ,
+  Brier scores (with climatology and persistence Brier baselines), and the
+  persistence and training-mean baselines on both `val` and `benchmark`.
 - **Stage 2: PyTorch U-Net.** Input is the 4 GOES frames x 7 bands (28
   channels), resized to 232x368 and normalised with training-set statistics.
   A 4-level U-Net (base width 32, GroupNorm, SiLU) outputs three maps:
@@ -167,24 +179,26 @@ CSV and JSON Lines).
   masked L1 on log-scaled precipitation. AdamW, cosine schedule, seeded RNGs,
   bf16 autocast on CUDA, 12 epochs by default, batch size 8. The checkpoint with
   the best validation +30 min reflectivity RMSE is kept as `best.pt`. Reports
-  overall and wet-only metrics (using the shared `actual >= 20` or `t0 >= 20`
-  wet mask across both model and persistence) on `val` and `benchmark`, and
-  writes a validation sample figure.
+  overall and wet-only metrics (using an identical finite `t0` + target pixel
+  domain across both model and persistence, including range-masked NEXRAD grids)
+  on `val` and `benchmark`, and writes a validation sample figure.
 - **Staged outputs, promotion gate & cache hygiene.** Every run writes
   exclusively to `checkpoints/runs/<run_id>/` (`summary.json` is written before
   any pointer flip). A candidate run atomically updates
   `checkpoints/current.json` and `checkpoints/active_summary.json` *first*—then
   best-effort mirrors into legacy `checkpoints/stage1_lgbm/` and
-  `checkpoints/stage2_unet/`—only when outputs are finite and out-of-sample
-  benchmark/validation error does not regress against the incumbent (`--force-promote`
-  overrides for intentional schema migrations; `--no-promote` stages without
-  promoting). If the incumbent is an unsplit legacy checkpoint without
-  `current.json` split provenance (or trained on current benchmark groups), the
-  gate automatically bootstraps against the out-of-sample persistence baseline
-  rather than comparing against leaked in-sample scores. Rejected runs still
-  update `checkpoints/latest_summary.json` (`is_active_production: false`) for
-  daily job observability without overwriting `active_summary.json`. Non-smoke
-  runs also prune superseded frame-cache prefixes and old staged run dirs (while
+  `checkpoints/stage2_unet/` (snapshotting any pre-`current.json` legacy files
+  into `checkpoints/legacy_pre_promotion_backup/` once)—only when outputs are
+  finite and out-of-sample benchmark/validation error does not regress against
+  the incumbent (`--force-promote` overrides for intentional schema migrations;
+  `--no-promote` stages without promoting). If the incumbent is an unsplit
+  legacy checkpoint without `current.json` split provenance (or trained on
+  current benchmark groups), the gate automatically bootstraps both Stage 1 and
+  Stage 2 against their out-of-sample persistence baselines rather than
+  comparing against leaked in-sample scores. Rejected runs still update
+  `checkpoints/latest_summary.json` (`is_active_production: false`) for daily
+  job observability without overwriting `active_summary.json`. Non-smoke runs
+  also prune superseded frame-cache prefixes and old staged run dirs (while
   always preserving active and rollback checkpoints).
 - `--smoke-test` runs a small subset with fewer trees and 2 epochs, writing
   `checkpoints/latest_smoke_summary.json` without touching `current.json`,
@@ -204,43 +218,58 @@ competes with a local LLM on the GPU. Resolves the active promoted models from
 to legacy checkpoint paths). Each run:
 
 1. **Forecast** the latest live GOES sequence with both stages, once per unique
-   t0 slot (using a 10-minute MRMS lag fallback when `t0` radar is slightly
-   behind GOES, anchoring the 30-minute radar trend baseline to `r0_slot - 30m`
-   or rate-normalizing so lagged fallbacks never skew trends, or using the
-   direct Stage 1 fallback if radar is absent). Records go to
-   `logs/inference_forecasts.jsonl`; Stage 2 grids are cached in
-   `cache/live_preds/` (kept 48 h).
+   t0 slot (using the shared `select_persistence_radar` selector for a 10-minute
+   MRMS lag fallback when valid `t0` radar is behind GOES, anchoring the
+   30-minute radar trend baseline to `r0_slot - 30m` or rate-normalizing, or
+   using the direct Stage 1 fallback if no valid radar is available). Stores
+   `persistence_as_issued` on every forecast in `logs/inference_forecasts.jsonl`;
+   Stage 2 grids are cached atomically in `cache/live_preds/` (kept 48 h).
 2. **Schema guard** separates true schema bugs (`stage1_absent_columns`) from
    normal empty sensor readings (`stage1_nan_columns`); if any expected Stage 1
    column is absent, inference logs a `feature_schema_mismatch` error anomaly
    and skips Stage 1 rather than emitting corrupt predictions.
-3. **Score** every forecast whose t+30 / t+60 MRMS frame now exists: model vs
-   actual vs persistence (plus Stage 1 exceedance Brier scores against
-   persistence Brier), for Stage 1 at the site, Stage 2 at the site and Stage 2
-   over the full grid. Appended to `logs/inference_scores.jsonl`.
+3. **Score** every forecast whose t+30 / t+60 MRMS frame now has valid
+   reflectivity coverage (partial MRMS slots missing reflectivity are held until
+   repaired rather than scored as `0 dBZ`): model vs actual vs
+   `persistence_as_issued` (never substituting fresher `mrms[t0]` that arrived
+   after forecast issue time, while recording true `t0` reflectivity
+   diagnostically). Appended to `logs/inference_scores.jsonl`.
 4. **Anomalies** to `logs/inference_anomalies.jsonl` (deduplicated per slot, or
    bucketed hourly for run-level errors): stale GOES or MRMS, missing GOES
    sequence, feature-schema mismatch, model errors, non-finite or out-of-range
    predictions, large forecast error (> 15 dBZ), severe false alarms and missed
    storms.
-5. **Rollup** to `logs/inference_latest_rollup.json` with 24-hour and all-time
-   overall and wet-only (`>= 20 dBZ`) aggregates, including MAE skill vs
-   persistence and Stage 1 exceedance probability Brier scores.
+5. **Rollup & run status** to `logs/inference_latest_rollup.json` with
+   `status: "ok" | "degraded" | "failed"` (exiting non-zero on `"failed"`),
+   24-hour and all-time overall, wet-only (`>= 20 dBZ`), and
+   `by_persistence_lag` (`lag_0m`, `lag_10m`, `no_radar`) aggregates. Skill vs
+   persistence (MAE, RMSE, and Stage 1 Brier skill) is computed strictly over
+   the paired finite intersection (`n_paired`).
 
 Feature row construction, Stage 1 bundle prediction and the U-Net architecture
 are imported from `train_weather.py`, so inference cannot drift from training.
 
-### 5. Scheduling and GPU handoff (`trainer/src/*.ps1`, `trainer/tasks/`)
+### 5. Scheduling, GPU handoff and alerts (`trainer/src/*.ps1`, `trainer/src/notify.py`, `trainer/tasks/`)
 
-- `run_daily_training.ps1` (daily 05:00): takes a lock file, checks the data
-  root, records which LM Studio models are loaded and unloads them to free
-  VRAM, runs `grid_nexrad.py` and `train_weather.py`, then reloads the recorded
-  models in a `finally` block (falling back to
-  `WEATHER_ML_LMSTUDIO_FALLBACK_MODEL`). Logs GPU memory throughout and prunes
-  daily logs older than 14 days.
-- `run_hourly_inference.ps1` (hourly at :15): skips if training holds the lock,
-  checks the data root, and runs `infer_live.py` on CPU.
-- `tasks/register_tasks.ps1` registers both as Windows scheduled tasks.
+- `run_daily_training.ps1` (daily 05:00): takes a PID-stamped `cache/train.lock`
+  heartbeat (refreshed throughout training), checks the data root, persists
+  `cache/lmstudio_restore.json` *before* unloading LM Studio models to free
+  VRAM, runs `grid_nexrad.py` and `train_weather.py`, reloads the recorded
+  models in `finally` (falling back to `WEATHER_ML_LMSTUDIO_FALLBACK_MODEL`),
+  and propagates non-zero exit codes cleanly to Task Scheduler.
+- `run_hourly_inference.ps1` (hourly at :15): verifies the owner PID on
+  `train.lock` (recovering LM Studio and clearing orphaned locks immediately if
+  the training process died), checks the data root, and streams unbuffered
+  `infer_live.py` output on CPU.
+- `watchdog_training_lock.ps1` (every 15 min): inspects `cache/train.lock` and
+  `cache/lmstudio_restore.json`; if daily training was terminated externally,
+  reloads LM Studio and clears the orphaned lock within 15 minutes.
+- `notify.py`: stdlib-only helper writing atomic `logs/heartbeat_<component>.json`
+  files and delivering optional failure/recovery alerts via HTTP (`ntfy` or JSON
+  webhooks) and/or MQTT.
+- `tasks/register_tasks.ps1` registers `WeatherML-DailyTrain`,
+  `WeatherML-HourlyInfer`, and `WeatherML-LockWatchdog` as Windows scheduled
+  tasks.
 
 ## Repository structure
 
@@ -259,10 +288,10 @@ are imported from `train_weather.py`, so inference cannot drift from training.
 |   |-- test_acars_wx_logger.py  # synthetic tests for the ACARS/VDL2 weather logger
 |   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
-|   |-- collector.py             # live | backfill | mrms-backfill
+|   |-- collector.py             # live | backfill | mrms-backfill | healthcheck
 |   |-- acars_wx_logger.py       # ACARS/VDL2 weather observations -> live/YYYY/MM/DD/acars_wx.jsonl
 |   |-- systemd/                 # unit template for the ACARS/VDL2 weather logger
-|   |-- gap_backfill.py          # repair live-data gaps for a time window
+|   |-- gap_backfill.py          # repair live-data gaps & partial MRMS slots for a window
 |   |-- Dockerfile
 |   |-- docker-compose.yml
 |   |-- events.example.json      # template copied to git-ignored events.json
@@ -273,12 +302,14 @@ are imported from `train_weather.py`, so inference cannot drift from training.
     |-- src/
     |   |-- wm_config.py         # loads .env; paths, site, domain, grid, radar site
     |   |-- train_weather.py     # Stage 1 LightGBM + Stage 2 U-Net + promotion gate
-    |   |-- infer_live.py        # hourly forecast, scoring, anomalies, rollup
+    |   |-- infer_live.py        # hourly forecast, paired scoring, anomalies, rollup
     |   |-- grid_nexrad.py       # Level II -> MRMS grid
+    |   |-- notify.py            # atomic heartbeats + optional HTTP/MQTT failure alerts
     |   |-- verify_env.py        # environment and sample-data check
-    |   |-- load_env.ps1         # .env loader shared by the wrappers
+    |   |-- load_env.ps1         # .env loader + shared lock/LM Studio recovery helpers
     |   |-- run_daily_training.ps1
-    |   `-- run_hourly_inference.ps1
+    |   |-- run_hourly_inference.ps1
+    |   `-- watchdog_training_lock.ps1
     `-- tasks/
         `-- register_tasks.ps1   # Windows scheduled task registration
 ```
@@ -290,14 +321,16 @@ fill them in:
 
 - `collector/.env.example` -> `collector/.env`: domain bounds, site
   coordinates, ASOS station list, NEXRAD site, LibreWXR URL, MQTT broker and
-  credentials, host data directory.
+  credentials, healthcheck thresholds, optional notification URL/topics, and
+  host data directory.
 - `collector/events.example.json` -> `collector/events.json`: historical event
   catalog for `backfill` and `mrms-backfill` (bind-mounted read-only into the
   backfill containers).
 - `trainer/.env.example` -> `trainer/.env` (or `.env` at the repo root):
   working directory, data root and fallback, site coordinates and box size,
   domain bounds, optional grid overrides, optional fixed benchmark group list,
-  NEXRAD site, Python path, LM Studio fallback model.
+  NEXRAD site, Python path, LM Studio fallback model, and optional HTTP/MQTT
+  alert & heartbeat settings.
 
 `.env` files and `collector/events.json` are git-ignored. Never commit
 credentials, coordinates, local storm catalogs, internal addresses or hostnames.
