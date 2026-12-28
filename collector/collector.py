@@ -364,6 +364,13 @@ def live_goes(now):
     keys = [k for k in keys if is_ten_minute(k)]
     # Process newest scans FIRST so a bad older object never delays real-time t0 frames,
     # and cap retries per bad S3 key so corrupt upstream objects cannot stall the loop for 3 hours.
+    latest_key = keys[-1] if keys else None
+    latest_t = (scan_start(latest_key) or now) if latest_key is not None else None
+    latest_out = (
+        DATA / "live" / f"{latest_t:%Y/%m/%d}" / "goes" / (Path(latest_key).stem + ".npz")
+        if (latest_key is not None and latest_t is not None)
+        else None
+    )
     saved = already = failed = quarantined = 0
     last_err = None
     for k in reversed(keys[-18:]):
@@ -398,10 +405,11 @@ def live_goes(now):
     }
     if not keys:
         log("  GOES: no scans listed for the last 3 hours")
-    elif saved == 0 and failed > 0:
-        raise RuntimeError(f"GOES failed on {failed} scan(s) ({last_err})")
+    elif failed > 0 and (latest_out is None or not nonempty(latest_out)):
+        raise RuntimeError(f"GOES failed with newest scan missing ({last_err})")
     elif saved == 0:
-        log(f"  GOES: latest {Path(keys[-1]).stem} already saved")
+        suffix = f" (older lookback errors={failed})" if failed else ""
+        log(f"  GOES: latest {Path(keys[-1]).stem} already saved{suffix}")
     return saved
 
 
@@ -808,7 +816,9 @@ def live_mrms(now):
     while s <= latest:
         slots.append(s)
         s += timedelta(minutes=10)
+    latest_out = DATA / "live" / f"{latest:%Y/%m/%d}" / "mrms" / f"{latest:%Y%m%d_%H%M}.npz"
     saved = repaired = already = failed = 0
+    latest_failed = False
     last_err = None
     for slot in reversed(slots):
         out = DATA / "live" / f"{slot:%Y/%m/%d}" / "mrms" / f"{slot:%Y%m%d_%H%M}.npz"
@@ -827,6 +837,8 @@ def live_mrms(now):
                     + (f" missing={res['missing']}" if res["missing"] else ""))
         except Exception as e:
             failed += 1
+            if slot == latest:
+                latest_failed = True
             last_err = f"{slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}"
             log(f"  MRMS ERROR {slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}")
     _last_cycle_details["mrms"] = {
@@ -834,10 +846,11 @@ def live_mrms(now):
         "repaired": repaired,
         "already_complete": already,
         "failed_slots": failed,
+        "latest_failed": latest_failed,
         "last_slot_error": last_err,
     }
-    if saved == 0 and failed > 0:
-        raise RuntimeError(f"MRMS failed on {failed} slot(s) ({last_err})")
+    if failed > 0 and (latest_failed or mrms_slot_needs_refetch(latest_out)):
+        raise RuntimeError(f"MRMS failed with newest slot {latest:%Y%m%d_%H%M} incomplete ({last_err})")
     if saved == 0:
         log("  MRMS: all recent slots already complete")
     return saved
@@ -1085,6 +1098,9 @@ def evaluate_collector_status(sources: dict) -> tuple[str, list[str]]:
     goes_det = (sources.get("goes") or {}).get("details") or {}
     if int(goes_det.get("failed_keys", 0)) > 0 and int((sources.get("goes") or {}).get("consecutive_errors", 0)) == 0:
         degraded_reasons.append(f"goes partial key errors ({goes_det.get('failed_keys')})")
+    mrms_det = (sources.get("mrms") or {}).get("details") or {}
+    if int(mrms_det.get("failed_slots", 0)) > 0 and int((sources.get("mrms") or {}).get("consecutive_errors", 0)) == 0:
+        degraded_reasons.append(f"mrms partial slot errors ({mrms_det.get('failed_slots')})")
     if failing_reasons:
         return "failing", failing_reasons + degraded_reasons
     if degraded_reasons:

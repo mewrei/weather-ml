@@ -16,9 +16,11 @@ import datetime as dt
 import importlib
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -320,15 +322,18 @@ def test_collector() -> None:
         gb_src = (COLLECTOR_DIR / "gap_backfill.py").read_text(encoding="utf-8")
         check("gap_backfill uses mrms_slot_needs_refetch", "mrms_slot_needs_refetch" in gb_src)
 
-        # 2. live_goes processes newest scans first, caps retries on a corrupt S3 object, then quarantines it
+        # 2. live_goes processes newest scans first, does NOT raise on older bad keys once newest is on disk,
+        #    raises when newest scan itself fails, and caps retries at GOES_KEY_MAX_RETRIES.
         old_data, old_list_hour, old_crop = col.DATA, col.list_hour, col.crop_and_save
         saved_bad = dict(col._goes_bad_keys)
         bad_key = "noaa-goes19/ABI-L2-MCMIPC/2026/152/12/OR_ABI-L2-MCMIPC-M6_G19_s20261521211177_e20261521213561_c20261521214047.nc"
         good_key = "noaa-goes19/ABI-L2-MCMIPC/2026/152/12/OR_ABI-L2-MCMIPC-M6_G19_s20261521221177_e20261521223561_c20261521224047.nc"
+        newest_bad_key = "noaa-goes19/ABI-L2-MCMIPC/2026/152/12/OR_ABI-L2-MCMIPC-M6_G19_s20261521231177_e20261521233561_c20261521234047.nc"
         now_goes = dt.datetime(2026, 6, 1, 12, 25, tzinfo=dt.timezone.utc)
         call_order: list[str] = []
         bad_attempts = 0
-        post_quarantine_ok = False
+        older_bad_raised = False
+        newest_bad_raised = False
         try:
             col.DATA = tdir / "goes_test_data"
             col._goes_bad_keys.clear()
@@ -337,8 +342,9 @@ def test_collector() -> None:
             def _fake_crop(k, out_file):
                 nonlocal bad_attempts
                 call_order.append(k)
-                if k == bad_key:
-                    bad_attempts += 1
+                if k in (bad_key, newest_bad_key):
+                    if k == bad_key:
+                        bad_attempts += 1
                     raise OSError("synthetic corrupt netCDF block")
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
@@ -348,13 +354,17 @@ def test_collector() -> None:
                 return (7, 8, 8)
 
             col.crop_and_save = _fake_crop
-            for idx in range(col.GOES_KEY_MAX_RETRIES + 2):
+            for _ in range(col.GOES_KEY_MAX_RETRIES + 2):
                 try:
                     col.live_goes(now_goes)
-                    if idx >= col.GOES_KEY_MAX_RETRIES:
-                        post_quarantine_ok = True
                 except RuntimeError:
-                    pass
+                    older_bad_raised = True
+            # Now make the NEWEST scan fail -> live_goes MUST raise RuntimeError because newest scan is missing
+            col.list_hour = lambda sat, ts, refresh=False: ("noaa-goes19", [bad_key, good_key, newest_bad_key] if ts.hour == 12 else [])
+            try:
+                col.live_goes(dt.datetime(2026, 6, 1, 12, 35, tzinfo=dt.timezone.utc))
+            except RuntimeError:
+                newest_bad_raised = True
         finally:
             col.DATA, col.list_hour, col.crop_and_save = old_data, old_list_hour, old_crop
             col._goes_bad_keys.clear()
@@ -362,9 +372,65 @@ def test_collector() -> None:
 
         check("collector live_goes processes newest scan before older bad key", call_order[0] == good_key, str(call_order[:2]))
         check(
-            "collector live_goes caps corrupt key retries and recovers after quarantine",
-            bad_attempts == col.GOES_KEY_MAX_RETRIES and post_quarantine_ok,
-            f"attempts={bad_attempts} post_quarantine_ok={post_quarantine_ok}",
+            "collector live_goes ignores older bad lookback keys when newest is present and raises when newest fails",
+            bad_attempts == col.GOES_KEY_MAX_RETRIES and not older_bad_raised and newest_bad_raised,
+            f"attempts={bad_attempts} older_raised={older_bad_raised} newest_raised={newest_bad_raised}",
+        )
+
+        # 2b. live_mrms ignores older lookback slot errors when newest slot is complete, but raises if newest fails
+        old_data_m, old_slot_save = col.DATA, col.mrms_slot_save
+        now_mrms = dt.datetime(2026, 6, 1, 12, 25, tzinfo=dt.timezone.utc)
+        older_mrms_raised = False
+        newest_mrms_raised = False
+        try:
+            col.DATA = tdir / "mrms_live_test"
+
+            def _save_ok_newest_fail_old(s, out_f, refresh=False):
+                if s == dt.datetime(2026, 6, 1, 12, 20, tzinfo=dt.timezone.utc):
+                    out_f.parent.mkdir(parents=True, exist_ok=True)
+                    np.savez_compressed(
+                        out_f,
+                        reflectivity=np.zeros((4, 4), np.float16),
+                        precip_rate=np.zeros((4, 4), np.float16),
+                        precip_flag=np.zeros((4, 4), np.int8),
+                        mesh=np.zeros((4, 4), np.float16),
+                        missing=np.array([], dtype=str),
+                    )
+                    return {"shape": (4, 4), "missing": [], "updated": True}
+                if s == dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.timezone.utc):
+                    raise OSError("synthetic older MRMS GRIB corruption")
+                return None
+
+            col.mrms_slot_save = _save_ok_newest_fail_old
+            try:
+                col.live_mrms(now_mrms)
+                col.live_mrms(now_mrms)  # second cycle: saved==0 because newest already complete, older still fails
+            except RuntimeError:
+                older_mrms_raised = True
+
+            def _fail_newest(s, out_f, refresh=False):
+                if s == dt.datetime(2026, 6, 1, 12, 30, tzinfo=dt.timezone.utc):
+                    raise OSError("synthetic newest MRMS failure")
+                return None
+
+            col.mrms_slot_save = _fail_newest
+            try:
+                col.live_mrms(dt.datetime(2026, 6, 1, 12, 35, tzinfo=dt.timezone.utc))
+            except RuntimeError:
+                newest_mrms_raised = True
+        finally:
+            col.DATA, col.mrms_slot_save = old_data_m, old_slot_save
+        check(
+            "collector live_mrms ignores older corrupt lookback slots when newest is complete and raises when newest fails",
+            not older_mrms_raised and newest_mrms_raised,
+            f"older_raised={older_mrms_raised} newest_raised={newest_mrms_raised}",
+        )
+
+        compose_txt = (COLLECTOR_DIR / "docker-compose.yml").read_text(encoding="utf-8")
+        check(
+            "collector docker-compose disables inherited healthcheck on both backfill services",
+            compose_txt.count("disable: true") >= 2,
+            f"disable_count={compose_txt.count('disable: true')}",
         )
 
         # 3. evaluate_collector_status, check_collector_health & HTTP webhook alert
@@ -1157,11 +1223,13 @@ def test_trainer() -> None:
                 device=torch.device("cpu"), batch_size=1,
             )
             pb_nx = tw.stage2_persistence_baselines(s_nx, lambda s, lead: r_nx_dict.get((s["radar"].get(lead), s["radar_src"])))
+            expected_paired_px = tw.OUT_H * (tw.OUT_W // 2)
             check(
-                "stage2 nexrad_gridded wet_only pixel count matches persistence when t0 has NaN range mask",
-                ev_nx["refl_p30"]["wet_only"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["wet_only"]["n_pixels"]
-                and ev_nx["refl_p30"]["wet_only"]["n_pixels"] == tw.OUT_H * (tw.OUT_W // 2),
-                f"model={ev_nx['refl_p30']['wet_only']['n_pixels']} persist={pb_nx['persistence_baseline_refl_p30']['wet_only']['n_pixels']}",
+                "stage2 nexrad_gridded overall and wet_only pixel counts match persistence when t0 has NaN range mask",
+                ev_nx["refl_p30"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["n_pixels"] == expected_paired_px
+                and ev_nx["refl_p30"]["wet_only"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["wet_only"]["n_pixels"] == expected_paired_px
+                and ev_nx["refl_p30"].get("unpaired_n_pixels") == tw.OUT_H * tw.OUT_W,
+                f"model={ev_nx['refl_p30']} persist={pb_nx['persistence_baseline_refl_p30']}",
             )
 
             if pd is not None:
@@ -1269,10 +1337,48 @@ def test_trainer() -> None:
             ckpt_root=ckpt_leg,
         )
         backup_dir = ckpt_leg / "legacy_pre_promotion_backup"
+        cur_leg_doc = json.loads((ckpt_leg / "current.json").read_text(encoding="utf-8"))
         check(
             "promote_staged_run snapshots pre-current.json legacy checkpoints before overwriting",
             (backup_dir / "stage1_lgbm" / "y_refl_30.txt").read_text(encoding="utf-8") == "legacy-s1-booster"
-            and (backup_dir / "stage2_unet" / "best.pt").read_bytes() == b"legacy-s2-weights",
+            and (backup_dir / "stage2_unet" / "best.pt").read_bytes() == b"legacy-s2-weights"
+            and cur_leg_doc.get("legacy_backup_dir") == "legacy_pre_promotion_backup",
+            str(cur_leg_doc),
+        )
+
+        ckpt_leg_fail = tdir / "ckpts_legacy_backup_fail"
+        (ckpt_leg_fail / "stage1_lgbm").mkdir(parents=True)
+        (ckpt_leg_fail / "stage2_unet").mkdir(parents=True)
+        (ckpt_leg_fail / "stage1_lgbm" / "y_refl_30.txt").write_text("legacy-s1-booster", encoding="utf-8")
+        (ckpt_leg_fail / "stage2_unet" / "best.pt").write_bytes(b"legacy-s2-weights")
+        fail_run_d = ckpt_leg_fail / "runs" / "20260602_060000"
+        (fail_run_d / "stage1_lgbm").mkdir(parents=True)
+        (fail_run_d / "stage2_unet").mkdir(parents=True)
+        (fail_run_d / "stage1_lgbm" / "y_refl_30.txt").write_text("new-s1-booster", encoding="utf-8")
+        (fail_run_d / "stage2_unet" / "best.pt").write_bytes(b"new-s2-weights")
+        orig_be_copy = tw._best_effort_atomic_copy
+        try:
+            def _fail_backup_copy(src: Path, dst: Path) -> str | None:
+                if "legacy_pre_promotion_backup" in str(dst):
+                    return "simulated_backup_copy_error"
+                return orig_be_copy(src, dst)
+
+            tw._best_effort_atomic_copy = _fail_backup_copy
+            tw.promote_staged_run(
+                "20260602_060000",
+                fail_run_d,
+                None,
+                split_info={"train_groups": ["g1"], "val_groups": ["g2"], "benchmark_groups": ["g3"]},
+                summary_obj={"run_id": "20260602_060000", "is_active_production": True},
+                ckpt_root=ckpt_leg_fail,
+            )
+        finally:
+            tw._best_effort_atomic_copy = orig_be_copy
+        cur_fail_doc = json.loads((ckpt_leg_fail / "current.json").read_text(encoding="utf-8"))
+        check(
+            "promote_staged_run omits legacy_backup_dir when backup file copy fails",
+            cur_fail_doc.get("run_id") == "20260602_060000" and "legacy_backup_dir" not in cur_fail_doc,
+            str(cur_fail_doc),
         )
 
         # 14. Paired skill aggregation (_agg and _agg_prob) excludes unpaired no-radar rows from skill ratio
@@ -1387,6 +1493,82 @@ def test_trainer() -> None:
             mqtt_ok is True and len(mqtt_packets) >= 2 and b"weather-ml/alerts/training" in mqtt_packets[1],
         )
 
+        # 16. Long-running live PID (>4 h) lock check + inference alert deduplication & 6 h cooldown
+        old_lock_path = inf.LOCK
+        try:
+            test_lock = tdir / "long_running_train.lock"
+            inf.LOCK = test_lock
+            test_lock.write_text(f"{os.getpid()}\n", encoding="ascii")
+            five_h_ago = time.time() - 5 * 3600
+            os.utime(test_lock, (five_h_ago, five_h_ago))
+            try:
+                import psutil as _ps_chk  # noqa: F401
+                has_psutil = True
+            except ImportError:
+                has_psutil = False
+            if has_psutil:
+                lr_active, lr_msg = inf.training_running()
+                check(
+                    "infer_live training_running keeps >4h lock active while verified owner PID is alive",
+                    lr_active is True and str(os.getpid()) in lr_msg,
+                    lr_msg,
+                )
+            else:
+                skip("infer_live training_running >4h live PID check", "psutil not installed")
+            test_lock.write_text("2147483640\n", encoding="ascii")
+            os.utime(test_lock, (five_h_ago, five_h_ago))
+            dead_active, dead_msg = inf.training_running()
+            check(
+                "infer_live training_running clears >4h lock when owner PID is dead",
+                dead_active is False,
+                dead_msg,
+            )
+        finally:
+            inf.LOCK = old_lock_path
+
+        dedup_alerts: list[dict] = []
+        orig_send_alert = wm_notify.send_alert
+        orig_inf_anoms = list(inf._RUN_ANOMALIES)
+        old_dedup_root = os.environ.get("WEATHER_ML_ROOT")
+        try:
+            os.environ["WEATHER_ML_ROOT"] = str(tdir / "dedup_hb_root")
+            inf._RUN_ANOMALIES.clear()
+
+            def _capture_alert(*args, **kwargs):
+                dedup_alerts.append({"args": args, "kwargs": kwargs})
+                return {"http": True, "mqtt": False}
+
+            wm_notify.send_alert = _capture_alert
+            base_t = dt.datetime(2026, 6, 3, 12, 0, tzinfo=dt.timezone.utc)
+            s1 = inf._record_inference_heartbeat_and_maybe_alert(
+                "failed", ["share_unreachable"], {"forecasts_written": 0}, now=base_t,
+            )
+            s2 = inf._record_inference_heartbeat_and_maybe_alert(
+                "failed", ["share_unreachable"], {"forecasts_written": 0}, now=base_t + dt.timedelta(hours=1),
+            )
+            s3 = inf._record_inference_heartbeat_and_maybe_alert(
+                "failed", ["share_unreachable"], {"forecasts_written": 0}, now=base_t + dt.timedelta(hours=7),
+            )
+            s4 = inf._record_inference_heartbeat_and_maybe_alert(
+                "ok", [], {"forecasts_written": 1}, now=base_t + dt.timedelta(hours=8),
+            )
+            s5 = inf._record_inference_heartbeat_and_maybe_alert(
+                "failed", ["share_unreachable"], {"forecasts_written": 0}, now=base_t + dt.timedelta(hours=9),
+            )
+            check(
+                "infer_live deduplicates persistent failure alerts within 6h cooldown and resets on recovery",
+                (s1, s2, s3, s4, s5) == (True, False, True, False, True) and len(dedup_alerts) == 3,
+                f"flags={(s1, s2, s3, s4, s5)} count={len(dedup_alerts)}",
+            )
+        finally:
+            wm_notify.send_alert = orig_send_alert
+            inf._RUN_ANOMALIES.clear()
+            inf._RUN_ANOMALIES.extend(orig_inf_anoms)
+            if old_dedup_root is None:
+                os.environ.pop("WEATHER_ML_ROOT", None)
+            else:
+                os.environ["WEATHER_ML_ROOT"] = old_dedup_root
+
         # Static checks on PowerShell wrappers (prevent regression of masked exit codes & orphaned lock handling)
         daily_ps1 = (TRAINER_SRC / "run_daily_training.ps1").read_text(encoding="utf-8")
         try_body = daily_ps1.split("\ntry {", 1)[1].split("\ncatch {", 1)[0]
@@ -1400,16 +1582,128 @@ def test_trainer() -> None:
             "run_daily_training.ps1 persists lmstudio_restore.json before lms unload --all",
             daily_ps1.index("lmstudio_restore.json") < daily_ps1.index("unload --all"),
         )
+        check(
+            "run_daily_training.ps1 restores LM Studio via Repair-WeatherMlOrphanedLock before overwriting orphaned lock",
+            daily_ps1.index("Repair-WeatherMlOrphanedLock") < daily_ps1.index("Set-Content -Path $LockFile"),
+        )
         hourly_ps1 = (TRAINER_SRC / "run_hourly_inference.ps1").read_text(encoding="utf-8")
         check(
-            "run_hourly_inference.ps1 verifies lock PID and recovers orphaned locks",
-            "Get-WeatherMlLockState" in hourly_ps1 and "Repair-WeatherMlOrphanedLock" in hourly_ps1,
+            "run_hourly_inference.ps1 verifies lock PID, recovers orphaned locks, and avoids duplicate alerts",
+            "Get-WeatherMlLockState" in hourly_ps1
+            and "Repair-WeatherMlOrphanedLock" in hourly_ps1
+            and "pythonHandledHeartbeat" in hourly_ps1,
         )
         reg_ps1 = (REPO / "trainer" / "tasks" / "register_tasks.ps1").read_text(encoding="utf-8")
         check(
             "watchdog_training_lock.ps1 exists and is registered in register_tasks.ps1",
             (TRAINER_SRC / "watchdog_training_lock.ps1").is_file() and "WeatherML-LockWatchdog" in reg_ps1,
         )
+
+        # 17. Live Windows PowerShell execution tests for lock liveness, watchdog recovery & daily startup repair
+        ps_exe = (
+            shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
+            if os.name == "nt"
+            else None
+        )
+        if ps_exe is None:
+            skip("live Windows PowerShell lock/watchdog execution", "Windows PowerShell host only")
+        else:
+            import subprocess
+
+            ps_root = tdir / "ps_exec_root"
+            (ps_root / "cache").mkdir(parents=True, exist_ok=True)
+            (ps_root / "logs").mkdir(parents=True, exist_ok=True)
+            empty_env = ps_root / "empty.env"
+            empty_env.write_text("# isolated empty env for PowerShell tests\n", encoding="utf-8")
+            fake_lms_log = ps_root / "fake_lms_calls.log"
+            fake_lms_cmd = ps_root / "fake_lms.cmd"
+            fake_lms_cmd.write_text(
+                "@echo off\r\n"
+                "if \"%~1\"==\"ps\" (\r\n"
+                "  echo []\r\n"
+                "  exit /b 0\r\n"
+                ")\r\n"
+                "echo %*>> \"%WEATHER_ML_FAKE_LMS_LOG%\"\r\n"
+                "exit /b 0\r\n",
+                encoding="ascii",
+            )
+            ps_env = os.environ.copy()
+            ps_env["WEATHER_ML_ENV_FILE"] = str(empty_env)
+            ps_env["WEATHER_ML_ROOT"] = str(ps_root)
+            ps_env["WEATHER_ML_PYTHON"] = sys.executable
+            ps_env["WEATHER_ML_LMS_BIN"] = str(fake_lms_cmd)
+            ps_env["WEATHER_ML_FAKE_LMS_LOG"] = str(fake_lms_log)
+            ps_env.pop("WEATHER_ML_DATA_ROOT", None)
+            ps_env.pop("WEATHER_ML_DATA_ROOT_FALLBACK", None)
+            ps_env.pop("WEATHER_ML_NOTIFY_URL", None)
+            ps_env.pop("WEATHER_ML_MQTT_HOST", None)
+            ps_env.pop("MQTT_HOST", None)
+
+            # 17a. Get-WeatherMlLockState keeps >4h live python PID active and flags dead PID orphaned
+            ps_lock = ps_root / "cache" / "train.lock"
+            ps_lock.write_text(f"{os.getpid()}\n", encoding="ascii")
+            five_h_ago = time.time() - 5 * 3600
+            os.utime(ps_lock, (five_h_ago, five_h_ago))
+            load_env_ps1 = str(TRAINER_SRC / "load_env.ps1")
+            probe_cmd = [
+                ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                f". '{load_env_ps1}'; Get-WeatherMlLockState -LockFile '{ps_lock}' -MaxHours 4.0 | ConvertTo-Json -Compress",
+            ]
+            pr_live = subprocess.run(probe_cmd, env=ps_env, capture_output=True, text=True, timeout=30)
+            live_state = json.loads(pr_live.stdout.strip().splitlines()[-1]) if pr_live.returncode == 0 and pr_live.stdout.strip() else {}
+            check(
+                "PowerShell Get-WeatherMlLockState keeps >4h lock Active when owner python PID is alive",
+                pr_live.returncode == 0
+                and live_state.get("Active") is True
+                and live_state.get("Orphaned") is False
+                and live_state.get("Reason") == "active_long_running",
+                f"rc={pr_live.returncode} out={pr_live.stdout!r} err={pr_live.stderr!r}",
+            )
+
+            # 17b. watchdog_training_lock.ps1 reloads LM Studio from lmstudio_restore.json and deletes orphaned lock
+            ps_lock.write_text("2147483640\n", encoding="ascii")
+            ps_restore = ps_root / "cache" / "lmstudio_restore.json"
+            ps_restore.write_text(
+                json.dumps({"models": [{"key": "synth/watchdog-llm", "identifier": None, "contextLength": 8192}]}),
+                encoding="utf-8",
+            )
+            wd_res = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "watchdog_training_lock.ps1")],
+                env=ps_env, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_wd = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            wd_hb_path = ps_root / "logs" / "heartbeat_lock_watchdog.json"
+            wd_hb = json.loads(wd_hb_path.read_text(encoding="utf-8")) if wd_hb_path.is_file() else {}
+            check(
+                "PowerShell watchdog_training_lock.ps1 restores LM Studio model and clears orphaned lock",
+                wd_res.returncode == 0
+                and not ps_lock.exists()
+                and not ps_restore.exists()
+                and "load synth/watchdog-llm --yes --context-length 8192" in lms_calls_wd
+                and wd_hb.get("status") == "recovered",
+                f"rc={wd_res.returncode} lms={lms_calls_wd!r} hb={wd_hb}",
+            )
+
+            # 17c. run_daily_training.ps1 restores LM Studio from orphaned lock before deleting it & preserves exit code 3
+            fake_lms_log.unlink(missing_ok=True)
+            ps_lock.write_text("2147483640\n", encoding="ascii")
+            ps_restore.write_text(
+                json.dumps({"models": [{"key": "synth/daily-orphan-llm", "identifier": None, "contextLength": 4096}]}),
+                encoding="utf-8",
+            )
+            daily_res = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_daily_training.ps1")],
+                env=ps_env, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_daily = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_daily_training.ps1 restores LM Studio from orphaned lock and returns unmasked exit code 3",
+                daily_res.returncode == 3
+                and not ps_lock.exists()
+                and not ps_restore.exists()
+                and "load synth/daily-orphan-llm --yes --context-length 4096" in lms_calls_daily,
+                f"rc={daily_res.returncode} lms={lms_calls_daily!r} err={daily_res.stderr!r}",
+            )
 
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:

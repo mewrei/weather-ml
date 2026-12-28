@@ -63,6 +63,9 @@ def _env(name: str, default: str = "") -> str:
 
 def _logs_dir() -> Path:
     _load_env_file()
+    explicit_logs = _env("WEATHER_ML_LOGS")
+    if explicit_logs:
+        return Path(explicit_logs).expanduser()
     root = Path(_env("WEATHER_ML_ROOT", str(TRAINER_DIR))).expanduser()
     return root / "logs"
 

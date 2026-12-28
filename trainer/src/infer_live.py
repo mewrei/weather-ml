@@ -172,9 +172,11 @@ def training_running() -> tuple[bool, str]:
     except OSError:
         return True, "lock present"
     alive = True
+    pid_verified = False
     if pid is not None:
         try:
             import psutil  # optional
+            pid_verified = True
             if not psutil.pid_exists(pid):
                 alive = False
             else:
@@ -183,11 +185,15 @@ def training_running() -> tuple[bool, str]:
                     alive = False
         except Exception as exc:
             if exc.__class__.__name__ == "NoSuchProcess":
+                pid_verified = True
                 alive = False
             else:
+                pid_verified = False
                 alive = True
-    if age_h >= 4 or not alive:
-        return False, f"stale lock ignored (age {age_h:.1f} h, pid {pid}, alive {alive})"
+    if not alive:
+        return False, f"stale lock ignored (age {age_h:.1f} h, pid {pid}, alive False)"
+    if not pid_verified and age_h >= 4:
+        return False, f"stale unverified lock ignored (age {age_h:.1f} h, pid {pid})"
     return True, f"train.lock held by PID {pid}, age {age_h * 60:.0f} min"
 
 
@@ -955,6 +961,86 @@ def rollup(status: str, latest_forecast: dict | None, extra: dict) -> dict:
     return out
 
 
+ALERT_REPEAT_COOLDOWN_SEC = 6 * 3600
+
+
+def _record_inference_heartbeat_and_maybe_alert(
+    run_status: str,
+    status_reasons: list[str],
+    hb_details: dict,
+    *,
+    title: str | None = None,
+    message: str | None = None,
+    now: dt.datetime | None = None,
+) -> bool:
+    """Write heartbeat_inference.json and deduplicate alerts for persistent identical failures within a 6 h cooldown."""
+    if wm_notify is None:
+        return False
+    raw_now = now or utcnow()
+    ref_now = raw_now.astimezone(dt.timezone.utc).replace(tzinfo=None) if raw_now.tzinfo is not None else raw_now
+    hb_dir = wm_notify._logs_dir() if hasattr(wm_notify, "_logs_dir") else LOGS
+    hb_path = hb_dir / "heartbeat_inference.json"
+    prev_status = None
+    prev_reasons: list[str] = []
+    prev_sig = None
+    prev_alert_dt: dt.datetime | None = None
+    if hb_path.is_file():
+        try:
+            prev_doc = json.loads(hb_path.read_text(encoding="utf-8"))
+            prev_status = prev_doc.get("status")
+            prev_det = prev_doc.get("details") or {}
+            prev_reasons = list(prev_det.get("status_reasons") or prev_det.get("reasons") or [])
+            prev_sig = prev_det.get("alert_signature")
+            prev_alert_dt = parse_iso(prev_det.get("last_alert_utc"))
+        except Exception:
+            pass
+
+    err_anoms = [a for a in _RUN_ANOMALIES if a.get("severity") == "error" and a.get("kind") != "missed_storm"]
+    should_consider = run_status == "failed" or bool(err_anoms)
+    slot_scoped_new = any(a.get("t0_utc") is not None for a in err_anoms)
+    alert_sig = f"{run_status}:{','.join(sorted(status_reasons))}:{','.join(sorted({str(a.get('kind')) for a in err_anoms}))}"
+
+    send_now = False
+    last_alert_iso = iso(prev_alert_dt) if prev_alert_dt is not None else None
+    if should_consider:
+        same_persistent_state = (
+            not slot_scoped_new
+            and prev_status == run_status
+            and (prev_sig == alert_sig or (run_status == "failed" and sorted(prev_reasons) == sorted(status_reasons)))
+            and prev_alert_dt is not None
+            and (ref_now - prev_alert_dt).total_seconds() < ALERT_REPEAT_COOLDOWN_SEC
+        )
+        if not same_persistent_state:
+            send_now = True
+            last_alert_iso = iso(ref_now)
+    else:
+        alert_sig = ""
+        last_alert_iso = None
+
+    merged_details = {
+        **hb_details,
+        "status_reasons": status_reasons,
+        "alert_signature": alert_sig,
+        "last_alert_utc": last_alert_iso,
+        "alert_sent_this_run": send_now,
+    }
+    wm_notify.record_heartbeat(
+        "inference",
+        status=run_status,
+        exit_code=1 if run_status == "failed" else 0,
+        details=merged_details,
+    )
+    if send_now:
+        wm_notify.send_alert(
+            component="inference",
+            severity="error" if run_status == "failed" else "warning",
+            title=title or f"Live inference {run_status}: {', '.join(status_reasons) or 'error anomaly'}",
+            message=message or f"status={run_status} reasons={status_reasons} new_error_anomalies={[a.get('kind') for a in err_anoms]}",
+            details={"status": run_status, "status_reasons": status_reasons, "anomalies": err_anoms[:5]},
+        )
+    return send_now
+
+
 # ------------------------------------------------------------------ main
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -977,15 +1063,13 @@ def main() -> int:
     except SystemExit as e:
         anomaly("stale_mrms", "error", {"problem": "weather-ml share unreachable", "error": str(e)})
         rollup("failed", None, {"status_reasons": ["share_unreachable"]})
-        if wm_notify is not None:
-            wm_notify.record_heartbeat("inference", status="failed", details={"reasons": ["share_unreachable"]})
-            wm_notify.send_alert(
-                component="inference",
-                severity="error",
-                title="Live inference failed: data root unreachable",
-                message=str(e),
-                details={"reasons": ["share_unreachable"]},
-            )
+        _record_inference_heartbeat_and_maybe_alert(
+            "failed",
+            ["share_unreachable"],
+            {"reasons": ["share_unreachable"]},
+            title="Live inference failed: data root unreachable",
+            message=str(e),
+        )
         return 1
     now = utcnow()
     goes, mrms, surf_files, local_files, days = index_live(root, now)
@@ -1116,28 +1200,18 @@ def main() -> int:
         "model": models.meta,
         "pred_grids_pruned": pruned,
     })
-    if wm_notify is not None:
-        wm_notify.record_heartbeat(
-            "inference",
-            status=run_status,
-            details={
-                "status_reasons": status_reasons,
-                "latest_goes_slot_utc": iso(latest_goes),
-                "latest_mrms_slot_utc": iso(latest_mrms),
-                "forecasts_added": len(made),
-                "scores_added": len(new_scores),
-                "model_version": models.meta.get("model_version"),
-            },
-        )
-        err_anoms = [a for a in _RUN_ANOMALIES if a.get("severity") == "error" and a.get("kind") != "missed_storm"]
-        if run_status == "failed" or err_anoms:
-            wm_notify.send_alert(
-                component="inference",
-                severity="error" if run_status == "failed" else "warning",
-                title=f"Live inference {run_status}: {', '.join(status_reasons) or 'error anomaly'}",
-                message=f"status={run_status} reasons={status_reasons} new_error_anomalies={[a.get('kind') for a in err_anoms]}",
-                details={"status": run_status, "status_reasons": status_reasons, "anomalies": err_anoms[:5]},
-            )
+    _record_inference_heartbeat_and_maybe_alert(
+        run_status,
+        status_reasons,
+        {
+            "latest_goes_slot_utc": iso(latest_goes),
+            "latest_mrms_slot_utc": iso(latest_mrms),
+            "forecasts_added": len(made),
+            "scores_added": len(new_scores),
+            "model_version": models.meta.get("model_version"),
+        },
+        now=now,
+    )
     log(f"done ({run_status}) in {elapsed}s: forecasts+{len(made)} scores+{len(new_scores)} anomalies+{len(_RUN_ANOMALIES)} | "
         f"scored 24h={r['scores_last_24h']['scored']} all={r['scores_all_time']['scored']} | rollup -> {ROLLUP}")
     return exit_code

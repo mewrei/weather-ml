@@ -58,6 +58,7 @@ if (-not (Test-WeatherMlData 'live')) {
 
 $env:CUDA_VISIBLE_DEVICES = ''
 $env:PYTHONUNBUFFERED = '1'
+$runStartUtc = (Get-Date).ToUniversalTime()
 $sw = [Diagnostics.Stopwatch]::StartNew()
 & $Python -u -W ignore $Script @args 2>&1 | ForEach-Object {
     Add-Content -Path $LogFile -Value ("  " + "$_") -Encoding utf8
@@ -65,9 +66,13 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $rc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
 Log ("infer_live.py exit code {0} in {1:n1}s" -f $rc, $sw.Elapsed.TotalSeconds)
 if ($rc -ne 0) {
-    Invoke-WeatherMlNotify -Root $Root -Component 'inference' -Status 'failed' -ExitCode $rc -Alert -Severity 'error' `
-        -Title "WeatherML hourly inference failed (exit $rc)" `
-        -Message ("infer_live.py exited with code {0}; check hourly_infer.log and inference_latest_rollup.json." -f $rc)
+    $hbFile = Join-Path $LogDir 'heartbeat_inference.json'
+    $pythonHandledHeartbeat = (Test-Path -LiteralPath $hbFile) -and ((Get-Item -LiteralPath $hbFile).LastWriteTimeUtc -ge $runStartUtc.AddSeconds(-2))
+    if (-not $pythonHandledHeartbeat) {
+        Invoke-WeatherMlNotify -Root $Root -Component 'inference' -Status 'failed' -ExitCode $rc -Alert -Severity 'error' `
+            -Title "WeatherML hourly inference crashed (exit $rc)" `
+            -Message ("infer_live.py exited with code {0} before writing heartbeat_inference.json; check hourly_infer.log." -f $rc)
+    }
 }
 Log "=== hourly inference end (exit $rc) ==="
 exit $rc

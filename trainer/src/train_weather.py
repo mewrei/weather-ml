@@ -1613,12 +1613,18 @@ def evaluate_stage2_model(
             pp = np.clip(pp * refl_scale, 0.0, REFL_MAX_CLIP)
             yy = np.clip(yy * refl_scale, 0.0, REFL_MAX_CLIP)
             p0_refl = np.concatenate(P0[ci]) if P0[ci] else None
-            r = reg_metrics(yy, pp)
-            r["csi35"] = csi(yy, pp, 35.0)
-            r["csi20"] = csi(yy, pp, 20.0)
-            # Require finite t0 persistence pixel in wet_only so model and stage2_persistence_baselines
-            # evaluate the exact same pixel set even when t0 has NaN coverage gaps (e.g. nexrad_gridded).
+            # Require finite t0 persistence pixel for both overall and wet_only whenever finite t0 pixels exist
+            # so model and stage2_persistence_baselines evaluate the exact same pixel domain (e.g. nexrad_gridded).
             paired_p0 = np.isfinite(p0_refl) if p0_refl is not None else np.zeros_like(yy, dtype=bool)
+            eval_mask = paired_p0 if paired_p0.any() else np.ones_like(yy, dtype=bool)
+            r = reg_metrics(yy[eval_mask], pp[eval_mask])
+            r["csi35"] = csi(yy[eval_mask], pp[eval_mask], 35.0)
+            r["csi20"] = csi(yy[eval_mask], pp[eval_mask], 20.0)
+            if not bool(eval_mask.all()):
+                unp = reg_metrics(yy, pp)
+                r["unpaired_n_pixels"] = unp.pop("n", 0)
+                r["unpaired_mae"] = unp.get("mae")
+                r["unpaired_rmse"] = unp.get("rmse")
             wm = paired_p0 & wet_mask(yy, p0_refl, WET_DBZ_THRESHOLD)
             if wm.any():
                 wo = reg_metrics(yy[wm], pp[wm])
@@ -1986,19 +1992,32 @@ def promote_staged_run(
     ):
         backup_dir = base / "legacy_pre_promotion_backup"
         if not backup_dir.exists():
+            backup_errors: list[str] = []
+            copied_count = 0
             try:
                 for sub_name, leg_dir in (("stage1_lgbm", s1_legacy), ("stage2_unet", s2_legacy)):
                     if leg_dir.is_dir():
-                        dst_sub = backup_dir / sub_name
-                        dst_sub.mkdir(parents=True, exist_ok=True)
-                        for lf in leg_dir.iterdir():
-                            if lf.is_file():
-                                _best_effort_atomic_copy(lf, dst_sub / lf.name)
+                        src_files = [lf for lf in leg_dir.iterdir() if lf.is_file()]
+                        if src_files:
+                            dst_sub = backup_dir / sub_name
+                            dst_sub.mkdir(parents=True, exist_ok=True)
+                            for lf in src_files:
+                                err = _best_effort_atomic_copy(lf, dst_sub / lf.name)
+                                if err:
+                                    backup_errors.append(f"{sub_name}/{err}")
+                                else:
+                                    copied_count += 1
                 if (base / "latest_summary.json").is_file():
-                    _best_effort_atomic_copy(base / "latest_summary.json", backup_dir / "latest_summary.json")
-            except OSError:
-                pass
-        if backup_dir.is_dir():
+                    err = _best_effort_atomic_copy(base / "latest_summary.json", backup_dir / "latest_summary.json")
+                    if err:
+                        backup_errors.append(f"summary/{err}")
+                    else:
+                        copied_count += 1
+            except OSError as exc:
+                backup_errors.append(str(exc))
+            if not backup_errors and copied_count > 0:
+                legacy_backup_rel = backup_dir.name
+        elif any(p.is_file() for p in backup_dir.rglob("*")):
             legacy_backup_rel = backup_dir.name
 
     ptr = {
