@@ -71,3 +71,26 @@ services:
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
+
+  # Automated MRMS historical storm-catalog discovery (2020-10-15 onward -> historical/discovered_events.json).
+  weather-storm-discover:
+    build: .
+    image: weather-ml-collector:latest
+    container_name: weather-storm-discover
+    profiles: ["backfill"]
+    restart: on-failure
+    mem_limit: 1536m
+    command: ["python", "/app/collector.py", "discover-storms"]
+    volumes:
+      - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
+      - ${EVENTS_FILE:-./events.json}:/app/events.json:ro
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+    healthcheck:
+      disable: true
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+

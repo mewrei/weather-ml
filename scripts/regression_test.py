@@ -529,6 +529,143 @@ def test_collector() -> None:
             str(received_http),
         )
 
+        # ---- Wave 2a.4 (R4) automated MRMS storm-catalog discovery, resumable ledger, stratification & catalog merge
+        import discover_storms as ds_mod
+
+        # R4a. select_goes_satellite: operational GOES-16 vs GOES-19 cutover + S3 fallback probe
+        t_pre19 = dt.datetime(2024, 7, 15, 18, 0, tzinfo=dt.timezone.utc)
+        t_post19 = dt.datetime(2025, 6, 15, 18, 0, tzinfo=dt.timezone.utc)
+        check(
+            "Wave 2a.4 select_goes_satellite picks GOES-16 pre-cutover, GOES-19 post-cutover, and falls back when preferred bucket is empty",
+            col.select_goes_satellite(t_pre19) == 16
+            and col.select_goes_satellite(t_post19) == 19
+            and col.select_goes_satellite(
+                t_post19,
+                probe_s3=True,
+                list_hour_fn=lambda sat, _t: ("p", ["scan.nc"] if sat == 16 else []),
+            ) == 16,
+        )
+
+        # R4b. Two-stage coarse-to-fine scanner skips fine probes on dry days, resumes from ledger, stratifies seasons/regimes, and merges cleanly
+        disc_root = tdir / "storm_disc_data"
+        curated_file = tdir / "curated_events.json"
+        curated_file.write_text(
+            json.dumps([
+                {"name": "2024-06-01_curated_severe", "sat": 16, "start": "2024-06-01T12:00", "hours": 10, "label": "severe"}
+            ]),
+            encoding="utf-8",
+        )
+
+        # Synthetic 5-day archive across DJF, MAM, JJA, SON + 1 quiet clear-air day + 1 overlapping curated day
+        synth_days = {
+            "20230118": {"regime": "winter", "peak_h": 14, "span_h": 3, "site_dbz": 31.0, "dom_dbz": 33.0, "wide": True, "mesh": 0.0, "pflag": 3},
+            "20240512": {"regime": "supercell", "peak_h": 20, "span_h": 2, "site_dbz": 56.0, "dom_dbz": 58.0, "wide": False, "mesh": 34.0, "pflag": 6},
+            "20240601": {"regime": "overlap_curated", "peak_h": 15, "span_h": 2, "site_dbz": 48.0, "dom_dbz": 50.0, "wide": True, "mesh": 10.0, "pflag": 6},
+            "20240720": {"regime": "squall_line", "peak_h": 18, "span_h": 3, "site_dbz": 44.0, "dom_dbz": 47.0, "wide": True, "mesh": 8.0, "pflag": 6},
+            "20250922": {"regime": "convective", "peak_h": 19, "span_h": 1, "site_dbz": 39.0, "dom_dbz": 41.0, "wide": False, "mesh": 4.0, "pflag": 6},
+            "20250923": {"regime": "quiet_dry", "peak_h": 12, "span_h": 0, "site_dbz": 0.0, "dom_dbz": 0.0, "wide": False, "mesh": 0.0, "pflag": 0},
+        }
+        crop_calls_by_day: dict[str, int] = {}
+
+        def _fake_list_day(prod: str, day_dt: dt.datetime, refresh: bool = False):
+            ymd = day_dt.strftime("%Y%m%d")
+            if ymd not in synth_days:
+                return []
+            return [
+                (
+                    dt.datetime(day_dt.year, day_dt.month, day_dt.day, m // 60, m % 60, tzinfo=dt.timezone.utc),
+                    f"{ymd}|{prod}|{m:04d}",
+                )
+                for m in range(0, 1440, 30)
+            ]
+
+        def _fake_nearest(prod: str, slot_dt: dt.datetime, refresh: bool = False):
+            ymd = slot_dt.strftime("%Y%m%d")
+            if ymd not in synth_days:
+                return None, None
+            m = (slot_dt.hour * 60 + slot_dt.minute) // 30 * 30
+            return slot_dt, f"{ymd}|{prod}|{m:04d}"
+
+        def _fake_read_crop(key: str):
+            ymd, prod, m_str = key.split("|")
+            spec = synth_days[ymd]
+            hr = int(m_str) / 60.0
+            in_storm = spec["span_h"] > 0 and abs(hr - spec["peak_h"]) <= (spec["span_h"] / 2.0)
+            arr = np.zeros((nlat_c, nlon_c), dtype=np.float32)
+            if prod == col.MRMS_PRODUCTS["reflectivity"]:
+                crop_calls_by_day[ymd] = crop_calls_by_day.get(ymd, 0) + 1
+                if in_storm:
+                    if spec["wide"]:
+                        arr[2:10, 2:14] = float(spec["dom_dbz"])  # broad footprint (>35% of 12x16 domain)
+                    else:
+                        arr[5:7, 7:9] = float(spec["dom_dbz"])    # compact core (<10% of domain)
+                    arr[nlat_c // 2, nlon_c // 2] = float(spec["site_dbz"])
+            elif prod == col.MRMS_PRODUCTS["mesh"]:
+                if in_storm:
+                    arr[nlat_c // 2, nlon_c // 2] = float(spec["mesh"])
+            elif prod == col.MRMS_PRODUCTS["precip_flag"]:
+                if in_storm:
+                    arr[:, :] = float(spec["pflag"])
+            return arr, lat_axis, lon_axis
+
+        old_col_data, old_col_events = col.DATA, col.EVENTS
+        try:
+            col.DATA = disc_root
+            col.EVENTS = curated_file
+            # Run 1: cap at 2 days -> scans 2025-09-23 (quiet) + 2025-09-22 (convective) and writes resumable ledger
+            res_part = ds_mod.discover_storm_catalog(
+                start_date=dt.date(2023, 1, 18),
+                end_date=dt.date(2025, 9, 23),
+                target_events=10,
+                coarse_minutes=60,
+                fine_minutes=30,
+                max_days_this_run=2,
+                workers=2,
+                probe_goes_s3=False,
+                list_day_fn=_fake_list_day,
+                read_crop_fn=_fake_read_crop,
+                nearest_fn=_fake_nearest,
+            )
+            calls_after_part = dict(crop_calls_by_day)
+            # Run 2: resume remaining days without re-probing already-scanned ledger days
+            res_full = ds_mod.discover_storm_catalog(
+                start_date=dt.date(2023, 1, 18),
+                end_date=dt.date(2025, 9, 23),
+                target_events=10,
+                coarse_minutes=60,
+                fine_minutes=30,
+                max_days_this_run=None,
+                workers=2,
+                probe_goes_s3=False,
+                list_day_fn=_fake_list_day,
+                read_crop_fn=_fake_read_crop,
+                nearest_fn=_fake_nearest,
+            )
+            merged_cat = col.load_events_catalog()
+        finally:
+            col.DATA, col.EVENTS = old_col_data, old_col_events
+
+        disc_events = res_full["events"]
+        disc_seasons = {ev["discovery"]["season"] for ev in disc_events}
+        disc_regimes = {ev["label"] for ev in disc_events}
+        sats_by_year = {ev["start"][:4]: ev["sat"] for ev in disc_events}
+        check(
+            "Wave 2a.4 discover_storm_catalog skips fine probes on dry days, resumes without re-probing ledger days, stratifies 4 seasons/regimes, and merges without overlapping curated events",
+            res_part["newly_scanned_days_this_run"] == 2
+            and len(calls_after_part) == 2
+            and all(crop_calls_by_day.get(d_k) == calls_after_part[d_k] for d_k in calls_after_part)
+            and crop_calls_by_day.get("20250923") == 24  # 24h / 60m = 24 coarse probes only, 0 Stage-B fine probes!
+            and (crop_calls_by_day.get("20250922") or 0) > 24  # Stage-B fine probes triggered around 19Z storm!
+            and disc_seasons == {"DJF", "MAM", "JJA", "SON"}
+            and {"winter", "supercell", "squall_line", "convective"}.issubset(disc_regimes)
+            and sats_by_year.get("2023") == 16
+            and sats_by_year.get("2025") == 19
+            and len(disc_events) == 4  # 2024-06-01 overlapping curated event excluded!
+            and len(merged_cat) == 5
+            and merged_cat[0]["name"] == "2024-06-01_curated_severe",
+            f"calls={crop_calls_by_day} seasons={disc_seasons} regimes={disc_regimes} sats={sats_by_year} merged={[e['name'] for e in merged_cat]}",
+        )
+
 
 def test_acars_wx_logger() -> None:
     """ACARS/VDL2 weather logger: format parsers, schema, daily UTC files, idempotency."""
@@ -2564,6 +2701,164 @@ def test_trainer() -> None:
             reg_ps1_text,
         )
 
+        # 22. Wave 2a.4 (R10): size+mtime cache invalidation, picklable bounded-RAM LazyGoesFrameStore, streaming norm stats, quiet downsampling, age/budget pruning
+        try:
+            import pickle
+            import torch  # noqa: F401
+
+            # 22a. Size-aware cache invalidation (even when mtime is preserved by rsync/restore) + superseded sibling cleanup
+            r10_dir = tdir / "r10_cache_test"
+            old_fc_r10 = tw.FRAME_CACHE
+            try:
+                tw.FRAME_CACHE = r10_dir / "frame_cache"
+                g_src = r10_dir / "live" / "2026" / "06" / "10" / "goes" / "OR_ABI-L2-MCMIPC-M6_G19_s20261611201150.npz"
+                g_src.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(g_src, bands=np.full((7, 16, 24), 280.0, dtype=np.float16))
+                orig_g_mt = g_src.stat().st_mtime
+                arr1 = tw.cached_goes(g_src)
+                key1, _ = tw.goes_cache_key_for(g_src)
+                # Replace g_src with higher-entropy repaired array (changes compressed byte size!) while keeping IDENTICAL mtime
+                rng_r10 = np.random.default_rng(10)
+                repaired_bands = (240.0 + rng_r10.normal(0.0, 4.0, size=(7, 16, 24))).astype(np.float16)
+                np.savez_compressed(g_src, bands=repaired_bands, repaired_note=np.array(["size_changed"]))
+                os.utime(g_src, (orig_g_mt, orig_g_mt))
+                key2, _ = tw.goes_cache_key_for(g_src)
+                arr2 = tw.cached_goes(g_src)
+                check(
+                    "Wave 2a.4 R10 cached_goes invalidates stale cache on byte-size change even with preserved mtime and removes old-size sibling",
+                    key1 != key2
+                    and float(np.mean(arr1)) > 275.0
+                    and float(np.mean(arr2)) < 250.0
+                    and key2.is_file()
+                    and not key1.exists(),
+                    f"key1={key1.name} key2={key2.name} m1={float(np.mean(arr1))} m2={float(np.mean(arr2))}",
+                )
+
+                # 22b. LazyGoesFrameStore bounded-RAM LRU cap, zero-RAM SSD warmup, Windows spawn pickle round-trip, & streaming norm stats
+                lazy_paths: list[Path] = []
+                for gi in range(8):
+                    gp = r10_dir / "live" / "2026" / "06" / "10" / "goes" / f"OR_ABI-L2-MCMIPC-M6_G19_s202616113{gi:02d}150.npz"
+                    b_arr = np.full((7, 16, 24), 250.0 + 3.0 * gi, dtype=np.float16)
+                    b_arr[0, 0, 0] = np.float16(np.nan)
+                    np.savez_compressed(gp, bands=b_arr)
+                    lazy_paths.append(gp)
+
+                store = tw.LazyGoesFrameStore(lazy_paths, max_ram_frames=3)
+                store.warm_ssd(workers=2)
+                res_after_warm = store.resident_frames
+                max_res_seen = 0
+                for gp in lazy_paths:
+                    _ = store[gp]
+                    max_res_seen = max(max_res_seen, store.resident_frames)
+                # Repeat accesses to the 2 most recent frames -> LRU hits!
+                _ = store[lazy_paths[-1]]
+                _ = store[lazy_paths[-2]]
+                unpickled_store = pickle.loads(pickle.dumps(store))
+                unpickled_res_init = unpickled_store.resident_frames
+                unpickled_eq = bool(np.allclose(unpickled_store[lazy_paths[0]], store[lazy_paths[0]], equal_nan=True))
+
+                # Compare streaming two-pass compute_goes_norm_stats against eager np.stack
+                sm_mean, sm_std = tw.compute_goes_norm_stats(lazy_paths, store)
+                eager_stack = np.stack([store[p].astype(np.float32) for p in lazy_paths])
+                eg_mean = np.nanmean(eager_stack, axis=(0, 2, 3)).astype(np.float32)
+                eg_std = (np.nanstd(eager_stack, axis=(0, 2, 3)) + 1e-3).astype(np.float32)
+                check(
+                    "Wave 2a.4 R10 LazyGoesFrameStore warms SSD with 0 resident RAM arrays, caps LRU <= max_ram_frames, pickles cleanly, and matches eager norm stats",
+                    res_after_warm == 0
+                    and max_res_seen == 3
+                    and store.resident_frames <= 3
+                    and store.hits >= 2
+                    and unpickled_res_init == 0
+                    and unpickled_eq
+                    and float(np.max(np.abs(sm_mean - eg_mean))) < 1e-4
+                    and float(np.max(np.abs(sm_std - eg_std))) < 1e-4,
+                    f"warm_res={res_after_warm} max_res={max_res_seen} hits={store.hits} mean_diff={float(np.max(np.abs(sm_mean - eg_mean)))}",
+                )
+
+                # 22c. Quiet-period clear-air training downsampling preserves 100% of active/pre-storm rows
+                p_quiet_r = Path("r_quiet")
+                p_active_r = Path("r_active")
+                r_map_ds = {
+                    (p_quiet_r, "mrms"): {
+                        "site_refl_valid": np.float32(1.0),
+                        "site_refl_max": np.float32(0.0),
+                        "refl": np.zeros((16, 16), dtype=np.float16),
+                    },
+                    (p_active_r, "mrms"): {
+                        "site_refl_valid": np.float32(1.0),
+                        "site_refl_max": np.float32(0.0),
+                        # Site is 0 dBZ, but an approaching 22 dBZ cell sits on the domain edge -> MUST NOT be dropped!
+                        "refl": np.full((16, 16), 22.0, dtype=np.float16),
+                    },
+                }
+                synth_train_s = [
+                    {"id": f"q{i}", "radar_src": "mrms", "radar": {-30: p_quiet_r, 0: p_quiet_r, 30: p_quiet_r, 60: p_quiet_r}}
+                    for i in range(9)
+                ] + [
+                    {"id": f"a{i}", "radar_src": "mrms", "radar": {-30: p_quiet_r, 0: p_active_r, 30: p_quiet_r, 60: p_quiet_r}}
+                    for i in range(4)
+                ]
+                kept_s, ds_meta = tw.downsample_quiet_train_samples(synth_train_s, r_map_ds, stride=3)
+                kept_ids = {s["id"] for s in kept_s}
+                check(
+                    "Wave 2a.4 R10 downsample_quiet_train_samples strides completely quiet rows (9->3) while preserving 100% of domain-active rows",
+                    ds_meta["applied"] is True
+                    and ds_meta["quiet_dropped"] == 6
+                    and ds_meta["active_preserved"] == 4
+                    and len(kept_s) == 7
+                    and {"a0", "a1", "a2", "a3"}.issubset(kept_ids),
+                    str(ds_meta),
+                )
+
+                # 22d. prune_stale_frame_cache deduplicates old-size siblings, prunes aged unreferenced files, enforces GiB budget, and protects active dataset files
+                fc_r10 = r10_dir / "fc_hygiene"
+                (fc_r10 / "goes").mkdir(parents=True, exist_ok=True)
+                (fc_r10 / "radar").mkdir(parents=True, exist_ok=True)
+                ref_now = 1_900_000_000.0
+                sib_old = fc_r10 / "goes" / f"{tw.GOES_CACHE_PREFIX}ev1_scanA_s1000.npy"
+                sib_new = fc_r10 / "goes" / f"{tw.GOES_CACHE_PREFIX}ev1_scanA_s1200.npy"
+                aged_unref = fc_r10 / "goes" / f"{tw.GOES_CACHE_PREFIX}old_unused_s900.npy"
+                aged_prot = fc_r10 / "goes" / f"{tw.GOES_CACHE_PREFIX}active_protected_s900.npy"
+                budget_old = fc_r10 / "radar" / f"{tw.RADAR_CACHE_PREFIX}mrms_ev0_r1_s500.npz"
+                budget_recent = fc_r10 / "radar" / f"{tw.RADAR_CACHE_PREFIX}mrms_ev0_r2_s500.npz"
+                payload_64k = b"x" * 65536
+                for fp, mt in [
+                    (sib_old, ref_now - 200.0),
+                    (sib_new, ref_now - 50.0),
+                    (aged_unref, ref_now - 60 * 86400.0),
+                    (aged_prot, ref_now - 60 * 86400.0),
+                    (budget_old, ref_now - 5 * 86400.0),
+                    (budget_recent, ref_now - 100.0),
+                ]:
+                    fp.write_bytes(payload_64k)
+                    os.utime(fp, (mt, mt))
+                # 4 surviving 64 KiB files = 256 KiB; set budget to 200 KiB so oldest unreferenced (`budget_old`) is evicted!
+                budget_gib = (200 * 1024) / float(1024 ** 3)
+                hyg = tw.prune_stale_frame_cache(
+                    fc_r10,
+                    max_age_days=45.0,
+                    max_cache_gib=budget_gib,
+                    protected_files={aged_prot.name, sib_new.name},
+                    now_ts=ref_now,
+                )
+                check(
+                    "Wave 2a.4 R10 prune_stale_frame_cache evicts old-size siblings, >45d unreferenced files, and over-budget files while preserving protected active files",
+                    hyg["superseded_siblings_removed"] == 1
+                    and hyg["aged_removed"] == 1
+                    and hyg["budget_removed"] == 1
+                    and not sib_old.exists()
+                    and sib_new.exists()
+                    and not aged_unref.exists()
+                    and aged_prot.exists()
+                    and not budget_old.exists()
+                    and budget_recent.exists(),
+                    str(hyg),
+                )
+            finally:
+                tw.FRAME_CACHE = old_fc_r10
+        except ImportError:
+            skip("Wave 2a.4 R10 LazyGoesFrameStore & size-cache tests", "torch not installed")
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
@@ -2689,6 +2984,13 @@ def test_end_to_end_pipeline() -> None:
         ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
         summ = json.loads(summ_path.read_text(encoding="utf-8"))
         check("e2e run promoted", summ.get("promotion", {}).get("promoted") is True, str(summ.get("promotion")))
+        check(
+            "e2e summary records Wave 2a.4 LazyGoesFrameStore and quiet_downsampling telemetry",
+            isinstance(summ.get("goes_frame_store"), dict)
+            and (summ["goes_frame_store"].get("unique_frames") or 0) > 0
+            and isinstance((summ.get("split") or {}).get("quiet_downsampling"), dict),
+            str({"goes_frame_store": summ.get("goes_frame_store"), "split": summ.get("split")}),
+        )
         check("e2e summary includes lag10_benchmark evaluation", "lag10_benchmark" in (summ.get("stage1_lgbm") or {}), str((summ.get("stage1_lgbm") or {}).keys()))
         s1_t30 = ((summ.get("stage1_lgbm") or {}).get("targets") or {}).get("y_refl_30") or {}
         s2_sum = summ.get("stage2_unet") or {}

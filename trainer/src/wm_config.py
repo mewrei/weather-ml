@@ -124,3 +124,14 @@ NLON = int(env("WEATHER_ML_GRID_NLON", str(int(math.floor((LON_MAX - LON_MIN) / 
 
 # NEXRAD Level II site used for radar labels that predate the MRMS archive.
 NEXRAD_SITE = (env("WEATHER_ML_NEXRAD_SITE", "KXXX") or "KXXX").upper()
+
+# ---------------------------------------------------------------- memory & frame-cache scaling (R10)
+# Maximum resized GOES frames held simultaneously in trainer RAM LRU (~1.14 MiB/frame; 512 ~= 585 MiB, 0 = pure SSD).
+GOES_RAM_CACHE_FRAMES = max(0, int(env("WEATHER_ML_GOES_RAM_CACHE_FRAMES", "512")))
+# Age- and disk-budget pruning for unreferenced files under <ROOT>/cache/frames/ (<= 0 disables that limit).
+FRAME_CACHE_MAX_AGE_DAYS = float(env("WEATHER_ML_FRAME_CACHE_MAX_AGE_DAYS", "45"))
+FRAME_CACHE_MAX_GIB = float(env("WEATHER_ML_FRAME_CACHE_MAX_GIB", "40"))
+# Quiet-period training downsampling once total training samples exceed threshold (val/benchmark untouched).
+QUIET_TRAIN_STRIDE = max(1, int(env("WEATHER_ML_QUIET_TRAIN_STRIDE", "3")))
+QUIET_DOWNSAMPLE_AFTER_SAMPLES = max(0, int(env("WEATHER_ML_QUIET_DOWNSAMPLE_AFTER_SAMPLES", "8000")))
+

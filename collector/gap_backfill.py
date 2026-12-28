@@ -34,7 +34,7 @@ def fill_goes(start, end):
     keys = []
     t = start.replace(minute=0)
     while t <= end:
-        _, ks = c.list_hour(19, t, refresh=True)
+        _, ks = c.list_hour(c.select_goes_satellite(t), t, refresh=True)
         if ks:
             keys += ks
         t += timedelta(hours=1)
