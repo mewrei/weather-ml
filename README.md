@@ -333,10 +333,10 @@ fill them in:
   catalog for `backfill` and `mrms-backfill` (bind-mounted read-only into the
   backfill containers).
 - `trainer/.env.example` -> `trainer/.env` (or `.env` at the repo root):
-  working directory, data root and fallback, site coordinates and box size,
-  domain bounds, optional grid overrides, optional fixed benchmark group list,
-  NEXRAD site, Python path, LM Studio fallback model, and optional HTTP/MQTT
-  alert & heartbeat settings.
+  working directory, optional log directory override (`WEATHER_ML_LOGS`), data
+  root and fallback, site coordinates and box size, domain bounds, optional grid
+  overrides, optional fixed benchmark group list, NEXRAD site, Python path,
+  LM Studio fallback model, and optional HTTP/MQTT alert & heartbeat settings.
 
 `.env` files and `collector/events.json` are git-ignored. Never commit
 credentials, coordinates, local storm catalogs, internal addresses or hostnames.

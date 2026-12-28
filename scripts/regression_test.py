@@ -359,12 +359,17 @@ def test_collector() -> None:
                     col.live_goes(now_goes)
                 except RuntimeError:
                     older_bad_raised = True
-            # Now make the NEWEST scan fail -> live_goes MUST raise RuntimeError because newest scan is missing
+            # Now make the NEWEST scan fail -> live_goes MUST raise RuntimeError on EVERY cycle,
+            # including after GOES_KEY_MAX_RETRIES quarantines that newest key while it remains missing on disk.
+            newest_bad_cycles = col.GOES_KEY_MAX_RETRIES + 2
+            newest_bad_raise_count = 0
             col.list_hour = lambda sat, ts, refresh=False: ("noaa-goes19", [bad_key, good_key, newest_bad_key] if ts.hour == 12 else [])
-            try:
-                col.live_goes(dt.datetime(2026, 6, 1, 12, 35, tzinfo=dt.timezone.utc))
-            except RuntimeError:
-                newest_bad_raised = True
+            for _ in range(newest_bad_cycles):
+                try:
+                    col.live_goes(dt.datetime(2026, 6, 1, 12, 35, tzinfo=dt.timezone.utc))
+                except RuntimeError:
+                    newest_bad_raise_count += 1
+            newest_bad_raised = newest_bad_raise_count == newest_bad_cycles
         finally:
             col.DATA, col.list_hour, col.crop_and_save = old_data, old_list_hour, old_crop
             col._goes_bad_keys.clear()
@@ -372,9 +377,9 @@ def test_collector() -> None:
 
         check("collector live_goes processes newest scan before older bad key", call_order[0] == good_key, str(call_order[:2]))
         check(
-            "collector live_goes ignores older bad lookback keys when newest is present and raises when newest fails",
+            "collector live_goes ignores older bad lookback keys when newest is present and keeps raising when newest is failing or quarantined",
             bad_attempts == col.GOES_KEY_MAX_RETRIES and not older_bad_raised and newest_bad_raised,
-            f"attempts={bad_attempts} older_raised={older_bad_raised} newest_raised={newest_bad_raised}",
+            f"attempts={bad_attempts} older_raised={older_bad_raised} newest_raises={newest_bad_raise_count}/{newest_bad_cycles}",
         )
 
         # 2b. live_mrms ignores older lookback slot errors when newest slot is complete, but raises if newest fails
@@ -1224,11 +1229,13 @@ def test_trainer() -> None:
             )
             pb_nx = tw.stage2_persistence_baselines(s_nx, lambda s, lead: r_nx_dict.get((s["radar"].get(lead), s["radar_src"])))
             expected_paired_px = tw.OUT_H * (tw.OUT_W // 2)
+            expected_unpaired_px = tw.OUT_H * (tw.OUT_W - tw.OUT_W // 2)
             check(
-                "stage2 nexrad_gridded overall and wet_only pixel counts match persistence when t0 has NaN range mask",
+                "stage2 nexrad_gridded overall and wet_only pixel counts match persistence and separate all_target vs unpaired pixels",
                 ev_nx["refl_p30"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["n_pixels"] == expected_paired_px
                 and ev_nx["refl_p30"]["wet_only"]["n_pixels"] == pb_nx["persistence_baseline_refl_p30"]["wet_only"]["n_pixels"] == expected_paired_px
-                and ev_nx["refl_p30"].get("unpaired_n_pixels") == tw.OUT_H * tw.OUT_W,
+                and ev_nx["refl_p30"].get("all_target_n_pixels") == tw.OUT_H * tw.OUT_W
+                and ev_nx["refl_p30"].get("unpaired_n_pixels") == expected_unpaired_px,
                 f"model={ev_nx['refl_p30']} persist={pb_nx['persistence_baseline_refl_p30']}",
             )
 
@@ -1660,6 +1667,18 @@ def test_trainer() -> None:
                 f"rc={pr_live.returncode} out={pr_live.stdout!r} err={pr_live.stderr!r}",
             )
 
+            ps_lock.write_text(f"{os.getpid()}\nstarted_unix={int(time.time() - 86400)}\n", encoding="ascii")
+            pr_reused = subprocess.run(probe_cmd, env=ps_env, capture_output=True, text=True, timeout=30)
+            reused_state = json.loads(pr_reused.stdout.strip().splitlines()[-1]) if pr_reused.returncode == 0 and pr_reused.stdout.strip() else {}
+            check(
+                "PowerShell Get-WeatherMlLockState detects same-name PID reuse when process postdates started_unix",
+                pr_reused.returncode == 0
+                and reused_state.get("Active") is False
+                and reused_state.get("Orphaned") is True
+                and str(reused_state.get("Reason") or "").startswith("pid_reused_newer_process:"),
+                f"rc={pr_reused.returncode} out={pr_reused.stdout!r} err={pr_reused.stderr!r}",
+            )
+
             # 17b. watchdog_training_lock.ps1 reloads LM Studio from lmstudio_restore.json and deletes orphaned lock
             ps_lock.write_text("2147483640\n", encoding="ascii")
             ps_restore = ps_root / "cache" / "lmstudio_restore.json"
@@ -1821,6 +1840,220 @@ def test_trainer() -> None:
             and abs(agg_adv["advection_mae_skill_vs_persistence"] - (1.0 - 5.0 / 9.0)) < 1e-6,
             str(agg_adv),
         )
+
+        # 19. PR #5 & PR #6 review follow-ups
+        # 19a. Slot-tagged (t0_utc) persistent error anomalies respect 6 h cooldown while new anomaly kinds alert immediately
+        slot_dedup_alerts: list[dict] = []
+        orig_sa_19 = wm_notify.send_alert
+        orig_anoms_19 = list(inf._RUN_ANOMALIES)
+        old_root_19 = os.environ.get("WEATHER_ML_ROOT")
+        old_logs_19 = os.environ.get("WEATHER_ML_LOGS")
+        try:
+            custom_logs_dir = tdir / "custom_logs_override"
+            os.environ["WEATHER_ML_ROOT"] = str(tdir / "slot_dedup_root")
+            os.environ["WEATHER_ML_LOGS"] = str(custom_logs_dir)
+            check(
+                "notify _logs_dir honors WEATHER_ML_LOGS override",
+                wm_notify._logs_dir() == custom_logs_dir,
+                str(wm_notify._logs_dir()),
+            )
+            wm_notify.send_alert = lambda *a, **kw: (slot_dedup_alerts.append({"a": a, "kw": kw}) or {"http": True})
+            bt19 = dt.datetime(2026, 6, 4, 12, 0, tzinfo=dt.timezone.utc)
+
+            inf._RUN_ANOMALIES[:] = [{"kind": "feature_schema_mismatch", "severity": "error", "t0_utc": "2026-06-04T12:00:00Z"}]
+            a1 = inf._record_inference_heartbeat_and_maybe_alert("degraded", ["stage1_prediction_missing"], {}, now=bt19)
+
+            # Next hour: new t0_utc, same persistent feature_schema_mismatch -> must suppress within 6 h cooldown
+            inf._RUN_ANOMALIES[:] = [{"kind": "feature_schema_mismatch", "severity": "error", "t0_utc": "2026-06-04T13:00:00Z"}]
+            a2 = inf._record_inference_heartbeat_and_maybe_alert(
+                "degraded", ["stage1_prediction_missing"], {}, now=bt19 + dt.timedelta(hours=1)
+            )
+
+            # Hour +2: distinct new error anomaly kind appears -> must alert immediately despite cooldown
+            inf._RUN_ANOMALIES[:] = [{"kind": "model_error", "severity": "error", "t0_utc": "2026-06-04T14:00:00Z"}]
+            a3 = inf._record_inference_heartbeat_and_maybe_alert(
+                "degraded", ["stage1_prediction_missing"], {}, now=bt19 + dt.timedelta(hours=2)
+            )
+
+            # Hour +3: same model_error with newer t0_utc -> suppressed
+            inf._RUN_ANOMALIES[:] = [{"kind": "model_error", "severity": "error", "t0_utc": "2026-06-04T15:00:00Z"}]
+            a4 = inf._record_inference_heartbeat_and_maybe_alert(
+                "degraded", ["stage1_prediction_missing"], {}, now=bt19 + dt.timedelta(hours=3)
+            )
+
+            # Hour +9 (>6 h since last alert at +2 h): reminder alert fires
+            inf._RUN_ANOMALIES[:] = [{"kind": "model_error", "severity": "error", "t0_utc": "2026-06-04T21:00:00Z"}]
+            a5 = inf._record_inference_heartbeat_and_maybe_alert(
+                "degraded", ["stage1_prediction_missing"], {}, now=bt19 + dt.timedelta(hours=9)
+            )
+            check(
+                "infer_live deduplicates slot-tagged (t0_utc) persistent error anomalies and alerts on new anomaly kinds",
+                (a1, a2, a3, a4, a5) == (True, False, True, False, True)
+                and len(slot_dedup_alerts) == 3
+                and (custom_logs_dir / "heartbeat_inference.json").is_file(),
+                f"flags={(a1, a2, a3, a4, a5)} alerts={len(slot_dedup_alerts)}",
+            )
+        finally:
+            wm_notify.send_alert = orig_sa_19
+            inf._RUN_ANOMALIES[:] = orig_anoms_19
+            if old_root_19 is None:
+                os.environ.pop("WEATHER_ML_ROOT", None)
+            else:
+                os.environ["WEATHER_ML_ROOT"] = old_root_19
+            if old_logs_19 is None:
+                os.environ.pop("WEATHER_ML_LOGS", None)
+            else:
+                os.environ["WEATHER_ML_LOGS"] = old_logs_19
+
+        load_ps1_txt = (TRAINER_SRC / "load_env.ps1").read_text(encoding="utf-8")
+        watchdog_ps1_txt = (TRAINER_SRC / "watchdog_training_lock.ps1").read_text(encoding="utf-8")
+        check(
+            "PowerShell wrappers honor WEATHER_ML_LOGS via Get-WeatherMlLogDir",
+            "Get-WeatherMlLogDir" in load_ps1_txt
+            and "Get-WeatherMlLogDir" in daily_ps1
+            and "Get-WeatherMlLogDir" in hourly_ps1
+            and "Get-WeatherMlLogDir" in watchdog_ps1_txt,
+        )
+
+        # 19b. Partial legacy_pre_promotion_backup without _backup_complete.json is retried and completed cleanly
+        ckpt_part = tdir / "ckpts_partial_backup_retry"
+        (ckpt_part / "stage1_lgbm").mkdir(parents=True)
+        (ckpt_part / "stage2_unet").mkdir(parents=True)
+        (ckpt_part / "stage1_lgbm" / "y_refl_30.txt").write_text("full-legacy-s1", encoding="utf-8")
+        (ckpt_part / "stage2_unet" / "best.pt").write_bytes(b"full-legacy-s2")
+        # Simulate crashed incomplete prior backup folder lacking _backup_complete.json and missing stage2_unet/best.pt
+        inc_bdir = ckpt_part / "legacy_pre_promotion_backup"
+        (inc_bdir / "stage1_lgbm").mkdir(parents=True)
+        (inc_bdir / "stage1_lgbm" / "partial_only.txt").write_text("half-written", encoding="utf-8")
+        retry_run_d = ckpt_part / "runs" / "20260604_050000"
+        (retry_run_d / "stage1_lgbm").mkdir(parents=True)
+        (retry_run_d / "stage2_unet").mkdir(parents=True)
+        (retry_run_d / "stage1_lgbm" / "y_refl_30.txt").write_text("new-s1", encoding="utf-8")
+        (retry_run_d / "stage2_unet" / "best.pt").write_bytes(b"new-s2")
+        tw.promote_staged_run(
+            "20260604_050000",
+            retry_run_d,
+            None,
+            split_info={"train_groups": ["g1"], "val_groups": ["g2"], "benchmark_groups": ["g3"]},
+            summary_obj={"run_id": "20260604_050000", "is_active_production": True},
+            ckpt_root=ckpt_part,
+        )
+        cur_part_doc = json.loads((ckpt_part / "current.json").read_text(encoding="utf-8"))
+        check(
+            "promote_staged_run retries incomplete partial legacy_pre_promotion_backup and writes _backup_complete.json",
+            (inc_bdir / "_backup_complete.json").is_file()
+            and (inc_bdir / "stage2_unet" / "best.pt").read_bytes() == b"full-legacy-s2"
+            and cur_part_doc.get("legacy_backup_dir") == "legacy_pre_promotion_backup",
+            str(cur_part_doc),
+        )
+
+        # 19c. Same-name PID reuse detection via started_unix timestamp in train.lock
+        old_lock_19 = inf.LOCK
+        try:
+            reuse_lock = tdir / "pid_reuse_train.lock"
+            inf.LOCK = reuse_lock
+            try:
+                import psutil as _ps19
+                my_ctime = int(_ps19.Process(os.getpid()).create_time())
+                # Lock acquired 1 hour BEFORE current process started -> must be flagged as PID reuse!
+                reuse_lock.write_text(f"{os.getpid()}\nstarted_unix={my_ctime - 3600}\n", encoding="ascii")
+                ru_active, ru_msg = inf.training_running()
+                check(
+                    "infer_live training_running detects same-name PID reuse when process postdates started_unix",
+                    ru_active is False and "pid_reused_newer_process" in ru_msg,
+                    ru_msg,
+                )
+            except ImportError:
+                skip("infer_live PID-reuse started_unix check", "psutil not installed")
+        finally:
+            inf.LOCK = old_lock_19
+
+        # 19d. Advection diagnostic speed cap (<= 135.0 km/h) & non-smearing domain-boundary exit/inflow
+        # Create two frames with a multi-tile echo jump right at the 135 km/h cap + asymmetric shear
+        fast_f0 = _gauss_cell(gh * 0.45, gw * 0.35, amp=55.0, sigma=14.0) + 0.8 * _gauss_cell(gh * 0.65, gw * 0.40, amp=50.0, sigma=12.0)
+        # Over dt=10 min at 2.5 km/px, 9 px = 22.5 km -> 135 km/h; add gradient asymmetry to exercise hybrid_trec cap
+        fast_f1 = _gauss_cell(gh * 0.45 - 5.5, gw * 0.35 + 7.5, amp=55.0, sigma=14.0) + 0.8 * _gauss_cell(gh * 0.65 - 6.0, gw * 0.40 + 8.0, amp=50.0, sigma=12.0)
+        mot_fast = wm_adv.estimate_radar_motion(fast_f0, fast_f1, 10.0, km_per_px_y=2.5, km_per_px_x=2.5, max_speed_kmh=135.0)
+        max_pt_spd = float(mot_fast["speed_kmh"])
+        if isinstance(mot_fast["vy"], np.ndarray):
+            pt_kmh = np.sqrt((mot_fast["vy"] * 2.5 * 60.0) ** 2 + (mot_fast["vx"] * 2.5 * 60.0) ** 2)
+            max_pt_spd = max(max_pt_spd, float(np.max(pt_kmh)))
+        check(
+            "advection estimate_radar_motion caps diagnostic speed_kmh and flow field at max_speed_kmh (135 km/h)",
+            float(mot_fast["speed_kmh"]) <= 135.0 + 1e-3 and max_pt_spd <= 135.05 and float(mot_fast["speed_kmh"]) > 90.0,
+            f"speed_kmh={mot_fast['speed_kmh']} max_pt_spd={max_pt_spd:.3f} method={mot_fast['method']}",
+        )
+
+        # Upwind non-smearing & downwind exit test
+        upwind_cell = _gauss_cell(gh * 0.5, 2.0, amp=50.0, sigma=3.0)
+        adv_inflow = wm_adv.advect_grid(upwind_cell, 0.0, 1.0, 25.0, clip_min=0.0, clip_max=85.0)
+        downwind_cell = _gauss_cell(gh * 0.5, float(gw - 6), amp=50.0, sigma=3.0)
+        adv_exit = wm_adv.advect_grid(downwind_cell, 0.0, 1.0, 25.0, clip_min=0.0, clip_max=85.0)
+        orig_exit_mass = float(np.sum(downwind_cell))
+        rem_exit_mass = float(np.sum(adv_exit))
+        check(
+            "advection advect_grid eliminates upwind boundary smearing and lets exiting storms leave domain cleanly",
+            float(np.max(adv_inflow[:, :12])) < 0.5
+            and rem_exit_mass < 0.02 * orig_exit_mass
+            and bool(np.isfinite(adv_exit).all()),
+            f"upwind_edge_max={float(np.max(adv_inflow[:, :12])):.3f} exit_mass_ratio={rem_exit_mass / max(orig_exit_mass, 1e-6):.4f}",
+        )
+
+        # 19e. Live forecast_slot isolates unexpected advection exceptions without aborting Stage 1/2 forecasts
+        orig_adv_fn = wm_adv.forecast_advection_from_radar
+        orig_inf_anoms_e = list(inf._RUN_ANOMALIES)
+        orig_inf_exist_e = None if inf._EXISTING_ANOMALIES is None else set(inf._EXISTING_ANOMALIES)
+        old_inf_anoms_path = inf.ANOMALIES
+        old_inf_preds_path = inf.PREDS
+        try:
+            inf.ANOMALIES = tdir / "adv_err_anomalies.jsonl"
+            inf.PREDS = tdir / "adv_err_preds"
+            inf._RUN_ANOMALIES.clear()
+            inf._EXISTING_ANOMALIES = None
+            t0_adv_err = dt.datetime(2026, 6, 5, 12, 0)
+            g_dir_err = tdir / "adv_err_live" / "goes"
+            m_dir_err = tdir / "adv_err_live" / "mrms"
+            goes_map_err: dict[dt.datetime, Path] = {}
+            mrms_map_err: dict[dt.datetime, Path] = {}
+            for off_m in (-30, -20, -10, 0):
+                sl_t = t0_adv_err + dt.timedelta(minutes=off_m)
+                _write_synth_slot(g_dir_err, m_dir_err, sl_t, tw.NLAT, tw.NLON, 25.0, 2.0)
+                doy_sl = sl_t.timetuple().tm_yday
+                goes_map_err[sl_t] = g_dir_err / f"OR_ABI-L2-MCMIPC-M6_G19_s{sl_t.year:04d}{doy_sl:03d}{sl_t.hour:02d}{sl_t.minute:02d}150.npz"
+                mrms_map_err[sl_t] = m_dir_err / f"{sl_t:%Y%m%d_%H%M}.npz"
+
+            class _DummyModels:
+                s1_bundle = None
+                s1 = {}
+                feat_cols: list[str] = []
+                s2 = None
+                g_mean = np.full(7, 270.0, np.float32)
+                g_std = np.full(7, 15.0, np.float32)
+                refl_scale = tw.REFL_SCALE
+                prate_scale = tw.PRATE_SCALE
+                meta = {"model_version": "dummy@test"}
+
+            def _boom_advection(*_a, **_kw):
+                raise RuntimeError("synthetic optical flow explosion")
+
+            wm_adv.forecast_advection_from_radar = _boom_advection
+            fc_err_rec = inf.forecast_slot(t0_adv_err, goes_map_err, mrms_map_err, None, None, _DummyModels(), "realtime")
+            adv_err_kinds = [a.get("kind") for a in inf._RUN_ANOMALIES]
+            check(
+                "infer_live forecast_slot catches unexpected advection failure, sets advection_as_issued.available=False, and marks run degraded",
+                fc_err_rec is not None
+                and (fc_err_rec.get("advection_as_issued") or {}).get("available") is False
+                and "synthetic optical flow explosion" in str((fc_err_rec.get("advection_as_issued") or {}).get("error"))
+                and "advection_baseline_error" in adv_err_kinds
+                and "advection_baseline_error" in inf.DEGRADED_ANOMALY_KINDS,
+                str(fc_err_rec.get("advection_as_issued") if fc_err_rec else None),
+            )
+        finally:
+            wm_adv.forecast_advection_from_radar = orig_adv_fn
+            inf._RUN_ANOMALIES[:] = orig_inf_anoms_e
+            inf._EXISTING_ANOMALIES = orig_inf_exist_e
+            inf.ANOMALIES = old_inf_anoms_path
+            inf.PREDS = old_inf_preds_path
 
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:

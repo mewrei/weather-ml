@@ -372,6 +372,7 @@ def live_goes(now):
         else None
     )
     saved = already = failed = quarantined = 0
+    latest_quarantined = False
     last_err = None
     for k in reversed(keys[-18:]):
         t = scan_start(k) or now
@@ -381,6 +382,8 @@ def live_goes(now):
             continue
         if _goes_bad_keys.get(k, 0) >= GOES_KEY_MAX_RETRIES:
             quarantined += 1
+            if k == latest_key:
+                latest_quarantined = True
             continue
         try:
             shape = crop_and_save(k, out)
@@ -401,14 +404,16 @@ def live_goes(now):
         "already": already,
         "failed_keys": failed,
         "quarantined_keys": quarantined,
+        "latest_quarantined": latest_quarantined,
         "last_key_error": last_err,
     }
     if not keys:
         log("  GOES: no scans listed for the last 3 hours")
-    elif failed > 0 and (latest_out is None or not nonempty(latest_out)):
-        raise RuntimeError(f"GOES failed with newest scan missing ({last_err})")
+    elif (failed > 0 or latest_quarantined) and (latest_out is None or not nonempty(latest_out)):
+        why = last_err or f"newest scan {Path(latest_key).name if latest_key else 'unknown'} quarantined after >={GOES_KEY_MAX_RETRIES} failures"
+        raise RuntimeError(f"GOES failed with newest scan missing ({why})")
     elif saved == 0:
-        suffix = f" (older lookback errors={failed})" if failed else ""
+        suffix = f" (older lookback errors={failed}, quarantined={quarantined})" if (failed or quarantined) else ""
         log(f"  GOES: latest {Path(keys[-1]).stem} already saved{suffix}")
     return saved
 

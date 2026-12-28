@@ -31,6 +31,12 @@ function Get-WeatherMlRoot {
     return (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 }
 
+function Get-WeatherMlLogDir([string]$Root = '') {
+    if ($env:WEATHER_ML_LOGS) { return $env:WEATHER_ML_LOGS }
+    if (-not $Root) { $Root = Get-WeatherMlRoot }
+    return (Join-Path $Root 'logs')
+}
+
 function Get-WeatherMlPython([string]$Root = '') {
     if ($env:WEATHER_ML_PYTHON) { return $env:WEATHER_ML_PYTHON }
     if (-not $Root) { $Root = Get-WeatherMlRoot }
@@ -115,8 +121,17 @@ function Get-WeatherMlLockState([string]$LockFile, [double]$MaxHours = 4.0) {
     }
     $item = Get-Item -LiteralPath $LockFile -ErrorAction SilentlyContinue
     $age = if ($item) { (Get-Date) - $item.LastWriteTime } else { [TimeSpan]::Zero }
-    $rawPid = (Get-Content -LiteralPath $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($null -ne $rawPid) { $rawPid = "$rawPid".Trim() }
+    $lines = @(Get-Content -LiteralPath $LockFile -ErrorAction SilentlyContinue)
+    $rawPid = if ($lines.Count -gt 0 -and $null -ne $lines[0]) { "$($lines[0])".Trim() } else { '' }
+    $lockRefUtc = $null
+    foreach ($ln in $lines) {
+        if ("$ln".Trim() -match '^started_unix=(\d+)$') {
+            try {
+                $lockRefUtc = [DateTimeOffset]::FromUnixTimeSeconds([int64]$Matches[1]).UtcDateTime
+            } catch {}
+            break
+        }
+    }
     $ownerPid = $null
     $alive = $false
     $pidParsed = $false
@@ -129,7 +144,13 @@ function Get-WeatherMlLockState([string]$LockFile, [double]$MaxHours = 4.0) {
         if ($proc) {
             $procName = "$($proc.ProcessName)"
             if ($procName -match '^(powershell|pwsh|python)') {
-                $alive = $true
+                $procStartUtc = try { $proc.StartTime.ToUniversalTime() } catch { $null }
+                if ($null -ne $procStartUtc -and $null -ne $lockRefUtc -and ($procStartUtc -gt $lockRefUtc.AddSeconds(60))) {
+                    $alive = $false
+                    $reason = "pid_reused_newer_process:$procName"
+                } else {
+                    $alive = $true
+                }
             } else {
                 $reason = "pid_reused:$procName"
             }

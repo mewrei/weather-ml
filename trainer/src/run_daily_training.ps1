@@ -20,7 +20,7 @@ Import-WeatherMlEnv | Out-Null
 $Root          = Get-WeatherMlRoot
 $Python        = Get-WeatherMlPython -Root $Root
 $Src           = $PSScriptRoot
-$LogDir        = Join-Path $Root 'logs'
+$LogDir        = Get-WeatherMlLogDir -Root $Root
 $CacheDir      = Join-Path $Root 'cache'
 $LockFile      = Join-Path $CacheDir 'train.lock'
 $RestoreFile   = Join-Path $CacheDir 'lmstudio_restore.json'
@@ -83,7 +83,8 @@ try {
     }
 
     if ($canProceed) {
-        Set-Content -Path $LockFile -Value $PID -Encoding ascii
+        $lockStartedUnix = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        Set-Content -Path $LockFile -Value @("$PID", "started_unix=$lockStartedUnix") -Encoding ascii
         $haveLock = $true
 
         # ---- dataset share (WEATHER_ML_DATA_ROOT, then WEATHER_ML_DATA_ROOT_FALLBACK)
