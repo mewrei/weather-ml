@@ -141,20 +141,24 @@ CSV and JSON Lines).
   training), and a persisted `benchmark` (`checkpoints/benchmark_groups.json`,
   or `WEATHER_ML_BENCHMARK_GROUPS`) holding out storm and quiet data that never
   participates in training or model selection so day-to-day runs stay directly
-  comparable. Falls back to a chronological split with 1-hour gaps on tiny
-  datasets.
+  comparable. Once written, `benchmark_groups.json` remains pinned unless
+  `--reseed-benchmark` is explicitly passed. Falls back to a chronological
+  split with 1-hour gaps on tiny datasets.
 - **Stage 1: LightGBM.** Residual-over-persistence regressors (`y - persist_t0`,
-  reconstructed and clipped to physical `>= 0` bounds at predict time) for
-  site-box maximum reflectivity and precipitation rate at +30/+60 min, paired
-  with satellite/surface-only direct fallback regressors (when `t0` radar is
-  unavailable) and binary exceedance classifiers for `P(>= 20 dBZ)` and
-  `P(>= 35 dBZ)` at +30/+60 min. Features: GOES band statistics over the
-  site box and boxes to the west, southwest, south and northwest; split-window /
-  water-vapour band differences; 30-minute cloud-top trends; ASOS surface values
-  and trends; local station readings and trends; hour and day-of-year encodings;
-  and `t0` radar persistence / 30-minute trend. Reports overall and wet-only
-  (`>= 20 dBZ`) MAE, RMSE, CSI at 20 and 35 dBZ, Brier scores, and the
-  persistence and training-mean baselines on both `val` and `benchmark`.
+  reconstructed and clipped to physical `[0, 85]` dBZ / `>= 0` bounds at predict
+  time) for site-box maximum reflectivity and precipitation rate at +30/+60 min,
+  paired with satellite/surface-only direct fallback regressors (when `t0` radar
+  is unavailable) and calibrated binary exceedance classifiers for `P(>= 20 dBZ)`
+  and `P(>= 35 dBZ)` at +30/+60 min (unweighted binary log-loss with event/day
+  grouped out-of-fold Platt scaling stored as plain JSON floats in
+  `schema_meta.json`, and decision thresholds selected out-of-fold). Features:
+  GOES band statistics over the site box and boxes to the west, southwest, south
+  and northwest; split-window / water-vapour band differences; 30-minute
+  cloud-top trends; ASOS surface values and trends; local station readings and
+  trends; hour and day-of-year encodings; and `t0` radar persistence / 30-minute
+  trend. Reports overall and wet-only (`>= 20 dBZ`) MAE, RMSE, CSI at 20 and
+  35 dBZ, Brier scores (with climatology and persistence Brier baselines), and
+  the persistence and training-mean baselines on both `val` and `benchmark`.
 - **Stage 2: PyTorch U-Net.** Input is the 4 GOES frames x 7 bands (28
   channels), resized to 232x368 and normalised with training-set statistics.
   A 4-level U-Net (base width 32, GroupNorm, SiLU) outputs three maps:
@@ -163,19 +167,28 @@ CSV and JSON Lines).
   masked L1 on log-scaled precipitation. AdamW, cosine schedule, seeded RNGs,
   bf16 autocast on CUDA, 12 epochs by default, batch size 8. The checkpoint with
   the best validation +30 min reflectivity RMSE is kept as `best.pt`. Reports
-  overall and wet-only metrics plus persistence baselines on `val` and
-  `benchmark`, and writes a validation sample figure.
-- **Staged outputs & promotion gate.** Every run writes exclusively to
-  `checkpoints/runs/<run_id>/`. A candidate run is promoted atomically via
-  `checkpoints/current.json` (and mirrored into legacy `checkpoints/stage1_lgbm/`
-  and `checkpoints/stage2_unet/`) only if it is not a smoke test, outputs are
-  finite, and benchmark/validation error does not regress against the incumbent
-  production model evaluated on the exact same split (`--force-promote` overrides
-  for intentional migrations; `--no-promote` stages without promoting). Run
-  pruning always preserves the active and previous rollback checkpoints.
+  overall and wet-only metrics (using the shared `actual >= 20` or `t0 >= 20`
+  wet mask across both model and persistence) on `val` and `benchmark`, and
+  writes a validation sample figure.
+- **Staged outputs, promotion gate & cache hygiene.** Every run writes
+  exclusively to `checkpoints/runs/<run_id>/` (`summary.json` is written before
+  any pointer flip). A candidate run atomically updates
+  `checkpoints/current.json` and `checkpoints/active_summary.json` *first*—then
+  best-effort mirrors into legacy `checkpoints/stage1_lgbm/` and
+  `checkpoints/stage2_unet/`—only when outputs are finite and out-of-sample
+  benchmark/validation error does not regress against the incumbent (`--force-promote`
+  overrides for intentional schema migrations; `--no-promote` stages without
+  promoting). If the incumbent is an unsplit legacy checkpoint without
+  `current.json` split provenance (or trained on current benchmark groups), the
+  gate automatically bootstraps against the out-of-sample persistence baseline
+  rather than comparing against leaked in-sample scores. Rejected runs still
+  update `checkpoints/latest_summary.json` (`is_active_production: false`) for
+  daily job observability without overwriting `active_summary.json`. Non-smoke
+  runs also prune superseded frame-cache prefixes and old staged run dirs (while
+  always preserving active and rollback checkpoints).
 - `--smoke-test` runs a small subset with fewer trees and 2 epochs, writing
-  `checkpoints/latest_smoke_summary.json` without touching `current.json` or
-  `latest_summary.json`.
+  `checkpoints/latest_smoke_summary.json` without touching `current.json`,
+  `active_summary.json`, or `latest_summary.json`.
 
 ### 3. NEXRAD gridding (`trainer/src/grid_nexrad.py`)
 
@@ -187,21 +200,24 @@ bins the column-maximum reflectivity onto the MRMS 0.01-degree grid (within
 
 Runs on CPU (`CUDA_VISIBLE_DEVICES=""` before torch is imported) so it never
 competes with a local LLM on the GPU. Resolves the active promoted models from
-`checkpoints/current.json` (falling back to legacy checkpoint paths). Each run:
+`checkpoints/current.json` and `checkpoints/active_summary.json` (falling back
+to legacy checkpoint paths). Each run:
 
 1. **Forecast** the latest live GOES sequence with both stages, once per unique
    t0 slot (using a 10-minute MRMS lag fallback when `t0` radar is slightly
-   behind GOES, or the direct Stage 1 fallback if radar is absent). Records go
-   to `logs/inference_forecasts.jsonl`; Stage 2 grids are cached in
+   behind GOES, anchoring the 30-minute radar trend baseline to `r0_slot - 30m`
+   or rate-normalizing so lagged fallbacks never skew trends, or using the
+   direct Stage 1 fallback if radar is absent). Records go to
+   `logs/inference_forecasts.jsonl`; Stage 2 grids are cached in
    `cache/live_preds/` (kept 48 h).
 2. **Schema guard** separates true schema bugs (`stage1_absent_columns`) from
    normal empty sensor readings (`stage1_nan_columns`); if any expected Stage 1
    column is absent, inference logs a `feature_schema_mismatch` error anomaly
    and skips Stage 1 rather than emitting corrupt predictions.
 3. **Score** every forecast whose t+30 / t+60 MRMS frame now exists: model vs
-   actual vs persistence (plus Stage 1 exceedance Brier scores), for Stage 1 at
-   the site, Stage 2 at the site and Stage 2 over the full grid. Appended to
-   `logs/inference_scores.jsonl`.
+   actual vs persistence (plus Stage 1 exceedance Brier scores against
+   persistence Brier), for Stage 1 at the site, Stage 2 at the site and Stage 2
+   over the full grid. Appended to `logs/inference_scores.jsonl`.
 4. **Anomalies** to `logs/inference_anomalies.jsonl` (deduplicated per slot, or
    bucketed hourly for run-level errors): stale GOES or MRMS, missing GOES
    sequence, feature-schema mismatch, model errors, non-finite or out-of-range
@@ -209,7 +225,7 @@ competes with a local LLM on the GPU. Resolves the active promoted models from
    storms.
 5. **Rollup** to `logs/inference_latest_rollup.json` with 24-hour and all-time
    overall and wet-only (`>= 20 dBZ`) aggregates, including MAE skill vs
-   persistence.
+   persistence and Stage 1 exceedance probability Brier scores.
 
 Feature row construction, Stage 1 bundle prediction and the U-Net architecture
 are imported from `train_weather.py`, so inference cannot drift from training.

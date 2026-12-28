@@ -3,9 +3,14 @@
   Unloads LM Studio models (via lms CLI, GUI stays open), grids NEXRAD Level II, trains Stage 1 + Stage 2,
   then reloads whatever LM Studio had loaded (fallback: $env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL) in a finally block.
   Paths and the data share come from .env (see .env.example).
-  Usage: powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\trainer\src\run_daily_training.ps1 [-SmokeTest]
+  Usage: powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\trainer\src\run_daily_training.ps1 [-SmokeTest] [-ForcePromote] [-NoPromote] [-ReseedBenchmark]
 #>
-param([switch]$SmokeTest)
+param(
+    [switch]$SmokeTest,
+    [switch]$ForcePromote,
+    [switch]$NoPromote,
+    [switch]$ReseedBenchmark
+)
 
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'load_env.ps1')
@@ -54,7 +59,7 @@ $haveLock = $false
 $modelsToRestore = @()
 
 try {
-    Log "=== WeatherML daily training start (SmokeTest=$SmokeTest) ==="
+    Log "=== WeatherML daily training start (SmokeTest=$SmokeTest ForcePromote=$ForcePromote NoPromote=$NoPromote ReseedBenchmark=$ReseedBenchmark) ==="
 
     # ---- lockfile (stale if older than 4 h or owner process gone)
     if (Test-Path $LockFile) {
@@ -125,6 +130,9 @@ try {
 
     $trainArgs = @()
     if ($SmokeTest) { $trainArgs += '--smoke-test' }
+    if ($ForcePromote) { $trainArgs += '--force-promote' }
+    if ($NoPromote) { $trainArgs += '--no-promote' }
+    if ($ReseedBenchmark) { $trainArgs += '--reseed-benchmark' }
     Log "Running train_weather.py $trainArgs"
     & $Python -W ignore (Join-Path $Src 'train_weather.py') @trainArgs 2>&1 | ForEach-Object { "$_" }
     $trainRc = $LASTEXITCODE
@@ -132,7 +140,9 @@ try {
     if ($trainRc -ne 0) { $exitCode = $trainRc }
     LogGpu "after training"
     $summary = Join-Path $Root 'checkpoints\latest_summary.json'
+    $activeSummary = Join-Path $Root 'checkpoints\active_summary.json'
     if (Test-Path $summary) { Log "latest_summary.json updated $((Get-Item $summary).LastWriteTime)" } else { Log "WARNING: latest_summary.json missing" }
+    if (Test-Path $activeSummary) { Log "active_summary.json mtime $((Get-Item $activeSummary).LastWriteTime)" }
 }
 catch {
     Log "ERROR: $_"
