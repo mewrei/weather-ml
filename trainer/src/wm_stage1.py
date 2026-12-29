@@ -465,23 +465,42 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
     return out
 
 
+def _extract_event_regime(ev: object) -> str | None:
+    if not isinstance(ev, dict):
+        return None
+    disc = ev.get("discovery")
+    cand = (
+        ev.get("regime")
+        or (disc.get("regime") if isinstance(disc, dict) else None)
+        or ev.get("label")
+    )
+    if cand is None:
+        return None
+    val = str(cand).strip()
+    return val if val else None
+
+
 def load_group_regimes(root: Path) -> dict[str, str]:
-    """Map historical event names to meteorological regimes from discovered_events.json or event metadata.json."""
+    """Map historical event names to meteorological regimes from catalogs or event metadata.json."""
     regimes: dict[str, str] = {}
     hist = root / "historical"
-    if not hist.is_dir():
-        return regimes
-    disc = hist / "discovered_events.json"
-    if disc.is_file():
+    for catalog in (root / "events.json", hist / "events.json", hist / "discovered_events.json"):
+        if not catalog.is_file():
+            continue
         try:
-            raw = json.loads(disc.read_text(encoding="utf-8"))
+            raw = json.loads(catalog.read_text(encoding="utf-8"))
             ev_list = raw.get("events", []) if isinstance(raw, dict) else raw
             if isinstance(ev_list, list):
                 for ev in ev_list:
-                    if isinstance(ev, dict) and ev.get("name") and ev.get("regime"):
-                        regimes[str(ev["name"])] = str(ev["regime"])
+                    if not isinstance(ev, dict) or not ev.get("name"):
+                        continue
+                    reg = _extract_event_regime(ev)
+                    if reg:
+                        regimes[str(ev["name"])] = reg
         except Exception:
             pass
+    if not hist.is_dir():
+        return regimes
     for ev_dir in hist.iterdir():
         if not ev_dir.is_dir():
             continue
@@ -489,8 +508,10 @@ def load_group_regimes(root: Path) -> dict[str, str]:
         if meta_p.is_file():
             try:
                 m = json.loads(meta_p.read_text(encoding="utf-8"))
-                if isinstance(m, dict) and m.get("regime"):
-                    regimes[ev_dir.name] = str(m["regime"])
+                if isinstance(m, dict):
+                    reg = _extract_event_regime(m) or _extract_event_regime(m.get("event"))
+                    if reg:
+                        regimes[ev_dir.name] = reg
             except Exception:
                 pass
     return regimes

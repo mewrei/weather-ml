@@ -16,6 +16,7 @@ from wm_data import (
     HIST_OFFSETS,
     LAT0,
     LON0,
+    MIN_PRECIP_WINDOW_60_SLOTS,
     MULTISCALE_BOX_KM,
     NLAT,
     NLON,
@@ -762,7 +763,7 @@ def featurize_samples(
             for fwd_lead in RADAR_FWD_OFFSETS
             if math.isfinite(v := _radar_box_max_dbz(_radar_of(s, fwd_lead), "5km"))
         ]
-        f["y_refl_5km_max60"] = float(max(fwd_5km)) if fwd_5km else np.nan
+        f["y_refl_5km_max60"] = float(max(fwd_5km)) if len(fwd_5km) >= MIN_PRECIP_WINDOW_60_SLOTS else np.nan
         f["_radar_src"] = str(s.get("radar_src", "mrms"))
         f["group"] = s["group"]
         rows.append(f)

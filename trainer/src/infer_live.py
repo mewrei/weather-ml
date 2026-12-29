@@ -68,6 +68,8 @@ HORIZONS = (30, 60)
 STALE_GOES_MIN = 30
 STALE_MRMS_MIN = 35
 UNSCORED_GRACE_MIN = 90
+MIN_PRECIP_WINDOW_60_SLOTS = tw.MIN_PRECIP_WINDOW_60_SLOTS
+PRECIP_WINDOW_60_GRACE_MIN = 60
 LARGE_ERR_DBZ = 15.0
 PRED_KEEP_H = 48
 CATCHUP_WINDOW_MIN = 180
@@ -1293,6 +1295,36 @@ def score_pending(mrms) -> list[dict]:
                 anomaly("model_error", "error", {"stage": "scoring_load", "error": repr(e)}, t0, h)
                 continue
 
+            s1p = fc.get("stage1_prob") or {}
+            pv_p60_raw = s1p.get("prob_precip_site_60") if h == 60 else None
+            has_p60_pred = False
+            pv_p60 = 0.0
+            if pv_p60_raw is not None:
+                try:
+                    pv_p60 = float(pv_p60_raw)
+                    has_p60_pred = math.isfinite(pv_p60)
+                except (TypeError, ValueError):
+                    has_p60_pred = False
+            win_5km_vals: list[float] = []
+            if has_p60_pred:
+                for off_f in tw.RADAR_FWD_OFFSETS:
+                    ts_f = t0 + dt.timedelta(minutes=off_f)
+                    if ts_f in mrms:
+                        try:
+                            rf = rt if off_f == 60 else tw.cached_radar(mrms[ts_f], "mrms")
+                            if tw.is_site_radar_valid(rf):
+                                vf = tw._radar_box_max_dbz(rf, "5km")
+                                if math.isfinite(vf):
+                                    win_5km_vals.append(float(vf))
+                        except Exception:
+                            pass
+                if (
+                    len(win_5km_vals) < MIN_PRECIP_WINDOW_60_SLOTS
+                    and now <= target + dt.timedelta(minutes=PRECIP_WINDOW_60_GRACE_MIN)
+                ):
+                    # Defer finalizing (t0, 60) within the bounded grace window so MRMS catch-up can fill +10..+50m slots.
+                    continue
+
             actual = max(0.0, float(rt["site_refl_max"]))
             act_5km_raw = tw._radar_box_max_dbz(rt, "5km")
             actual_5km = float(act_5km_raw) if math.isfinite(act_5km_raw) else None
@@ -1365,7 +1397,6 @@ def score_pending(mrms) -> list[dict]:
             if s1_ms:
                 srec["stage1_refl_5km"] = err_block(s1_ms.get(f"y_refl_5km_{h}"), actual_5km, persist_5km, advect=adv_5km)
                 srec["stage1_refl_25km"] = err_block(s1_ms.get(f"y_refl_25km_{h}"), actual_25km, persist_25km, advect=adv_25km)
-            s1p = fc.get("stage1_prob") or {}
             if s1p:
                 prob_blk = {}
                 for thr_i in (20, 35):
@@ -1381,21 +1412,10 @@ def score_pending(mrms) -> list[dict]:
                         entry25 = _prob_brier_entry(float(pv25), actual_25km, persist_25km, adv_25km, float(thr_i))
                         if entry25 is not None:
                             prob_blk[pk25] = entry25
-                if h == 60 and "prob_precip_site_60" in s1p and s1p["prob_precip_site_60"] is not None:
-                    pv_p60 = float(s1p["prob_precip_site_60"])
-                    if math.isfinite(pv_p60):
-                        win_5km_vals: list[float] = []
-                        for off_f in tw.RADAR_FWD_OFFSETS:
-                            ts_f = t0 + dt.timedelta(minutes=off_f)
-                            if ts_f in mrms:
-                                try:
-                                    rf = rt if off_f == 60 else tw.cached_radar(mrms[ts_f], "mrms")
-                                    vf = tw._radar_box_max_dbz(rf, "5km")
-                                    if math.isfinite(vf):
-                                        win_5km_vals.append(float(vf))
-                                except Exception:
-                                    pass
-                        act_max60_5km = max(win_5km_vals) if win_5km_vals else actual_5km
+                if has_p60_pred:
+                    srec["precip_window_60_valid_slots"] = len(win_5km_vals)
+                    if len(win_5km_vals) >= MIN_PRECIP_WINDOW_60_SLOTS:
+                        act_max60_5km = max(win_5km_vals)
                         adv_5km_cands = [
                             float(v)
                             for v in (
@@ -1408,6 +1428,8 @@ def score_pending(mrms) -> list[dict]:
                         entry_p60 = _prob_brier_entry(pv_p60, act_max60_5km, persist_5km, adv_max60_5km, 20.0)
                         if entry_p60 is not None:
                             prob_blk["prob_precip_site_60"] = entry_p60
+                    else:
+                        srec["precip_window_60_skipped"] = "insufficient_window_slots"
                 if prob_blk:
                     srec["stage1_prob"] = prob_blk
             if "site_prate_max" in rt and math.isfinite(float(rt["site_prate_max"])):

@@ -4,19 +4,29 @@ Instructions for AI coding agents (Claude Code, Cursor, Codex, etc.) working in 
 
 ## Layout and component boundaries
 
-- `collector/` runs in Docker on the collection host. `collector.py` has three modes:
-  `live`, `backfill`, `mrms-backfill`. `gap_backfill.py` repairs live-data gaps.
-  It writes flat files to the data root (`historical/`, `live/YYYY/MM/DD/`).
+- `collector/` runs in Docker on the collection host. `collector.py` has six modes:
+  `live`, `backfill`, `mrms-backfill`, `discover-storms`, `hrit-ingest`, and
+  `healthcheck` (backed by `discover_storms.py` and `hrit_ingest.py`).
+  `gap_backfill.py` repairs live-data gaps, and `acars_wx_logger.py` logs optional
+  ACARS/VDL2 aircraft weather observations. They write flat files to the data root
+  (`historical/`, `live/YYYY/MM/DD/`).
 - `trainer/` runs on the GPU host. `trainer/src/wm_config.py` loads `.env` and owns all
   paths, site coordinates, domain bounds, grid geometry and the NEXRAD site ID.
-- `trainer/src/train_weather.py` trains Stage 1 (LightGBM) and Stage 2 (PyTorch U-Net).
-- `trainer/src/infer_live.py` imports feature code and `build_unet()` from
-  `train_weather.py`. Keep that shared path intact so inference matches training.
+- `trainer/src/train_weather.py` is the CLI entrypoint and backwards-compatible
+  re-export hub for `wm_data.py`, `wm_features.py`, `wm_stage1.py`, `wm_stage2.py`,
+  and `wm_promote.py` (Stage 1 LightGBM and Two-Track Stage 2 PyTorch U-Net, paired
+  with `advection.py` and `notify.py`).
+- `trainer/src/infer_live.py` imports feature code, `build_unet()`, and shared
+  constants from `train_weather.py`. Keep that shared path intact so inference
+  matches training.
 - `trainer/src/grid_nexrad.py` grids Level II scans for pre-MRMS events.
-- `trainer/src/run_daily_training.ps1` and `run_hourly_inference.ps1` are the scheduled
-  wrappers; both dot-source `load_env.ps1`.
-- The collector and trainer communicate only through the data-root file layout. If you
-  change file names or formats on one side, update the other side and the README.
+- `trainer/src/run_daily_training.ps1`, `run_hourly_inference.ps1`, and
+  `watchdog_training_lock.ps1` are the scheduled wrappers; all dot-source
+  `load_env.ps1`.
+- The collector and trainer communicate through the data-root file layout
+  (`docs/data-contract.md`; `trainer/src/goes_align.py` loads shared GOES-R
+  projection math from `collector/goes_align.py`). If you change file names or
+  formats on one side, update the other side, `docs/data-contract.md`, and the README.
 
 ## Privacy and sanitization (hard rules)
 
@@ -56,33 +66,44 @@ Enable the pre-commit hook with `git config core.hooksPath .githooks`.
 
 ```bash
 # syntax
-python -m py_compile scripts/privacy_check.py collector/collector.py collector/gap_backfill.py trainer/src/*.py
+python -m py_compile scripts/*.py collector/*.py trainer/src/*.py
+
+# automated unit, synthetic end-to-end, ACARS, and privacy test suites
+python scripts/test_privacy_check.py
+python scripts/test_acars_wx_logger.py
+python scripts/regression_test.py
+python scripts/run_regression_without_git.py
+python -m pytest trainer/tests -q
 
 # collector config: import fails clearly if required settings are missing
 cd collector && cp .env.example .env   # fill placeholders with numeric test values first
 python -c "import collector"
 docker compose config >/dev/null
 
-# trainer
+# trainer (against local data root)
 cd trainer
 python src/verify_env.py
 python src/train_weather.py --smoke-test
 python src/infer_live.py --backfill-score-recent
 ```
 
-There is no automated test suite yet. For behavior changes, run the smoke test and one
-inference pass against a copy of the data, and compare `latest_summary.json` and
+For ML or scoring behavior changes, run the full `scripts/regression_test.py` and
+`pytest trainer/tests` suites; when testing against a copy of real data, also run
+the smoke test and one inference pass and compare `latest_summary.json` and
 `inference_latest_rollup.json` before and after.
 
 ## Conventions
 
-- Python 3.12. Keep dependencies pinned in `trainer/requirements.lock.txt` when they change.
+- Python 3.12. Keep dependencies pinned and sorted in `trainer/requirements.lock.txt`
+  and `collector/requirements.lock.txt` when they change.
 - Keep writes atomic (temp file + `os.replace`), as the existing code does.
 - Keep live inference on CPU; do not let it use the GPU that serves the local LLM.
-- Always report the persistence baseline next to model metrics.
+- Always report the persistence and semi-Lagrangian advection baselines next to
+  model metrics.
 - Do not rename feature columns or output keys casually: saved Stage 1 models and
   `feature_columns.json` depend on them.
-- Update `README.md` when behavior, configuration or the data layout changes.
+- Update `README.md` (and `docs/data-contract.md` when schemas change) when behavior,
+  configuration or the data layout changes.
 
 ## Commit hygiene
 
