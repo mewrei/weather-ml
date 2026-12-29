@@ -165,8 +165,11 @@ CSV and JSON Lines).
   keeping live days in training), a persisted `benchmark`
   (`checkpoints/benchmark_groups.json`, or `WEATHER_ML_BENCHMARK_GROUPS`) that
   scales automatically to 3-5 stratified storm events plus 1-3 interior live
-  days as the catalog grows (and remains pinned once written unless
-  `--reseed-benchmark` is passed), and an optional rarely-scored quarterly
+  days as the catalog grows (pinned once written unless `--reseed-benchmark` is
+  passed, but it also grows automatically, by up to 2 groups per run and 12 in
+  total, with new events that are disjoint from every active checkpoint's
+  train/val groups; the newest, possibly partial, live day is never added and
+  growth is skipped when split provenance is unknown), and an optional rarely-scored quarterly
   `confirmation` holdout (`checkpoints/confirmation_groups.json`, or
   `WEATHER_ML_CONFIRMATION_GROUPS`, scored only when `--eval-confirmation` is
   passed and never used for daily promotion). Falls back to a chronological
@@ -181,8 +184,9 @@ CSV and JSON Lines).
   +30/+60 min (`stage1_multiscale`), paired with satellite/surface-only direct
   fallback regressors (when `t0` radar is unavailable) and 9 calibrated binary
   exceedance classifiers: `P(>= 20 dBZ)` and `P(>= 35 dBZ)` at +30/+60 min over
-  50 km and 25 km site boxes, plus `prob_precip_site_60` (`P(>= 20 dBZ within
-  5 km)` across `[t0+10m..t0+60m]`), trained with unweighted binary log-loss,
+  50 km and 25 km site boxes, plus `prob_precip_site_60` (despite its name, this
+  is `P(5 km max reflectivity >= 20 dBZ at any time in [t0+10m..t0+60m])`, not a
+  rain-rate probability; the key is kept for checkpoint compatibility), trained with unweighted binary log-loss,
   event/day grouped out-of-fold Platt scaling in `schema_meta.json`, and
   out-of-fold decision thresholds. Features (180 canonical columns, omitting
   retired `doy_sin`/`doy_cos` while keeping a zero-downtime compatibility shim
@@ -223,7 +227,10 @@ CSV and JSON Lines).
   block-bootstrap 95% CI upper bound `<= 0` on `(RMSE_cand - RMSE_inc)` when
   `>= 4` evaluation groups are available (or point RMSE + wet-only RMSE +
   `CSI35`/`CSI20` non-regression on smaller splits), alongside tightened Stage 2
-  baseline bounds (`--force-promote` overrides for intentional migrations;
+  baseline bounds. Independently of whether the bootstrap can run, a Stage 1
+  candidate must strictly beat both advection and persistence on benchmark RMSE,
+  have a Primary Success Metric (mean BSS vs advection) `> 0`, and not trail the
+  incumbent's by more than `0.02` (`--force-promote` overrides for intentional migrations;
   `--no-promote` stages without promoting). On first bootstrap from legacy
   unsplit checkpoints, pre-`current.json` weights are snapshotted into
   `checkpoints/legacy_pre_promotion_backup/` (marked with

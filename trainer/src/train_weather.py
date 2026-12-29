@@ -84,6 +84,9 @@ STAGE1_PROB_SPECS = (
     ("prob_refl35_25km_30", "y_refl_25km_30", 35.0),
     ("prob_refl20_25km_60", "y_refl_25km_60", 20.0),
     ("prob_refl35_25km_60", "y_refl_25km_60", 35.0),
+    # NOTE: despite the "precip" name this is NOT a rain-rate probability: it is
+    # P(5 km site-box max reflectivity >= 20 dBZ at any time within the next 60 minutes).
+    # The key is kept unchanged because saved models, scoreboards and summaries depend on it.
     ("prob_precip_site_60", "y_refl_5km_max60", 20.0),
 )
 
@@ -2188,6 +2191,65 @@ def resolve_confirmation_groups(
     return set()
 
 
+BENCHMARK_GROWTH_MAX_PER_RUN = 2
+BENCHMARK_GROWTH_MAX_GROUPS = 12
+BENCHMARK_GROWTH_MIN_REMAINING = 4
+
+
+def active_training_groups(ckpt_dir: Path | None) -> set[str] | None:
+    """Union of train/val groups of every active checkpoint (Stage 1 and Stage 2).
+
+    Returns None when split provenance is unknown (legacy incumbent), in which case no group can be
+    proven disjoint and the benchmark must not grow automatically.
+    """
+    try:
+        info = resolve_active_checkpoints(ckpt_dir)
+    except Exception:
+        return None
+    if info.get("source") != "current.json":
+        return None
+    groups: set[str] = set()
+    any_prov = False
+    for prefix in ("", "stage1_", "stage2_"):
+        for kind in ("train_groups", "val_groups"):
+            vals = info.get(f"{prefix}{kind}") or []
+            any_prov = any_prov or bool(vals)
+            groups.update(str(v) for v in vals)
+    return groups if any_prov else None
+
+
+def select_benchmark_growth(
+    bench_names: set[str],
+    names: list[str],
+    gstats: dict[str, dict],
+    protected: set[str] | None,
+    *,
+    max_new: int = BENCHMARK_GROWTH_MAX_PER_RUN,
+    max_total: int = BENCHMARK_GROWTH_MAX_GROUPS,
+    min_remaining: int = BENCHMARK_GROWTH_MIN_REMAINING,
+) -> list[str]:
+    """Pick new groups to append to a frozen benchmark without moving any checkpoint in-sample.
+
+    A group is eligible only if it is absent from `protected` (every active checkpoint's train/val groups),
+    is not the newest (possibly partial) live day, and leaves `min_remaining` groups for train/val.
+    """
+    if protected is None:
+        return []
+    live = [n for n in names if gstats[n]["kind"] == "live"]
+    newest_live = max(live, key=lambda n: (gstats[n]["t_min"], n)) if live else None
+    eligible = [
+        n for n in names
+        if n not in bench_names and n not in protected and n != newest_live
+    ]
+    eligible.sort(key=lambda n: (not gstats[n]["is_stormy"], -gstats[n]["wet_samples"], n))
+    budget = min(
+        int(max_new),
+        int(max_total) - len(bench_names),
+        len(names) - len(bench_names) - int(min_remaining),
+    )
+    return sorted(eligible[: max(0, budget)])
+
+
 def split_samples(
     samples: list[dict],
     radar_arr: dict | None = None,
@@ -2264,6 +2326,21 @@ def split_samples(
                     has_storm = any(gstats[n]["is_stormy"] for n in cand)
                     if not has_storm and total_stormy >= 3:
                         log("NOTE: persisted benchmark_groups.json has 0 stormy groups while >=3 stormy groups exist; pass --reseed-benchmark to re-select.")
+                    protected = active_training_groups(ckpt_dir) if ckpt_dir is not None else None
+                    added = select_benchmark_growth(bench_names, names, gstats, protected)
+                    if added:
+                        bench_names.update(added)
+                        log(f"benchmark growth: adding {added} (disjoint from all active checkpoint train/val groups)")
+                        if persist_benchmark and bench_file is not None:
+                            saved["groups"] = sorted(bench_names)
+                            saved["group_stats"] = {n: gstats[n] for n in sorted(bench_names)}
+                            saved.setdefault("growth_log", []).append(
+                                {
+                                    "utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                                    "added": sorted(added),
+                                }
+                            )
+                            atomic_write_json(bench_file, saved, default=str)
         except Exception as exc:
             log(f"WARNING: failed to read {bench_file}: {exc!r}")
 
@@ -3294,6 +3371,49 @@ def _extract_s2_wet_and_csi(s2_metrics: dict, min_wet_px: int = 50, min_pos_px: 
     return wet_rmse, None, None
 
 
+STAGE1_PRIMARY_BSS_TOLERANCE = 0.02
+
+
+def _finite(x) -> bool:
+    return x is not None and math.isfinite(float(x))
+
+
+def stage1_baseline_and_primary_reasons(
+    *,
+    cand_rmse,
+    persist_rmse,
+    advect_rmse,
+    cand_primary_bss,
+    inc_primary_bss,
+    primary_tolerance: float = STAGE1_PRIMARY_BSS_TOLERANCE,
+) -> list[str]:
+    """Stage 1 rejection reasons that must hold regardless of bootstrap availability.
+
+    The candidate must strictly beat both semi-Lagrangian advection and persistence on composite RMSE, must have a
+    Primary Success Metric (BSS vs advection) > 0, and must not be worse than the incumbent's by more than
+    `primary_tolerance`. Missing baselines or metrics reject (use --force-promote to override).
+    """
+    reasons: list[str] = []
+    if not _finite(cand_rmse):
+        return ["missing_stage1_candidate_rmse_require_force_promote"]
+    for name, ref in (("advection", advect_rmse), ("persistence", persist_rmse)):
+        if not _finite(ref):
+            reasons.append(f"missing_stage1_{name}_baseline_require_force_promote")
+        elif float(cand_rmse) >= float(ref):
+            reasons.append(f"stage1_refl_rmse {float(cand_rmse):.3f} does not beat {name} {float(ref):.3f}")
+    if not _finite(cand_primary_bss):
+        reasons.append("missing_stage1_primary_bss_vs_advection_require_force_promote")
+    else:
+        if float(cand_primary_bss) <= 0.0:
+            reasons.append(f"stage1_primary_bss_vs_advection {float(cand_primary_bss):+.4f} <= 0")
+        if _finite(inc_primary_bss) and float(cand_primary_bss) < float(inc_primary_bss) - float(primary_tolerance):
+            reasons.append(
+                f"stage1_primary_bss_vs_advection {float(cand_primary_bss):+.4f} < incumbent "
+                f"{float(inc_primary_bss):+.4f} - {float(primary_tolerance):.3f}"
+            )
+    return reasons
+
+
 def decide_promotion(
     *,
     smoke: bool,
@@ -3524,6 +3644,20 @@ def decide_promotion(
                 inc_csi_v = inc_blk.get("csi")
                 if inc_csi_v is not None and math.isfinite(float(inc_csi_v)) and float(cand_s1_csi) < float(inc_csi_v) - 0.02:
                     s1_reasons.append(f"stage1_{cand_s1_csi_key} {cand_s1_csi:.3f} < incumbent {float(inc_csi_v):.3f} - 0.020")
+
+    # Unconditional Stage 1 requirements (apply on both the bootstrap and out-of-sample paths, and even when the
+    # paired block bootstrap cannot run): beat advection and persistence, and satisfy the Primary Success Metric.
+    cand_primary_bss = build_primary_scorecard(cand_s1_eval).get("primary_bss_vs_advection") if cand_s1_eval else None
+    inc_primary_bss = build_primary_scorecard(inc_s1_eval).get("primary_bss_vs_advection") if inc_s1_eval else None
+    s1_reasons.extend(
+        stage1_baseline_and_primary_reasons(
+            cand_rmse=cand_s1_rmse,
+            persist_rmse=persist_s1_rmse,
+            advect_rmse=advect_s1_rmse,
+            cand_primary_bss=cand_primary_bss,
+            inc_primary_bss=inc_primary_bss,
+        )
+    )
 
     # ---- Independent Stage 2 Gate (tightened vs persistence/advection + incumbent + wet-only + CSI35)
     s2_reasons: list[str] = []

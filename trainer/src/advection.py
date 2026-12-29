@@ -123,6 +123,8 @@ def _bilinear_sample_with_validity(
     if oob_mode == "zero":
         # Smoothly taper partial/outside-coverage departure points toward 0.0 clear air
         # rather than returning NaN and falling back to unshifted t0 border echoes.
+        # Intentional: unseen inflow is assumed to be clear air (0 dBZ); this biases the advection
+        # baseline low (never fabricates echoes) near coverage edges and is applied only to in-coverage output pixels.
         out = np.where(vsum >= 0.5, fsum / np.maximum(vsum, 1e-6), fsum).astype(np.float32)
     else:
         out = np.where(vsum >= 0.5, fsum / np.maximum(vsum, 1e-6), np.nan).astype(np.float32)
