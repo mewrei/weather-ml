@@ -2250,6 +2250,61 @@ def select_benchmark_growth(
     return sorted(eligible[: max(0, budget)])
 
 
+def prune_benchmark_in_sample(bench_names: set[str], protected: set[str] | None) -> list[str]:
+    """Benchmark groups an active checkpoint trained/early-stopped on; never prunes the benchmark to empty."""
+    if not protected:
+        return []
+    leaked = sorted(n for n in bench_names if n in protected)
+    if leaked and len(bench_names) - len(leaked) < 1:
+        return []
+    return leaked
+
+
+def select_fresh_benchmark(names: list[str], gstats: dict[str, dict]) -> set[str]:
+    """Stratified fresh benchmark selection from `names` (3-5 storm events + up to 3 interior live days)."""
+    bench_names: set[str] = set()
+    if not names:
+        return bench_names
+    hist_names = [n for n in names if gstats[n]["kind"] == "historical"]
+    live_names = [n for n in names if gstats[n]["kind"] == "live"]
+    stormy_hist = sorted(
+        [n for n in hist_names if gstats[n]["is_stormy"]],
+        key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
+    )
+    if len(stormy_hist) >= 15:
+        n_bh = 5
+    elif len(stormy_hist) >= 8:
+        n_bh = 3
+    elif len(stormy_hist) >= 3:
+        n_bh = 1
+    else:
+        n_bh = 0
+    if n_bh > 0:
+        bench_names.update(_pick_quantile_groups(stormy_hist, n_bh))
+    elif len(hist_names) >= 3:
+        bench_names.add(hist_names[len(hist_names) // 2])
+
+    if len(live_names) >= 10:
+        interior_live = live_names[1:-1]
+        bench_names.update(_pick_quantile_groups(interior_live, 3))
+    elif len(live_names) >= 6:
+        interior_live = live_names[1:-1]
+        bench_names.update(_pick_quantile_groups(interior_live, 2))
+    elif len(live_names) >= 3:
+        # pick an early full UTC day (avoid index -1 partial current day and index 0 partial first day)
+        bench_names.add(live_names[1])
+    if not bench_names:
+        stormy_all = sorted(
+            [n for n in names if gstats[n]["is_stormy"]],
+            key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
+        )
+        if len(stormy_all) >= 3:
+            bench_names.add(stormy_all[len(stormy_all) // 2])
+        elif len(names) >= 2:
+            bench_names.add(names[-2])
+    return bench_names
+
+
 def split_samples(
     samples: list[dict],
     radar_arr: dict | None = None,
@@ -2306,6 +2361,9 @@ def split_samples(
     bench_names: set[str] = set()
     total_stormy = sum(1 for n in names if gstats[n]["is_stormy"])
     previous_saved_groups: list[str] | None = None
+    protected = active_training_groups(ckpt_dir) if ckpt_dir is not None else None
+    reseed_pool: list[str] | None = None
+    reseed_fallback: set[str] = set()
 
     if env_bench:
         bench_names = {n for n in env_bench if n in by_group and n not in confirm_names}
@@ -2316,6 +2374,10 @@ def split_samples(
             if reseed_benchmark:
                 previous_saved_groups = saved_groups
                 log(f"re-seeding benchmark_groups.json (--reseed-benchmark); previous={saved_groups}")
+                if protected is not None:
+                    # Never re-select groups any active checkpoint trained or early-stopped on.
+                    reseed_pool = [n for n in names if n not in protected]
+                    reseed_fallback = {n for n in saved_groups if n in by_group and n not in confirm_names}
             else:
                 missing_saved = [n for n in saved_groups if n not in by_group]
                 if missing_saved:
@@ -2326,62 +2388,51 @@ def split_samples(
                     has_storm = any(gstats[n]["is_stormy"] for n in cand)
                     if not has_storm and total_stormy >= 3:
                         log("NOTE: persisted benchmark_groups.json has 0 stormy groups while >=3 stormy groups exist; pass --reseed-benchmark to re-select.")
-                    protected = active_training_groups(ckpt_dir) if ckpt_dir is not None else None
+                    pruned = prune_benchmark_in_sample(bench_names, protected)
+                    if pruned:
+                        bench_names.difference_update(pruned)
+                        log(f"benchmark prune: removing {pruned} (in an active checkpoint's train/val groups)")
                     added = select_benchmark_growth(bench_names, names, gstats, protected)
                     if added:
                         bench_names.update(added)
                         log(f"benchmark growth: adding {added} (disjoint from all active checkpoint train/val groups)")
-                        if persist_benchmark and bench_file is not None:
-                            saved["groups"] = sorted(bench_names)
-                            saved["group_stats"] = {n: gstats[n] for n in sorted(bench_names)}
-                            saved.setdefault("growth_log", []).append(
-                                {
-                                    "utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                                    "added": sorted(added),
-                                }
-                            )
-                            atomic_write_json(bench_file, saved, default=str)
+                    if (added or pruned) and persist_benchmark and bench_file is not None:
+                        saved["groups"] = sorted(bench_names)
+                        saved["group_stats"] = {n: gstats[n] for n in sorted(bench_names)}
+                        saved.setdefault("growth_log", []).append(
+                            {
+                                "utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                                "added": sorted(added),
+                                "pruned": sorted(pruned),
+                            }
+                        )
+                        atomic_write_json(bench_file, saved, default=str)
         except Exception as exc:
             log(f"WARNING: failed to read {bench_file}: {exc!r}")
 
-    if not bench_names and len(names) >= 4:
-        hist_names = [n for n in names if gstats[n]["kind"] == "historical"]
-        live_names = [n for n in names if gstats[n]["kind"] == "live"]
-        stormy_hist = sorted(
-            [n for n in hist_names if gstats[n]["is_stormy"]],
-            key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
-        )
-        if len(stormy_hist) >= 15:
-            n_bh = 5
-        elif len(stormy_hist) >= 8:
-            n_bh = 3
-        elif len(stormy_hist) >= 3:
-            n_bh = 1
+    if reseed_pool is not None:
+        fresh = select_fresh_benchmark(reseed_pool, gstats) if reseed_pool else set()
+        if fresh and len(names) - len(fresh) >= BENCHMARK_GROWTH_MIN_REMAINING:
+            bench_names = fresh
         else:
-            n_bh = 0
-        if n_bh > 0:
-            bench_names.update(_pick_quantile_groups(stormy_hist, n_bh))
-        elif len(hist_names) >= 3:
-            bench_names.add(hist_names[len(hist_names) // 2])
-
-        if len(live_names) >= 10:
-            interior_live = live_names[1:-1]
-            bench_names.update(_pick_quantile_groups(interior_live, 3))
-        elif len(live_names) >= 6:
-            interior_live = live_names[1:-1]
-            bench_names.update(_pick_quantile_groups(interior_live, 2))
-        elif len(live_names) >= 3:
-            # pick an early full UTC day (avoid index -1 partial current day and index 0 partial first day)
-            bench_names.add(live_names[1])
-        if not bench_names:
-            stormy_all = sorted(
-                [n for n in names if gstats[n]["is_stormy"]],
-                key=lambda n: (gstats[n]["wet_samples"], gstats[n]["max_site_dbz"], n),
+            bench_names = set(reseed_fallback)
+            log(
+                f"WARNING: --reseed-benchmark found too few groups disjoint from active checkpoints' train/val "
+                f"groups ({len(reseed_pool)} available); keeping previous benchmark {sorted(bench_names)}"
             )
-            if len(stormy_all) >= 3:
-                bench_names.add(stormy_all[len(stormy_all) // 2])
-            else:
-                bench_names.add(names[-2])
+            previous_saved_groups = None  # nothing changes on disk
+        if fresh and bench_names == fresh and persist_benchmark and bench_file is not None:
+            payload_r: dict = {
+                "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "groups": sorted(bench_names),
+                "group_stats": {n: gstats[n] for n in sorted(bench_names)},
+                "previous_groups": list(previous_saved_groups or []),
+                "reseeded_disjoint_from_active_checkpoints": True,
+            }
+            atomic_write_json(bench_file, payload_r, default=str)
+
+    if not bench_names and reseed_pool is None and len(names) >= 4:
+        bench_names = select_fresh_benchmark(names, gstats)
         if persist_benchmark and bench_file is not None and bench_names:
             payload: dict = {
                 "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -3414,6 +3465,37 @@ def stage1_baseline_and_primary_reasons(
     return reasons
 
 
+def stage2_initial_baseline_reasons(cand_rmse, persist_rmse, advect_rmse) -> list[str]:
+    """Stage 2 baseline bound used when there is no incumbent (same limit as the out-of-sample baseline check)."""
+    if not _finite(cand_rmse):
+        return ["missing_stage2_candidate_rmse_require_force_promote"]
+    ref_bars = [float(x) for x in (persist_rmse, advect_rmse) if _finite(x)]
+    if not ref_bars:
+        return ["missing_stage2_baselines_require_force_promote"]
+    limit = min(STAGE2_BOOTSTRAP_MAX_RMSE, max(ref_bars) * STAGE2_BOOTSTRAP_PERSIST_FACTOR + STAGE2_BOOTSTRAP_PERSIST_MARGIN)
+    if float(cand_rmse) > limit:
+        return [
+            f"stage2_refl_p30_rmse {float(cand_rmse):.3f} > baseline_limit {limit:.3f} "
+            f"(advection {advect_rmse}, persistence {persist_rmse})"
+        ]
+    return []
+
+
+def stage1_primary_stall_note(stage1_info: dict, promotion: dict) -> str | None:
+    """Explain a fail-closed Stage 1 stall when the primary-metric classifiers were skipped (so no BSS exists)."""
+    reasons = [str(r) for r in (promotion.get("stage1_rejection_reasons") or [])]
+    if promotion.get("stage1_promoted") or not any("missing_stage1_primary_bss" in r for r in reasons):
+        return None
+    clfs = (stage1_info or {}).get("exceedance_classifiers") or {}
+    keys = [*PRIMARY_SUCCESS_METRIC["probability_keys"], *PRIMARY_SUCCESS_METRIC["fallback_probability_keys"]]
+    skipped = {k: (clfs.get(k) or {}).get("skipped") for k in keys if (clfs.get(k) or {}).get("skipped")}
+    detail = "; ".join(f"{k}: {v}" for k, v in skipped.items()) if skipped else "no primary-metric probabilities on the benchmark"
+    return (
+        "stage1_cannot_promote_without_primary_bss (exceedance classifiers unavailable: "
+        f"{detail}); Stage 1 stays on the incumbent until enough wet/dry training samples exist or --force-promote is used"
+    )
+
+
 def decide_promotion(
     *,
     smoke: bool,
@@ -3507,12 +3589,31 @@ def decide_promotion(
     inc_s1_dir: Path = active_info["stage1_dir"]
     inc_s2_best: Path = active_info["stage2_best"]
     if not inc_s1_dir.is_dir() or not inc_s2_best.is_file():
+        # No incumbent to compare with, but the candidate must still beat the baselines and satisfy the
+        # Primary Success Metric. With nothing to retain, both stages must pass for either to promote.
+        init_s1_reasons = stage1_baseline_and_primary_reasons(
+            cand_rmse=cand_s1_rmse,
+            persist_rmse=persist_s1_rmse,
+            advect_rmse=advect_s1_rmse,
+            cand_primary_bss=(build_primary_scorecard(cand_s1_eval).get("primary_bss_vs_advection") if cand_s1_eval else None),
+            inc_primary_bss=None,
+        )
+        init_s2_reasons = stage2_initial_baseline_reasons(cand_s2_rmse, persist_s2_rmse, advect_s2_rmse)
+        init_ok = not init_s1_reasons and not init_s2_reasons
         return {
-            "promoted": True,
-            "stage1_promoted": True,
-            "stage2_promoted": True,
-            "all_stages_promoted": True,
-            "reason": "initial_promotion_no_incumbent",
+            "promoted": init_ok,
+            "stage1_promoted": init_ok,
+            "stage2_promoted": init_ok,
+            "all_stages_promoted": init_ok,
+            "stage1_gate_passed": not init_s1_reasons,
+            "stage2_gate_passed": not init_s2_reasons,
+            "stage1_rejection_reasons": init_s1_reasons,
+            "stage2_rejection_reasons": init_s2_reasons,
+            "reason": (
+                "initial_promotion_no_incumbent"
+                if init_ok
+                else "rejected_initial_no_incumbent: " + "; ".join([*init_s1_reasons, *init_s2_reasons])
+            ),
             **base_metrics,
         }
 
@@ -4823,6 +4924,11 @@ def main() -> int:
         if cache_cleanup["files_removed"] > 0:
             log(f"pruned stale frame-cache files: {cache_cleanup}")
 
+    stall_note = stage1_primary_stall_note(stage1, promotion)
+    if stall_note:
+        promotion["stage1_stall_warning"] = stall_note
+        log(f"WARNING: {stall_note}")
+
     will_promote = bool(promotion.get("promoted"))
     s1_will_promote = bool(promotion.get("stage1_promoted", will_promote))
     s2_will_promote = bool(promotion.get("stage2_promoted", will_promote))
@@ -4915,6 +5021,7 @@ def main() -> int:
                     "stage1_promoted": s1_will_promote,
                     "stage2_promoted": s2_will_promote,
                     "reason": reason_str,
+                    "stage1_stall_warning": promotion.get("stage1_stall_warning"),
                     "elapsed_s": summary["elapsed_s"],
                 },
             )

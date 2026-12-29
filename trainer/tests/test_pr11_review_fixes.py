@@ -153,3 +153,76 @@ def test_advection_inflow_from_outside_coverage_fades_to_zero_not_echo():
     assert np.nanmax(out) <= 40.0 + 1e-4  # no echo amplification
     assert np.nanmin(out) >= 0.0
     assert out[8, 4] < 20.0  # hole inflow tapers toward clear air (0 dBZ), not toward t0 echoes
+
+
+# --- Follow-up review (8ba9cc5)
+def _write_current(ck: Path, train_groups, val_groups):
+    (ck / "s1").mkdir(exist_ok=True)
+    (ck / "s2.pt").write_bytes(b"x")
+    (ck / "current.json").write_text(
+        json.dumps(
+            {"run_id": "r1", "stage1_dir": "s1", "stage2_best": "s2.pt", "train_groups": train_groups, "val_groups": val_groups}
+        )
+    )
+
+
+def _hist_samples(names):
+    return [{"group": n, "t": i * 1000 + k, "kind": "historical"} for i, n in enumerate(names) for k in range(3)]
+
+
+def test_reseed_excludes_active_checkpoint_train_val_groups(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(16)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        protected = names[:10]
+        _write_current(ck, protected[:8], protected[8:])
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[1], names[4]]}))
+        _tr, _va, bench, _n, _k = tw.split_samples(_hist_samples(names), None, ck, persist_benchmark=True, reseed_benchmark=True)
+        bench_groups = {s["group"] for s in bench}
+        assert bench_groups and not bench_groups & set(protected)
+        saved = json.loads((ck / "benchmark_groups.json").read_text())
+        assert set(saved["groups"]) == bench_groups and saved["previous_groups"] == [names[1], names[4]]
+
+
+def test_reseed_keeps_old_set_when_too_few_disjoint_groups(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(8)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        _write_current(ck, names[:6], names[6:7])  # only hist_07 is disjoint
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[7]]}))
+        before = (ck / "benchmark_groups.json").read_text()
+        _tr, _va, bench, _n, _k = tw.split_samples(_hist_samples(names), None, ck, persist_benchmark=True, reseed_benchmark=True)
+        assert {s["group"] for s in bench} == {names[7]}
+        assert (ck / "benchmark_groups.json").read_text() == before
+
+
+def test_growth_prunes_benchmark_groups_the_incumbent_trained_on(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(12)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        _write_current(ck, names[:6], names[6:7])
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[2], names[8]]}))
+        _tr, _va, bench, _n, _k = tw.split_samples(_hist_samples(names), None, ck, persist_benchmark=True)
+        bench_groups = {s["group"] for s in bench}
+        assert names[2] not in bench_groups and names[8] in bench_groups
+        saved = json.loads((ck / "benchmark_groups.json").read_text())
+        assert saved["growth_log"][-1]["pruned"] == [names[2]]
+    assert tw.prune_benchmark_in_sample({"a"}, {"a"}) == []  # never prunes to empty
+
+
+def test_initial_promotion_stage2_baseline_bound():
+    assert tw.stage2_initial_baseline_reasons(5.0, 6.0, 6.0) == []
+    assert tw.stage2_initial_baseline_reasons(9.0, 6.0, 6.0)
+    assert tw.stage2_initial_baseline_reasons(5.0, None, None)
+    assert tw.stage2_initial_baseline_reasons(None, 6.0, 6.0)
+
+
+def test_stall_note_when_primary_classifiers_skipped():
+    prom = {"stage1_promoted": False, "stage1_rejection_reasons": ["missing_stage1_primary_bss_vs_advection_require_force_promote"]}
+    s1 = {"exceedance_classifiers": {"prob_refl35_25km_30": {"skipped": "insufficient class balance (pos=0, neg=40)"}}}
+    note = tw.stage1_primary_stall_note(s1, prom)
+    assert note and "prob_refl35_25km_30" in note and "force-promote" in note
+    assert tw.stage1_primary_stall_note(s1, {"stage1_promoted": True}) is None

@@ -3120,8 +3120,10 @@ def test_trainer() -> None:
                         row = {c: float(0.1 * (gi + 1) + 0.01 * k) for c in fcols_dec}
                         row["radar_site_max_t0"] = 20.0
                         row["radar_site_prate_max_t0"] = 1.0
-                        row["radar_advect_site_refl_30"] = 20.0
-                        row["radar_advect_site_refl_60"] = 20.0
+                        # advection sits just below 20 dBZ so its binary P(>=20 dBZ) forecast misses and the
+                        # PR #11 primary-BSS gate (BSS vs advection) is defined and positive for a good candidate
+                        row["radar_advect_site_refl_30"] = 19.0
+                        row["radar_advect_site_refl_60"] = 19.0
                         row["radar_advect_site_prate_30"] = 1.0
                         row["radar_advect_site_prate_60"] = 1.0
                         row["y_refl_30"] = 26.0
@@ -3147,6 +3149,12 @@ def test_trainer() -> None:
                         reg = lgb.LGBMRegressor(n_estimators=4, num_leaves=3, min_child_samples=3, learning_rate=0.5, random_state=7, verbose=-1)
                         reg.fit(X_fit, yv)
                         tw.atomic_lgb_save(reg.booster_, s1d / f"{tgt}.txt")
+                    # P(>=20 dBZ) classifiers (~0.83) so the Stage 1 primary BSS vs advection exists (PR #11 gate)
+                    y_cls = np.array([1] * 20 + [0] * 4)
+                    for pname_d in ("prob_refl20_30", "prob_refl20_60"):
+                        clf = lgb.LGBMClassifier(n_estimators=2, num_leaves=2, min_child_samples=30, random_state=7, verbose=-1)
+                        clf.fit(X_fit, y_cls)
+                        tw.atomic_lgb_save(clf.booster_, s1d / f"{pname_d}.txt")
                     tw.atomic_write_json(s1d / "feature_columns.json", fcols_dec)
                     tw.atomic_write_json(s1d / "direct_feature_columns.json", dfcols_dec)
                     tw.atomic_write_json(
@@ -3192,7 +3200,7 @@ def test_trainer() -> None:
                     "val_groups": ["va_only_group"],
                     "benchmark_groups": g_names_dec,
                 }
-                # Base incumbent: Stage 1 error = |26 - 23| = 3.0 dBZ; Stage 2 error = |26 - 22| = 4.0 dBZ
+                # Base incumbent: Stage 1 error = |26 - 22| = 4.0 dBZ (advection base 19 + delta 3); Stage 2 error = |26 - 22| = 4.0 dBZ
                 rdir_base, _b_base, _s2_base = _stage_dec_run("20260601_050000", s1_delta_dbz=3.0, s2_pred_dbz=22.0)
                 tw.promote_staged_run(
                     "20260601_050000",
@@ -3206,7 +3214,7 @@ def test_trainer() -> None:
                     ckpt_root=ckpt_dec,
                 )
 
-                # Candidate 1: Stage 1 improves to ~0.5 dBZ error, Stage 2 degrades to 8.0 dBZ error -> Stage 1 ONLY promotes!
+                # Candidate 1: Stage 1 improves to ~1.5 dBZ error (beats advection 7.0 and persistence 6.0), Stage 2 degrades to 8.0 dBZ error -> Stage 1 ONLY promotes!
                 rdir_s1w, b_s1w, s2_s1w = _stage_dec_run("20260602_050000", s1_delta_dbz=5.5, s2_pred_dbz=18.0)
                 act_before_1 = tw.resolve_active_checkpoints(ckpt_dec)
                 dec_s1w = tw.decide_promotion(
@@ -3258,7 +3266,7 @@ def test_trainer() -> None:
                     str(m_dec.meta),
                 )
 
-                # Candidate 2: Stage 1 regresses (5.0 dBZ error vs 0.5 dBZ), Stage 2 improves (1.0 dBZ error vs 4.0 dBZ) -> Stage 2 ONLY promotes!
+                # Candidate 2: Stage 1 regresses (6.0 dBZ error vs 1.5 dBZ; ties persistence), Stage 2 improves (1.0 dBZ error vs 4.0 dBZ) -> Stage 2 ONLY promotes!
                 _rdir_s2w, b_s2w, s2_s2w = _stage_dec_run("20260608_050000", s1_delta_dbz=1.0, s2_pred_dbz=25.0)
                 dec_s2w = tw.decide_promotion(
                     smoke=False,
@@ -3516,6 +3524,30 @@ def test_end_to_end_pipeline() -> None:
         ptr_path = work_dir / "checkpoints" / "current.json"
         active_summ_path = work_dir / "checkpoints" / "active_summary.json"
         summ_path = work_dir / "checkpoints" / "latest_summary.json"
+        # PR #11: the first promotion (no incumbent) is gated on baselines + primary BSS; a 1-epoch synthetic
+        # candidate usually fails, in which case nothing may be activated. Then force-promote to continue the pipeline.
+        init_prom = json.loads(summ_path.read_text(encoding="utf-8")).get("promotion") or {}
+        init_s1_r = init_prom.get("stage1_rejection_reasons")
+        init_s2_r = init_prom.get("stage2_rejection_reasons")
+        check(
+            "e2e first promotion without incumbent applies baseline + primary BSS gates (PR #11)",
+            isinstance(init_s1_r, list)
+            and isinstance(init_s2_r, list)
+            and init_prom.get("promoted") is (not init_s1_r and not init_s2_r)
+            and ptr_path.is_file() is bool(init_prom.get("promoted"))
+            and (
+                init_prom.get("reason") == "initial_promotion_no_incumbent"
+                if init_prom.get("promoted")
+                else str(init_prom.get("reason")).startswith("rejected_initial_no_incumbent:")
+            ),
+            str(init_prom),
+        )
+        if not init_prom.get("promoted"):
+            time_wait0 = dt.datetime.now()
+            while (dt.datetime.now() - time_wait0).total_seconds() < 1.1:
+                pass  # distinct run_id (second resolution)
+            p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7", "--force-promote"], e2e_env)
+            check("e2e forced first promotion exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
         check("e2e full train writes current.json", ptr_path.is_file())
         check("e2e full train writes active_summary.json", active_summ_path.is_file())
         check("e2e full train writes latest_summary.json", summ_path.is_file())
@@ -3663,15 +3695,32 @@ def test_end_to_end_pipeline() -> None:
         check("e2e legacy bootstrap train exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
         boot_summ = json.loads(summ_path.read_text(encoding="utf-8"))
         boot_prom = boot_summ.get("promotion") or {}
+        # PR #11: the bootstrap path no longer deadlocks, but it still enforces the Stage 1 baseline/primary-BSS and
+        # Stage 2 baseline gates, so a weak synthetic candidate is correctly rejected (nothing activated).
         check(
-            "e2e legacy incumbent without split provenance auto-bootstraps",
-            boot_prom.get("promoted") is True
-            and boot_prom.get("bootstrap_mode") is True
+            "e2e legacy incumbent without split provenance takes the bootstrap path and decides on quality gates",
+            boot_prom.get("bootstrap_mode") is True
             and "legacy_incumbent_without_split_provenance" in str(boot_prom.get("reason"))
-            and ptr_path.is_file()
+            and boot_prom.get("stage1_promoted") is (not boot_prom.get("stage1_rejection_reasons"))
+            and ptr_path.is_file() is bool(boot_prom.get("promoted"))
+            and (
+                bool(boot_prom.get("promoted"))
+                or str(boot_prom.get("reason")).startswith("rejected_bootstrap(legacy_incumbent_without_split_provenance)")
+            ),
+            str(boot_prom),
+        )
+        if not boot_prom.get("promoted"):
+            time_wait1 = dt.datetime.now()
+            while (dt.datetime.now() - time_wait1).total_seconds() < 1.1:
+                pass
+            p_boot = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "11", "--force-promote"], e2e_env)
+            check("e2e forced legacy bootstrap exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
+        check(
+            "e2e promotion over a legacy incumbent writes current.json and snapshots legacy weights",
+            ptr_path.is_file()
             and active_summ_path.is_file()
             and (work_dir / "checkpoints" / "legacy_pre_promotion_backup").is_dir(),
-            str(boot_prom),
+            str(json.loads(summ_path.read_text(encoding="utf-8")).get("promotion")),
         )
         ptr_boot = json.loads(ptr_path.read_text(encoding="utf-8"))
         s1_promoted = work_dir / "checkpoints" / ptr_boot["stage1_dir"]

@@ -169,7 +169,13 @@ CSV and JSON Lines).
   passed, but it also grows automatically, by up to 2 groups per run and 12 in
   total, with new events that are disjoint from every active checkpoint's
   train/val groups; the newest, possibly partial, live day is never added and
-  growth is skipped when split provenance is unknown), and an optional rarely-scored quarterly
+  growth is skipped when split provenance is unknown. Growth also prunes
+  benchmark groups that an active checkpoint trained on. `--reseed-benchmark`
+  likewise only selects groups disjoint from every active checkpoint's
+  train/val groups, and keeps the previous set with a warning if too few
+  remain. Tradeoff: growth prefers the stormiest eligible events, which removes
+  them from training; the 12-group cap and the requirement to leave at least 4
+  groups for train/val bound this), and an optional rarely-scored quarterly
   `confirmation` holdout (`checkpoints/confirmation_groups.json`, or
   `WEATHER_ML_CONFIRMATION_GROUPS`, scored only when `--eval-confirmation` is
   passed and never used for daily promotion). Falls back to a chronological
@@ -230,7 +236,11 @@ CSV and JSON Lines).
   baseline bounds. Independently of whether the bootstrap can run, a Stage 1
   candidate must strictly beat both advection and persistence on benchmark RMSE,
   have a Primary Success Metric (mean BSS vs advection) `> 0`, and not trail the
-  incumbent's by more than `0.02` (`--force-promote` overrides for intentional migrations;
+  incumbent's by more than `0.02`. The same baseline and primary BSS checks (plus
+  the Stage 2 baseline bound) apply to the first promotion when no incumbent
+  exists. If the probability classifiers are skipped for class balance, Stage 1
+  cannot be promoted and the run records `promotion.stage1_stall_warning`, also
+  sent in the training heartbeat (`--force-promote` overrides for intentional migrations;
   `--no-promote` stages without promoting). On first bootstrap from legacy
   unsplit checkpoints, pre-`current.json` weights are snapshotted into
   `checkpoints/legacy_pre_promotion_backup/` (marked with
