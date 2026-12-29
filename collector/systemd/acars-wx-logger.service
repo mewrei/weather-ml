@@ -13,6 +13,17 @@ ExecStart=/usr/bin/python3 REPO_DIR/collector/acars_wx_logger.py
 Restart=always
 RestartSec=15
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Grant write access only to the state file directory (and local data root if not using SSH):
+# ReadWritePaths=/var/lib/acars-wx-logger
 
 [Install]
 WantedBy=multi-user.target

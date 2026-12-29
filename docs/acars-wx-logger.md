@@ -145,7 +145,25 @@ python3 collector/acars_wx_logger.py --db /path/to/hub/messages.db --dry-run
 
 Settings can also come from environment variables: `ACARS_WX_DB`,
 `ACARS_WX_DATA_ROOT`, `ACARS_WX_SSH_TARGET`, `ACARS_WX_REMOTE_DATA_ROOT`,
+`ACARS_WX_REMOTE_COMMAND`, `ACARS_WX_SSH_STRICT_HOST_KEY`,
 `ACARS_WX_STATE`, `ACARS_WX_INTERVAL`.
+
+### Hardening SSH appends (`acars_remote_append.py`)
+
+When writing over `--ssh-target`, restrict the dedicated SSH key on the
+collector/storage host with `authorized_keys` `command="...",restrict` pointing
+at `collector/acars_remote_append.py` (which validates that every target path
+resolves strictly inside `<data root>/live/YYYY/MM/DD/acars_wx.jsonl`):
+
+```text
+command="/usr/bin/python3 /opt/weather-ml/collector/acars_remote_append.py /mnt/weather-ml",restrict ssh-ed25519 AAAA...
+```
+
+Then set `ACARS_WX_REMOTE_COMMAND=forced` (or `--remote-command forced`) on the
+SDR host so `acars_wx_logger.py` streams validated JSON records on stdin without
+needing `python3 -c` shell access. `StrictHostKeyChecking=yes` is enforced by
+default (`ACARS_WX_SSH_STRICT_HOST_KEY=accept-new` may be used for initial TOFU
+provisioning).
 
 ### systemd unit (SDR host)
 
@@ -165,6 +183,17 @@ ExecStart=/usr/bin/python3 REPO_DIR/collector/acars_wx_logger.py
 Restart=always
 RestartSec=15
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Grant write access only to the state file directory (and local data root if not using SSH):
+# ReadWritePaths=/var/lib/acars-wx-logger
 
 [Install]
 WantedBy=multi-user.target
@@ -176,6 +205,7 @@ WantedBy=multi-user.target
 ACARS_WX_DB=/path/to/hub/messages.db
 ACARS_WX_SSH_TARGET=collector-host
 ACARS_WX_REMOTE_DATA_ROOT=/mnt/weather-ml
+ACARS_WX_REMOTE_COMMAND=forced
 ACARS_WX_STATE=/var/lib/acars-wx-logger/state.json
 ACARS_WX_INTERVAL=30
 ```

@@ -154,6 +154,93 @@ def run_tests():
         L.main(argv)
         lines3 = [x for f in files for x in f.read_text().splitlines()]
         check("e2e lost state does not duplicate", len(lines3) == 2, str(len(lines3)))
+
+        # L14: non-string SQLite columns (int label/flight, bytes msg_text) + malformed msg_time row do not stall polling
+        con = sqlite3.connect(db)
+        bad_and_typed_rows = [
+            row(4, "ACARS", 21, CASES[0][1].encode("utf-8"), t="not-a-timestamp"),
+            row(5, "ACARS", 21, CASES[0][1].encode("utf-8"), t=1798333500.0, flight=1234, tail=None),
+        ]
+        con.executemany(
+            "INSERT INTO messages VALUES (" + ",".join("?" * len(cols)) + ")",
+            [[r[c] for c in cols] for r in bad_and_typed_rows],
+        )
+        con.commit()
+        con.close()
+        check("dry-run survives malformed msg_time row", L.main(["--db", str(db), "--dry-run", "--from-id", "3"]) == 0)
+        L.main(argv)
+        st_after = json.loads(state.read_text())
+        check("malformed row advances last_id", st_after["last_id"] == 5, repr(st_after))
+        check("malformed row increments skipped_malformed", st_after.get("skipped_malformed") == 1, repr(st_after))
+        files_after = sorted(data.glob("live/*/*/*/acars_wx.jsonl"))
+        lines4 = [json.loads(x) for f in files_after for x in f.read_text().splitlines()]
+        check("non-string bytes/int weather row written after malformed row", len(lines4) == 3, str(len(lines4)))
+        row5 = [r for r in lines4 if r.get("hub_row_id") == 5][0]
+        check("int flight coerced to string", row5["flight"] == "1234" and row5["label"] == "21", repr(row5))
+
+        # M2: standalone acars_remote_append.py receiver + CLI stdin round-trip + deduplication
+        import subprocess
+        rem_spec = importlib.util.spec_from_file_location(
+            "acars_remote_append", REPO / "collector" / "acars_remote_append.py"
+        )
+        RA = importlib.util.module_from_spec(rem_spec)
+        rem_spec.loader.exec_module(RA)
+        remote_root = td / "remote_data"
+        proc_ra = subprocess.run(
+            [sys.executable, str(REPO / "collector" / "acars_remote_append.py"), str(remote_root)],
+            input=json.dumps(lines4),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        check("acars_remote_append CLI writes 3 records", proc_ra.stdout.strip() == "3", repr(proc_ra.stdout))
+        check("acars_remote_append deduplicates by hub_row_id", RA.append_records_from_list(remote_root, lines4) == 0)
+
+        # M2: append_remote rejects leading-dash SSH option injection, bad host-key modes, and builds forced command
+        rejected_dash = False
+        try:
+            L.append_remote("-oProxyCommand=evil", "/mnt/weather-ml", lines4[:1])
+        except ValueError:
+            rejected_dash = True
+        check("append_remote rejects leading-dash SSH target", rejected_dash)
+
+        rejected_hk = False
+        try:
+            L.append_remote("wx@storage-host", "/mnt/weather-ml", lines4[:1], strict_host_key="no")
+        except ValueError:
+            rejected_hk = True
+        check("append_remote rejects StrictHostKeyChecking=no", rejected_hk)
+
+        seen_cmds = []
+        orig_run = L.subprocess.run
+        try:
+            class _Done:
+                returncode = 0
+                stdout = "1\n"
+                stderr = ""
+
+            def _fake_run(cmd, **kw):
+                seen_cmds.append(cmd)
+                return _Done()
+
+            L.subprocess.run = _fake_run
+            w_forced = L.append_remote(
+                "wx@storage-host",
+                "/mnt/weather-ml",
+                lines4[:1],
+                remote_command="forced",
+                strict_host_key="yes",
+            )
+            check("append_remote forced mode returns count", w_forced == 1)
+            check(
+                "append_remote passes -- and StrictHostKeyChecking=yes and forced token",
+                "--" in seen_cmds[0]
+                and "StrictHostKeyChecking=yes" in seen_cmds[0]
+                and seen_cmds[0][-2:] == ["wx@storage-host", "acars-remote-append"],
+                repr(seen_cmds[0]),
+            )
+        finally:
+            L.subprocess.run = orig_run
     return results
 
 

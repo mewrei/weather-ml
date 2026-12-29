@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+events.json
+!events.example.json
+__pycache__/
+*.py[cod]
+*.log
+*.db
+*.sqlite*
+*.npz
+*.grib2*
+*.pt
+*.pkl
+.git/

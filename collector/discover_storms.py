@@ -539,7 +539,7 @@ def _scan_config_signature(coarse_minutes: int, fine_minutes: int, scout_dbz: fl
         f"{c.LAT_MIN:.4f},{c.LAT_MAX:.4f},{c.LON_MIN:.4f},{c.LON_MAX:.4f}|"
         f"{c.SITE_LAT},{c.SITE_LON}|{int(coarse_minutes)}|{int(fine_minutes)}|{float(scout_dbz):.1f}"
     )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha1(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def _existing_live_dates(data_dir: Path) -> set[str]:

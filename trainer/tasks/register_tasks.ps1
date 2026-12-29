@@ -15,13 +15,13 @@ Register-ScheduledTask -TaskName 'WeatherML-DailyTrain' -Action $dailyAction -Tr
     -Settings $dailySettings -Force `
     -Description 'Daily weather-ML training: NEXRAD gridding, Stage 1 LightGBM, Stage 2 U-Net, LM Studio VRAM handoff.'
 
-# 10-minute live inference + scoring at :04, :14, :24, :34, :44, :54 past each hour
+# 10-minute live inference + scoring at :07, :17, :27, :37, :47, :57 past each hour
 # (TaskName 'WeatherML-HourlyInfer' and run_hourly_inference.ps1 are kept for in-place re-registration)
 $inferAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
     -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Src\run_hourly_inference.ps1`"" `
     -WorkingDirectory $RepoTrainer
-$inferTrigger = New-ScheduledTaskTrigger -Daily -At '00:04'
-$inferTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:04' `
+$inferTrigger = New-ScheduledTaskTrigger -Daily -At '00:07'
+$inferTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:07' `
     -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
 $inferSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 8) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

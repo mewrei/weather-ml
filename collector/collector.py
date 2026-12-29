@@ -19,8 +19,8 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 import numpy as np
 
@@ -28,6 +28,18 @@ import numpy as np
 def _normalize_mqtt_topic(raw: str) -> str:
     val = (raw or "").strip()
     return "" if val.lower() in ("", "none", "off", "false", "0", "disabled") else val
+
+
+def _secret_env(name: str, default: str = "") -> str:
+    """Read secret from `<NAME>_FILE` (Docker/Podman/systemd secret file) if set, else `<NAME>`."""
+    file_var = f"{name}_FILE"
+    fp = os.environ.get(file_var, "").strip()
+    if fp:
+        try:
+            return Path(fp).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise SystemExit(f"unable to read secret file {file_var}={fp!r}: {exc}")
+    return os.environ.get(name, default).strip()
 
 
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
@@ -41,8 +53,9 @@ GOES_KEY_MAX_RETRIES = max(1, int(os.environ.get("GOES_KEY_MAX_RETRIES", "3")))
 HEALTHCHECK_MAX_AGE_SEC = max(120, int(os.environ.get("HEALTHCHECK_MAX_AGE_SEC", str(max(1800, LIVE_INTERVAL * 3)))))
 HEALTHCHECK_MAX_CONSECUTIVE_ERRORS = max(1, int(os.environ.get("HEALTHCHECK_MAX_CONSECUTIVE_ERRORS", "3")))
 NOTIFY_URL = os.environ.get("WEATHER_ML_NOTIFY_URL", "").strip()
-NOTIFY_TOKEN = os.environ.get("WEATHER_ML_NOTIFY_TOKEN", "").strip()
+NOTIFY_TOKEN = _secret_env("WEATHER_ML_NOTIFY_TOKEN")
 NOTIFY_FORMAT = os.environ.get("WEATHER_ML_NOTIFY_FORMAT", "auto").strip().lower()
+NOTIFY_REQUIRE_HTTPS = os.environ.get("WEATHER_ML_NOTIFY_REQUIRE_HTTPS", "0").strip().lower() in ("1", "true", "yes")
 ALERT_TOPIC = _normalize_mqtt_topic(os.environ.get("WEATHER_ML_ALERT_TOPIC", "weather-ml/alerts/collector"))
 HEARTBEAT_TOPIC = _normalize_mqtt_topic(os.environ.get("WEATHER_ML_HEARTBEAT_TOPIC", "weather-ml/heartbeat/collector"))
 
@@ -101,6 +114,43 @@ def discovered_events_path() -> Path:
     return Path(override) if override else (DATA / "historical" / "discovered_events.json")
 
 
+_EVENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_VALID_GOES_SATS = frozenset({16, 17, 18, 19})
+
+
+def validate_event_entry(ev: dict, *, historical_root: Path | None = None) -> dict:
+    """Validate an event catalog entry and ensure its target directory stays inside `historical/`."""
+    if not isinstance(ev, dict):
+        raise ValueError(f"event entry must be an object, got {type(ev).__name__}")
+    for key in ("name", "sat", "start", "hours"):
+        if key not in ev:
+            raise ValueError(f"event entry missing required key {key!r}")
+    name = str(ev.get("name", "")).strip()
+    if not _EVENT_NAME_RE.fullmatch(name) or ".." in Path(name).parts:
+        raise ValueError(f"invalid event name {name!r} (must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$)")
+    try:
+        sat = int(ev["sat"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid event sat {ev.get('sat')!r} for {name!r}") from exc
+    if sat not in _VALID_GOES_SATS:
+        raise ValueError(f"unsupported GOES satellite {sat!r} for {name!r}")
+    try:
+        hours = int(ev["hours"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid event hours {ev.get('hours')!r} for {name!r}") from exc
+    if not (1 <= hours <= 240):
+        raise ValueError(f"event hours {hours} out of allowed [1, 240] range for {name!r}")
+    try:
+        event_window_utc(ev)
+    except Exception as exc:
+        raise ValueError(f"invalid ISO-8601 event start {ev.get('start')!r} for {name!r}") from exc
+    hist_base = (historical_root or (DATA / "historical")).resolve(strict=False)
+    ev_dir = (hist_base / name).resolve(strict=False)
+    if ev_dir == hist_base or not ev_dir.is_relative_to(hist_base):
+        raise ValueError(f"event directory escapes historical root for {name!r}")
+    return ev
+
+
 def event_window_utc(ev: dict) -> tuple[datetime, datetime]:
     raw_s = str(ev["start"]).replace("Z", "+00:00")
     st = datetime.fromisoformat(raw_s)
@@ -124,7 +174,10 @@ def merge_event_catalogs(
     min_gap_hours: float = 2.0,
 ) -> list[dict]:
     """Preserve authoritative curated events first, then append non-overlapping discovered storm events."""
-    merged: list[dict] = list(curated_events)
+    merged: list[dict] = []
+    for cur in curated_events:
+        validate_event_entry(cur)
+        merged.append(cur)
     for cand in discovered_events:
         if not isinstance(cand, dict):
             continue
@@ -133,6 +186,7 @@ def merge_event_catalogs(
         if not all(k in cand for k in ("name", "sat", "start", "hours")):
             continue
         try:
+            validate_event_entry(cand)
             if any(events_overlap(cand, prev, buffer_hours=min_gap_hours) for prev in merged):
                 continue
         except Exception:
@@ -145,11 +199,17 @@ def load_events_catalog(*, allow_missing_base: bool = False, include_discovered:
     events: list[dict] = []
     if EVENTS.is_file():
         events = json.loads(EVENTS.read_text(encoding="utf-8"))
+        if not isinstance(events, list):
+            raise SystemExit(f"events catalog {EVENTS} must be a JSON array")
         for ev in events:
-            if "YYYY" in str(ev.get("start", "")):
+            if isinstance(ev, dict) and "YYYY" in str(ev.get("start", "")):
                 raise SystemExit(
                     f"events catalog {EVENTS} still contains placeholder timestamps ({ev.get('name')!r}); replace with real UTC event windows"
                 )
+            try:
+                validate_event_entry(ev)
+            except ValueError as exc:
+                raise SystemExit(f"invalid event entry in {EVENTS}: {exc}")
     elif not allow_missing_base:
         raise SystemExit(
             f"events catalog not found at {EVENTS}; copy collector/events.example.json to collector/events.json and edit it"
@@ -189,7 +249,7 @@ import goes_align
 import hrit_ingest
 
 ABI_CROP_MARGIN_RAD = 1.5e-4  # ~2 ABI 2 km pixels of bilinear safety margin around domain perimeter
-LIVE_ALIGN_OFFSET_SEC = int(os.environ.get("LIVE_ALIGN_OFFSET_SEC", "90"))
+LIVE_ALIGN_OFFSET_SEC = int(os.environ.get("LIVE_ALIGN_OFFSET_SEC", "330"))
 MRMS_MAX_CATCHUP_HOURS = max(3, int(os.environ.get("MRMS_MAX_CATCHUP_HOURS", "24")))
 MRMS_AUX_RETRY_MINUTES = max(10, int(os.environ.get("MRMS_AUX_RETRY_MINUTES", "90")))
 _GOES_EXPECTED_LON0_RAW = os.environ.get("GOES_EXPECTED_LON0", "-75.2").strip()
@@ -379,11 +439,27 @@ def _os_replace_retry(src, dst, retries=5, delay_s=0.05):
     raise last_err
 
 
+import gzip
+import tempfile
+
+
 def atomic_write_text(path, text):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    _os_replace_retry(tmp, path)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    tmp = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _os_replace_retry(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def nonempty(path):
@@ -567,16 +643,28 @@ def live_librewxr(now):
 
 
 # ---------------------------------------------------------------- local Ambient Weather station (MQTT)
+MQTT_TLS = (
+    os.environ.get("MQTT_TLS", os.environ.get("WEATHER_ML_MQTT_TLS", "0")).strip().lower()
+    in ("1", "true", "yes")
+)
+MQTT_CA_FILE = (os.environ.get("MQTT_CA_FILE") or os.environ.get("WEATHER_ML_MQTT_CA_FILE") or "").strip() or None
+MQTT_CERT_FILE = (os.environ.get("MQTT_CERT_FILE") or os.environ.get("WEATHER_ML_MQTT_CERT_FILE") or "").strip() or None
+MQTT_KEY_FILE = (os.environ.get("MQTT_KEY_FILE") or os.environ.get("WEATHER_ML_MQTT_KEY_FILE") or "").strip() or None
 MQTT_HOST = os.environ.get("MQTT_HOST", "")
-MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "8883" if MQTT_TLS else "1883"))
 MQTT_USERNAME = os.environ.get("MQTT_USERNAME") or None
-MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD") or None
+MQTT_PASSWORD = _secret_env("MQTT_PASSWORD") or None
 # ambientWeather2mqtt publishes HA-discovery per-sensor states, not one JSON blob
 MQTT_STATION_ID = os.environ.get("MQTT_STATION_ID", "").strip()  # station ID used in the HA discovery topics
 MQTT_TOPIC = os.environ.get("MQTT_TOPIC", "").strip() or (
     f"homeassistant/sensor/{MQTT_STATION_ID}/+/state" if MQTT_STATION_ID else "")
 MQTT_FLUSH_DELAY = float(os.environ.get("MQTT_FLUSH_DELAY", "8"))
 MQTT_FIELD_MAX_AGE_SEC = max(60.0, float(os.environ.get("MQTT_FIELD_MAX_AGE_SEC", "1800")))
+MQTT_MAX_PAYLOAD_BYTES = max(64, int(os.environ.get("MQTT_MAX_PAYLOAD_BYTES", "512")))
+MQTT_MAX_FIELDS = max(16, int(os.environ.get("MQTT_MAX_FIELDS", "128")))
+
+_MQTT_SENSOR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MQTT_RESERVED_KEYS = frozenset({"received_utc", "eventDate", "station_id"})
 
 _station_lock = __import__("threading").Lock()
 _station = {"event": None, "fields": {}, "field_ts": {}, "timer": None, "written": set()}
@@ -588,6 +676,30 @@ def _coerce(v):
         return int(f) if f.is_integer() and "." not in v else f
     except (TypeError, ValueError):
         return v
+
+
+def _sanitize_log_val(val, max_len: int = 48) -> str:
+    if val is None:
+        return "None"
+    cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in str(val)).strip()
+    return cleaned[:max_len]
+
+
+def _parse_valid_event_date(raw: str) -> datetime | None:
+    if not raw or len(raw) > 64 or any(ord(ch) < 32 for ch in raw):
+        return None
+    try:
+        dt_val = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt_val.replace(tzinfo=timezone.utc) if dt_val.tzinfo is None else dt_val.astimezone(timezone.utc)
+
+
+def _configure_mqtt_client_security(client) -> None:
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    if MQTT_TLS and hasattr(client, "tls_set"):
+        client.tls_set(ca_certs=MQTT_CA_FILE, certfile=MQTT_CERT_FILE, keyfile=MQTT_KEY_FILE)
 
 
 def _prune_stale_station_fields_unlocked(now_mono: float, max_age_sec: float | None = None) -> list[str]:
@@ -616,19 +728,31 @@ def _station_flush(event, *, now_mono: float | None = None):
         if len(_station["written"]) > 500:
             _station["written"] = set(sorted(_station["written"])[-100:])
     now = utcnow()
-    try:
-        day = datetime.fromisoformat(event.replace("Z", "+00:00")).astimezone(timezone.utc)
-    except Exception:
-        day = now
-    rec = {"received_utc": now.isoformat(), "eventDate": event, "station_id": MQTT_STATION_ID, **fields}
+    parsed_day = _parse_valid_event_date(str(event))
+    day = parsed_day if parsed_day is not None else now
+    safe_fields = {
+        k: v
+        for k, v in fields.items()
+        if k not in _MQTT_RESERVED_KEYS and _MQTT_SENSOR_RE.fullmatch(str(k))
+    }
+    rec = {
+        **safe_fields,
+        "received_utc": now.isoformat(),
+        "eventDate": event,
+        "station_id": MQTT_STATION_ID,
+    }
     path = DATA / "live" / f"{day:%Y/%m/%d}" / "local_station.jsonl"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as f:
+        with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
-        log(f"  station logged {path.relative_to(DATA)} eventDate={event} "
-            f"temp={fields.get('temperatureOutdoor')} dew={fields.get('dewpoint')} "
-            f"rh={fields.get('humidityOutdoor')} baro={fields.get('barometricPressureRelative')}")
+        log(
+            f"  station logged {path.relative_to(DATA)} eventDate={_sanitize_log_val(event)} "
+            f"temp={_sanitize_log_val(safe_fields.get('temperatureOutdoor'))} "
+            f"dew={_sanitize_log_val(safe_fields.get('dewpoint'))} "
+            f"rh={_sanitize_log_val(safe_fields.get('humidityOutdoor'))} "
+            f"baro={_sanitize_log_val(safe_fields.get('barometricPressureRelative'))}"
+        )
     except Exception as e:
         log(f"  station write ERROR: {type(e).__name__}: {e}")
 
@@ -639,10 +763,26 @@ def _station_on_message(client, userdata, msg, *, recv_mono: float | None = None
     if len(parts) < 5 or parts[-1] != "state":
         return
     sensor = parts[-2]
-    value = msg.payload.decode("utf-8", "replace").strip()
+    if not _MQTT_SENSOR_RE.fullmatch(sensor):
+        return
+    if sensor in _MQTT_RESERVED_KEYS and sensor != "eventDate":
+        return
+    raw_payload = msg.payload if isinstance(msg.payload, (bytes, bytearray)) else str(msg.payload).encode("utf-8", "replace")
+    if len(raw_payload) > MQTT_MAX_PAYLOAD_BYTES:
+        return
+    raw_str = raw_payload.decode("utf-8", "replace").strip()
+    if any(ord(ch) < 32 for ch in raw_str):
+        return
+    value = raw_str
+    if sensor == "eventDate" and _parse_valid_event_date(value) is None:
+        return
     ts_mono = time.monotonic() if recv_mono is None else float(recv_mono)
     flush_now = None
     with _station_lock:
+        if sensor != "eventDate" and sensor not in _station["fields"] and len(_station["fields"]) >= MQTT_MAX_FIELDS:
+            _prune_stale_station_fields_unlocked(ts_mono)
+            if len(_station["fields"]) >= MQTT_MAX_FIELDS:
+                return
         if sensor == "eventDate":
             prev = _station["event"]
             if prev and prev != value and prev not in _station["written"]:
@@ -677,8 +817,7 @@ def _station_thread():
     while True:
         try:
             client, _api_ver = _create_mqtt_client(mqtt, "weather-ml-collector")
-            if MQTT_USERNAME:
-                client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+            _configure_mqtt_client_security(client)
 
             def on_connect(c, u, flags, reason_code, *a):
                 ok = (reason_code == 0) if isinstance(reason_code, int) else (not bool(getattr(reason_code, "is_failure", False)))
@@ -714,10 +853,7 @@ def start_station_logger():
     t.start()
 
 
-
 # ---------------------------------------------------------------- MRMS radar labels (+ NEXRAD Level II for pre-MRMS events)
-import gzip
-import tempfile
 
 MRMS_BUCKET = "noaa-mrms-pds"
 MRMS_PRODUCTS = {
@@ -980,9 +1116,10 @@ def mrms_slot_save(slot, out_file, refresh=False):
         t_vals = list(product_times.values())
         max_skew_s = float((max(t_vals) - min(t_vals)).total_seconds())
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{out_file.name}.tmp.", dir=str(out_file.parent))
+    tmp = Path(tmp_str)
     try:
-        with open(tmp, "wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
             np.savez_compressed(
                 fh,
                 schema_version=np.int32(2),
@@ -1002,6 +1139,8 @@ def mrms_slot_save(slot, out_file, refresh=False):
                     "precip_flag: int8, -3 = missing/unavailable"
                 ),
             )
+            fh.flush()
+            os.fsync(fh.fileno())
         _os_replace_retry(tmp, out_file)
     except Exception:
         try:
@@ -1197,8 +1336,9 @@ def nexrad_list_day(day):
 
 
 def nexrad_backfill_event(ev):
-    name = ev["name"]
-    start = datetime.fromisoformat(ev["start"]).replace(tzinfo=timezone.utc)
+    validate_event_entry(ev)
+    name = str(ev["name"]).strip()
+    start = datetime.fromisoformat(str(ev["start"]).replace("Z", "+00:00")).astimezone(timezone.utc)
     end = start + timedelta(hours=int(ev["hours"]))
     out_dir = DATA / "historical" / name / "nexrad"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1216,21 +1356,30 @@ def nexrad_backfill_event(ev):
             chosen[best[1]] = best[0]
     saved = skipped = failed = 0
     for k in sorted(chosen):
-        out = out_dir / k.rsplit("/", 1)[-1]
+        bname = Path(k.rsplit("/", 1)[-1]).name
+        if not bname or bname in (".", ".."):
+            continue
+        out = out_dir / bname
         if out.exists() and out.stat().st_size > 0:
             skipped += 1
             continue
-        tmp = out_dir / f".{out.name}.tmp.{os.getpid()}"
+        tmp = None
         try:
             data = fs().cat(k)
-            tmp.write_bytes(data)
+            fd, tmp_str = tempfile.mkstemp(prefix=f".{out.name}.tmp.", dir=str(out_dir))
+            tmp = Path(tmp_str)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
             _os_replace_retry(tmp, out)
             saved += 1
         except Exception as e:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             failed += 1
             log(f"  NEXRAD ERROR {k}: {type(e).__name__}: {e}")
     on_disk = len([p for p in out_dir.iterdir() if not p.name.startswith(".")])
@@ -1248,8 +1397,9 @@ def nexrad_backfill_event(ev):
 
 
 def mrms_backfill_event(ev):
-    name = ev["name"]
-    start = datetime.fromisoformat(ev["start"]).replace(tzinfo=timezone.utc)
+    validate_event_entry(ev)
+    name = str(ev["name"]).strip()
+    start = datetime.fromisoformat(str(ev["start"]).replace("Z", "+00:00")).astimezone(timezone.utc)
     end = start + timedelta(hours=int(ev["hours"]))
     out_dir = DATA / "historical" / name / "mrms"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1362,7 +1512,15 @@ def _ensure_mqtt_publisher(mqtt_mod=None):
 
     if mqtt_mod is None:
         import paho.mqtt.client as mqtt_mod  # type: ignore[no-redef]
-    cfg_key = (MQTT_HOST, int(MQTT_PORT), MQTT_USERNAME or "", MQTT_PASSWORD or "")
+    cfg_key = (
+        MQTT_HOST,
+        int(MQTT_PORT),
+        MQTT_USERNAME or "",
+        MQTT_PASSWORD or "",
+        bool(MQTT_TLS),
+        MQTT_CA_FILE or "",
+        MQTT_CERT_FILE or "",
+    )
     with _mqtt_pub_lock:
         cur = _mqtt_pub_state.get("client")
         evt = _mqtt_pub_state.get("connected_evt")
@@ -1384,8 +1542,7 @@ def _ensure_mqtt_publisher(mqtt_mod=None):
 
     conn_evt = threading.Event()
     client, _ver = _create_mqtt_client(mqtt_mod, f"weather-ml-collector-notify-{os.getpid()}")
-    if MQTT_USERNAME:
-        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    _configure_mqtt_client_security(client)
 
     def _on_pub_connect(c, u, flags, reason_code, *a):
         ok = (reason_code == 0) if isinstance(reason_code, int) else (not bool(getattr(reason_code, "is_failure", False)))
@@ -1429,11 +1586,83 @@ def _publish_mqtt_message(topic: str, payload: dict, retain: bool = False, *, mq
         return False
 
 
+_URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+@)")
+_UNC_BACKSLASH_RE = re.compile(r"\\\\[A-Za-z0-9_.-]+\\[^\s\"']+")
+_UNC_SLASH_RE = re.compile(r"(?<![A-Za-z0-9+.-]:)//[A-Za-z0-9_.-]+/[^\s\"']+")
+_WIN_DRIVE_RE = re.compile(r"\b[A-Za-z]:\\[^\s\"']+")
+_UNIX_USER_PATH_RE = re.compile(r"/(?:home|Users)/[^/\s\"']+(?:/[^\s\"']*)?")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_notify_http_token_warned: set[str] = set()
+
+
+def redact_alert_text(text: str) -> str:
+    """Scrub URL userinfo, UNC shares, and local user/data-root paths from outbound webhook messages."""
+    s = str(text or "")
+    s = _URL_CRED_RE.sub(r"\1<redacted>@", s)
+    s = _UNC_BACKSLASH_RE.sub("<unc-path>", s)
+    s = _UNC_SLASH_RE.sub("<unc-path>", s)
+    s = _WIN_DRIVE_RE.sub("<local-path>", s)
+    s = _UNIX_USER_PATH_RE.sub("<user-path>", s)
+    data_str = str(DATA)
+    if data_str and data_str != "/" and data_str in s:
+        s = s.replace(data_str, "<data-root>")
+    return s
+
+
+def _redact_alert_details(obj):
+    if isinstance(obj, str):
+        return redact_alert_text(obj)
+    if isinstance(obj, dict):
+        return {str(k): _redact_alert_details(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_redact_alert_details(v) for v in obj]
+    return obj
+
+
+class _SafeNotifyRedirectHandler(HTTPRedirectHandler):
+    """Allow only http/https redirects, block https->http downgrades, and strip Authorization across origins."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_parts = urlsplit(req.full_url)
+        new_parts = urlsplit(newurl)
+        new_scheme = (new_parts.scheme or "").lower()
+        old_scheme = (old_parts.scheme or "").lower()
+        if new_scheme not in ("http", "https"):
+            raise URLError(f"refusing redirect to disallowed scheme {new_scheme!r}")
+        if old_scheme == "https" and new_scheme != "https":
+            raise URLError("refusing https->http redirect downgrade")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if (old_scheme, (old_parts.netloc or "").lower()) != (new_scheme, (new_parts.netloc or "").lower()):
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for k in list(hdr_dict.keys()):
+                    if k.lower() == "authorization":
+                        hdr_dict.pop(k, None)
+        return new_req
+
+
+def _validate_notify_url(url: str, *, auth_configured: bool) -> tuple[bool, str]:
+    parts = urlsplit(str(url or "").strip())
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return False, f"unsupported notification URL scheme {scheme!r} (only http/https allowed)"
+    if scheme == "http" and auth_configured and host not in _LOOPBACK_HOSTS:
+        if NOTIFY_REQUIRE_HTTPS:
+            return False, "refusing bearer credentials over non-loopback http:// (WEATHER_ML_NOTIFY_REQUIRE_HTTPS enabled)"
+        if host not in _notify_http_token_warned:
+            _notify_http_token_warned.add(host)
+            log(f"WARNING: sending WEATHER_ML_NOTIFY_TOKEN over unencrypted http://{host}; prefer https://")
+    return True, "ok"
+
+
 def send_collector_alert(title: str, message: str, severity: str = "error", details: dict | None = None) -> dict:
     """Best-effort failure/recovery alert via MQTT and/or HTTP webhook/ntfy (never raises)."""
     sent = {"mqtt": False, "http": False}
+    ts_iso = utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     payload = {
-        "timestamp_utc": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp_utc": ts_iso,
         "component": "collector",
         "severity": severity,
         "title": title,
@@ -1444,6 +1673,20 @@ def send_collector_alert(title: str, message: str, severity: str = "error", deta
         sent["mqtt"] = _publish_mqtt_message(ALERT_TOPIC, payload, retain=False)
     if NOTIFY_URL:
         try:
+            ok_url, reason_url = _validate_notify_url(NOTIFY_URL, auth_configured=bool(NOTIFY_TOKEN))
+            if not ok_url:
+                log(f"  WARNING: skipping HTTP alert ({reason_url})")
+                return sent
+            safe_title = redact_alert_text(title)
+            safe_msg = redact_alert_text(message)
+            http_payload = {
+                "timestamp_utc": ts_iso,
+                "component": "collector",
+                "severity": severity,
+                "title": safe_title,
+                "message": safe_msg,
+                "details": _redact_alert_details(details or {}),
+            }
             use_json = NOTIFY_FORMAT == "json" or (
                 NOTIFY_FORMAT == "auto"
                 and any(tok in NOTIFY_URL.lower() for tok in ("webhook", "discord", "slack", "hooks.", "/json"))
@@ -1453,13 +1696,17 @@ def send_collector_alert(title: str, message: str, severity: str = "error", deta
                 headers["Authorization"] = f"Bearer {NOTIFY_TOKEN}"
             if use_json:
                 headers["Content-Type"] = "application/json; charset=utf-8"
-                body = json.dumps({"text": f"[{severity.upper()}] {title}: {message}", **payload}, default=str).encode("utf-8")
+                body = json.dumps(
+                    {"text": f"[{severity.upper()}] {safe_title}: {safe_msg}", **http_payload},
+                    default=str,
+                ).encode("utf-8")
             else:
-                headers["Title"] = title[:120]
+                headers["Title"] = safe_title[:120]
                 headers["Priority"] = "high" if severity == "error" else "default"
                 headers["Tags"] = "rotating_light" if severity == "error" else "white_check_mark"
-                body = message.encode("utf-8")
-            with urlopen(Request(NOTIFY_URL, data=body, headers=headers, method="POST"), timeout=8) as resp:
+                body = safe_msg.encode("utf-8")
+            opener = build_opener(_SafeNotifyRedirectHandler())
+            with opener.open(Request(NOTIFY_URL, data=body, headers=headers, method="POST"), timeout=8) as resp:
                 sent["http"] = 200 <= resp.status < 300
         except Exception:
             sent["http"] = False
@@ -1672,9 +1919,10 @@ def next_clock_aligned_sleep_sec(
 
 # ---------------------------------------------------------------- backfill
 def backfill_event(ev):
-    name = ev["name"]
+    validate_event_entry(ev)
+    name = str(ev["name"]).strip()
     sat = int(ev["sat"])
-    start = datetime.fromisoformat(ev["start"]).replace(tzinfo=timezone.utc)
+    start = datetime.fromisoformat(str(ev["start"]).replace("Z", "+00:00")).astimezone(timezone.utc)
     hours = int(ev["hours"])
     ev_dir = DATA / "historical" / name
     goes_dir = ev_dir / "goes"
