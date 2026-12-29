@@ -248,3 +248,7 @@ needed.
 python3 scripts/test_acars_wx_logger.py
 python3 scripts/regression_test.py --collector-only   # includes the logger tests
 ```
+
+Parser fixtures use invented open-ocean positions and placeholder fix names
+(`FIXAA`, `FIXAB`, …). Do not paste receiver logs or local navigation fixes
+into the repository.
