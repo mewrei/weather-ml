@@ -38,6 +38,8 @@ Before finishing, audit the tree:
 ```bash
 python scripts/privacy_check.py
 python scripts/test_privacy_check.py
+# Deploy regression hosts may lack git; privacy git cases then skip unless
+# WEATHER_ML_REQUIRE_GIT_TESTS=1 is set (CI).
 git grep -n -I -E '172\.20\.|192\.168\.|\b10\.[0-9]+\.[0-9]+\.[0-9]+' -- .
 git grep -n -I -E '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' -- .
 git grep -n -I -i -E 'password|token|secret|api_key|bearer ' -- .
