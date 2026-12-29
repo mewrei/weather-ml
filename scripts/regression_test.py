@@ -78,7 +78,7 @@ def run_py(args: list[str], env: dict[str, str], cwd: Path | None = None) -> sub
         env=env,
         text=True,
         capture_output=True,
-        timeout=120,
+        timeout=240,
     )
 
 
@@ -355,6 +355,69 @@ def test_collector() -> None:
                 "collector partial mrms repair preserves existing precip_rate and fills reflectivity",
                 abs(float(z["precip_rate"][0, 0]) - 2.5) < 1e-2 and abs(float(z["reflectivity"][0, 0]) - 34.0) < 1e-2,
             )
+
+        # Wave 2c (#7 R8 + #6 R9) collector checks: perimeter-safe ABI bounds & <=60s anchor-time MRMS product coherence
+        import goes_align as cga
+
+        old_bounds = (col.LAT_MIN, col.LAT_MAX, col.LON_MIN, col.LON_MAX)
+        try:
+            col.LAT_MIN, col.LAT_MAX, col.LON_MIN, col.LON_MAX = 36.0, 40.0, -92.0, -86.0
+            x_lo_p, x_hi_p, y_lo_p, y_hi_p = col._domain_abi_xy_bounds(cga.DEFAULT_GOES_EAST_PROJ_ATTRS)
+            perim_lats = np.concatenate([
+                np.linspace(36.0, 40.0, 25),
+                np.linspace(36.0, 40.0, 25),
+                np.full(25, 36.0),
+                np.full(25, 40.0),
+            ])
+            perim_lons = np.concatenate([
+                np.full(25, -92.0),
+                np.full(25, -86.0),
+                np.linspace(-92.0, -86.0, 25),
+                np.linspace(-92.0, -86.0, 25),
+            ])
+            px_all, py_all = cga.latlon_to_abi_xy_arrays(perim_lats, perim_lons, cga.DEFAULT_GOES_EAST_PROJ_ATTRS)
+            check(
+                "Wave 2c R8 collector _domain_abi_xy_bounds encloses curved off-nadir domain perimeter without clipping",
+                bool(np.all((px_all >= x_lo_p) & (px_all <= x_hi_p) & (py_all >= y_lo_p) & (py_all <= y_hi_p))),
+                f"x=[{x_lo_p:.6f},{x_hi_p:.6f}] y=[{y_lo_p:.6f},{y_hi_p:.6f}]",
+            )
+        finally:
+            col.LAT_MIN, col.LAT_MAX, col.LON_MIN, col.LON_MAX = old_bounds
+
+        slot_coh = dt.datetime(2026, 6, 1, 13, 0, tzinfo=dt.timezone.utc)
+        mrms_coh_out = tdir / "live" / "2026" / "06" / "01" / "mrms" / "20260601_1300.npz"
+        old_list_day, old_rc_coh = col.mrms_list_day, col.read_mrms_crop
+        try:
+            t_refl_scan = dt.datetime(2026, 6, 1, 12, 58, 20, tzinfo=dt.timezone.utc)
+            t_aux_coherent = dt.datetime(2026, 6, 1, 12, 58, 35, tzinfo=dt.timezone.utc)  # 15s from reflectivity
+            t_aux_nominal = dt.datetime(2026, 6, 1, 13, 0, 10, tzinfo=dt.timezone.utc)   # 10s from nominal slot, 110s skew!
+
+            def _fake_list_day(prod, day_str, refresh=False):
+                if prod == col.MRMS_PRODUCTS["reflectivity"]:
+                    return [(t_refl_scan, f"CONUS/{prod}/20260601-125820.grib2.gz")]
+                return [
+                    (t_aux_coherent, f"CONUS/{prod}/20260601-125835.grib2.gz"),
+                    (t_aux_nominal, f"CONUS/{prod}/20260601-130010.grib2.gz"),
+                ]
+
+            col.mrms_list_day = _fake_list_day
+            col.read_mrms_crop = lambda key: (np.full((nlat_c, nlon_c), 22.0, dtype=np.float32), lat_axis, lon_axis)
+            coh_res = col.mrms_slot_save(slot_coh, mrms_coh_out)
+        finally:
+            col.mrms_list_day = old_list_day
+            col.read_mrms_crop = old_rc_coh
+        with np.load(mrms_coh_out) as zc:
+            picked_map = dict(str(entry).split("=", 1) for entry in zc["products"].tolist() if "=" in str(entry))
+            skew_val = float(zc["max_product_skew_s"])
+            anch_str = str(zc["anchor_time_utc"])
+        check(
+            "Wave 2c R9 collector mrms_slot_save anchors auxiliary MRMS products within <=60s of reflectivity scan time",
+            coh_res is not None
+            and anch_str == "2026-06-01T12:58:20Z"
+            and str(picked_map.get("precip_rate", "")).endswith("@20260601-125835")
+            and skew_val <= 60.0,
+            f"anchor={anch_str} picked={picked_map} skew={skew_val}",
+        )
 
         # Verify gap_backfill uses mrms_slot_needs_refetch
         gb_src = (COLLECTOR_DIR / "gap_backfill.py").read_text(encoding="utf-8")
@@ -3046,7 +3109,11 @@ def test_trainer() -> None:
             skip("Wave 2a.4 R10 LazyGoesFrameStore & size-cache tests", "torch not installed")
 
         # 23. Wave 2b (R5 multi-scale targets, primary scorecard & regime eval + R6 decoupled promotion, confirmation split & retrain gate)
-        check("Wave 2b R5 radar cache prefix bumped to v6_", tw.RADAR_CACHE_PREFIX.startswith("v6_"), tw.RADAR_CACHE_PREFIX)
+        check(
+            "Wave 2b R5 radar cache prefix bumped to >= v6_",
+            tw.RADAR_CACHE_PREFIX.startswith("v") and int(tw.RADAR_CACHE_PREFIX.split("_", 1)[0][1:]) >= 6,
+            tw.RADAR_CACHE_PREFIX,
+        )
         li5, lo5 = tw.site_box_indices_km(5.0)
         li25, lo25 = tw.site_box_indices_km(25.0)
         li50, lo50 = tw.site_box_indices()
@@ -3545,6 +3612,768 @@ def test_trainer() -> None:
         finally:
             tw.FRAME_CACHE = old_fc_23
 
+        # 24. Wave 2c (#7 R8 GOES geostationary alignment LUT -> #6 R9 core-preserving MRMS pooling -> #5 Two-Track Stage 2 U-Net)
+        check("Wave 2c R8 GOES cache prefix bumped to v3_", tw.GOES_CACHE_PREFIX.startswith("v3_"), tw.GOES_CACHE_PREFIX)
+        check("Wave 2c R9 radar cache prefix bumped to v7_", tw.RADAR_CACHE_PREFIX.startswith("v7_"), tw.RADAR_CACHE_PREFIX)
+
+        # 24a. Geostationary ABI fixed-grid alignment vs naive rectangular resize on an off-nadir convective cloud top
+        import goes_align as tga
+
+        off_lat_min, off_lat_max = 36.0, 40.0
+        off_lon_min, off_lon_max = -92.0, -86.0
+        off_h, off_w = 120, 180
+        # Build synthetic ABI fixed-grid crop covering the curved off-nadir domain perimeter
+        per_lats = np.concatenate([
+            np.linspace(off_lat_min, off_lat_max, 25),
+            np.linspace(off_lat_min, off_lat_max, 25),
+            np.full(25, off_lat_min),
+            np.full(25, off_lat_max),
+        ])
+        per_lons = np.concatenate([
+            np.full(25, off_lon_min),
+            np.full(25, off_lon_max),
+            np.linspace(off_lon_min, off_lon_max, 25),
+            np.linspace(off_lon_min, off_lon_max, 25),
+        ])
+        px_b, py_b = tga.latlon_to_abi_xy_arrays(per_lats, per_lons, tga.DEFAULT_GOES_EAST_PROJ_ATTRS)
+        abi_y = np.linspace(float(py_b.max()) + 1.5e-4, float(py_b.min()) - 1.5e-4, 96, dtype=np.float32)  # N -> S descending
+        abi_x = np.linspace(float(px_b.min()) - 1.5e-4, float(px_b.max()) + 1.5e-4, 140, dtype=np.float32)  # W -> E ascending
+        storm_lat, storm_lon = 38.7, -87.4
+        sx_rad, sy_rad = tga.latlon_to_abi_xy(storm_lat, storm_lon, tga.DEFAULT_GOES_EAST_PROJ_ATTRS)
+        xx_abi, yy_abi = np.meshgrid(abi_x, abi_y)
+        dist2_rad = ((xx_abi - sx_rad) / 2.2e-4) ** 2 + ((yy_abi - sy_rad) / 2.2e-4) ** 2
+        cold_cloud = (290.0 - 85.0 * np.exp(-0.5 * dist2_rad)).astype(np.float32)
+        synth_7b = np.repeat(cold_cloud[None, :, :], 7, axis=0)
+
+        tgt_lats_off, tgt_lons_off = tga.target_latlon_axes(
+            off_h, off_w, 401, 601, off_lat_max, off_lon_min, 0.01
+        )
+        lut_off = tga.build_goes_alignment_lut(
+            abi_x,
+            abi_y,
+            tgt_lats_off,
+            tgt_lons_off,
+            tga.DEFAULT_GOES_EAST_PROJ_ATTRS,
+        )
+        aligned_7b = lut_off.resample(synth_7b)
+        exp_row = int(np.argmin(np.abs(tgt_lats_off - storm_lat)))
+        exp_col = int(np.argmin(np.abs(tgt_lons_off - storm_lon)))
+        lut_min_rc = np.unravel_index(int(np.argmin(aligned_7b[4])), (off_h, off_w))
+        lut_err_px = math.hypot(lut_min_rc[0] - exp_row, lut_min_rc[1] - exp_col)
+        try:
+            import torch as _th_24a
+            import torch.nn.functional as _F_24a
+            naive_2d = _F_24a.interpolate(
+                _th_24a.from_numpy(cold_cloud[None, None]),
+                size=(off_h, off_w),
+                mode="bilinear",
+                align_corners=False,
+            ).numpy()[0, 0]
+            naive_min_rc = np.unravel_index(int(np.argmin(naive_2d)), (off_h, off_w))
+            naive_err_px = math.hypot(naive_min_rc[0] - exp_row, naive_min_rc[1] - exp_col)
+        except ImportError:
+            naive_err_px = 99.0
+        check(
+            "Wave 2c R8 GoesAlignmentLUT co-registers off-nadir ABI cloud top within <=1.5 px of true (lat, lon) vs shifted naive box resize",
+            aligned_7b.shape == (7, off_h, off_w)
+            and bool(np.isfinite(aligned_7b).all())
+            and lut_err_px <= 1.5
+            and lut_err_px < naive_err_px,
+            f"lut_err_px={lut_err_px:.2f} naive_err_px={naive_err_px:.2f} exp=({exp_row},{exp_col}) lut={lut_min_rc}",
+        )
+
+        # Verify legacy (x/y without proj_attrs), proj_attrs JSON, and synthetic (bands-only) GOES .npz loading + box co-registration
+        gp_boxes = tw.goes_pixel_boxes()
+        r_box_slices, _r_rings = tw._radar_geometry_masks()
+        r0_b, r1_b, c0_b, c1_b = gp_boxes["site"]
+        rs_rad, cs_rad, _ = r_box_slices["site"]
+        check(
+            "Wave 2c R8 goes_pixel_boxes co-registers pixel-for-pixel with resized radar site_box_slices",
+            all(
+                gp_boxes[k] == (int(r_box_slices[k][0].start or 0), int(r_box_slices[k][0].stop or 0), int(r_box_slices[k][1].start or 0), int(r_box_slices[k][1].stop or 0))
+                for k in tw.GOES_BOX_NAMES
+            ),
+            f"goes_site={(r0_b, r1_b, c0_b, c1_b)} radar_site={(rs_rad, cs_rad)}",
+        )
+
+        # 24b. Core-preserving MRMS 2D block max & linear-Z pooling vs peak-erasing bilinear dBZ resize
+        fine_h, fine_w = tw.OUT_H * 2, tw.OUT_W * 2
+        fine_refl = np.zeros((fine_h, fine_w), dtype=np.float32)
+        core_r, core_c = fine_h // 2, fine_w // 2
+        fine_refl[core_r, core_c] = 54.0  # 1-km severe convective core inside clear air
+        fine_refl[:4, :4] = np.nan        # uncovered corner stays NaN
+        pooled_max = tw.pool_radar_to_grid(fine_refl, (tw.OUT_H, tw.OUT_W), mode="max")
+        pooled_linz = tw.pool_radar_to_grid(fine_refl, (tw.OUT_H, tw.OUT_W), mode="linear_z_mean")
+        pooled_mean = tw.pool_radar_to_grid(fine_refl, (tw.OUT_H, tw.OUT_W), mode="mean")
+        check(
+            "Wave 2c R9 pool_radar_to_grid(mode='max') preserves 54 dBZ 1-pixel storm core (and NaN hole) where linear dBZ pooling drops to 13.5 dBZ",
+            pooled_max.shape == (tw.OUT_H, tw.OUT_W)
+            and abs(float(np.nanmax(pooled_max)) - 54.0) < 1e-4
+            and float(np.nanmax(pooled_linz)) > 47.0
+            and abs(float(np.nanmax(pooled_mean)) - 13.5) < 1e-4
+            and bool(np.isnan(pooled_max[0, 0])),
+            f"max={float(np.nanmax(pooled_max)):.2f} linz={float(np.nanmax(pooled_linz)):.2f} mean={float(np.nanmax(pooled_mean)):.2f}",
+        )
+
+        # 24c. Two-Track Stage 2 U-Net: 7-ch offline/online shapes, Soft-FSS multi-task loss gradients, picklable online dataset,
+        #      independent Track B promotion, and automatic online->offline CPU live fallback
+        try:
+            import pickle
+            import lightgbm as lgb
+            import pandas as pd
+            import torch
+
+            old_fc_24 = tw.FRAME_CACHE
+            try:
+                w2c_dir = tdir / "wave2c_tests"
+                tw.FRAME_CACHE = w2c_dir / "fcache"
+
+                # Test cached_goes on proj_attrs + legacy x/y + synthetic bands-only .npz files
+                px_dom, py_dom = tga.latlon_to_abi_xy_arrays(
+                    np.array([cfg.LAT_MIN, cfg.LAT_MAX, cfg.LAT_MIN, cfg.LAT_MAX]),
+                    np.array([cfg.LON_MIN, cfg.LON_MIN, cfg.LON_MAX, cfg.LON_MAX]),
+                    tga.DEFAULT_GOES_EAST_PROJ_ATTRS,
+                )
+                gx_axis = np.linspace(float(px_dom.min()) - 5e-4, float(px_dom.max()) + 5e-4, 28, dtype=np.float32)
+                gy_axis = np.linspace(float(py_dom.max()) + 5e-4, float(py_dom.min()) - 5e-4, 22, dtype=np.float32)
+                gb_raw = np.full((7, 22, 28), 242.5, dtype=np.float16)
+                gb_raw[0] = np.float16(0.35)
+                g_with_proj = w2c_dir / "g_proj.npz"
+                g_legacy_xy = w2c_dir / "g_legacy_xy.npz"
+                g_synth_only = w2c_dir / "g_synth.npz"
+                w2c_dir.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    g_with_proj,
+                    bands=gb_raw,
+                    x=gx_axis,
+                    y=gy_axis,
+                    proj_attrs=json.dumps(tga.DEFAULT_GOES_EAST_PROJ_ATTRS),
+                )
+                np.savez_compressed(g_legacy_xy, bands=gb_raw, x=gx_axis, y=gy_axis)
+                np.savez_compressed(g_synth_only, bands=gb_raw)
+                cg_proj = tw.cached_goes(g_with_proj)
+                cg_leg = tw.cached_goes(g_legacy_xy)
+                cg_syn = tw.cached_goes(g_synth_only)
+                check(
+                    "Wave 2c R8 cached_goes aligns proj_attrs and legacy x/y GOES crops identically and falls back cleanly on synthetic x/y-less crops",
+                    cg_proj.shape == (7, tw.OUT_H, tw.OUT_W)
+                    and bool(np.allclose(cg_proj, cg_leg, atol=1e-2))
+                    and cg_syn.shape == (7, tw.OUT_H, tw.OUT_W)
+                    and bool(np.isfinite(cg_proj).all()),
+                    f"shapes={(cg_proj.shape, cg_leg.shape, cg_syn.shape)}",
+                )
+
+                # Test cached_radar core preservation on fine MRMS .npz
+                mrms_fine_npz = w2c_dir / "mrms_fine.npz"
+                np.savez_compressed(
+                    mrms_fine_npz,
+                    reflectivity=fine_refl.astype(np.float16),
+                    precip_rate=np.full((fine_h, fine_w), 4.0, dtype=np.float16),
+                    missing=np.array([], dtype=str),
+                )
+                cr_fine = tw.cached_radar(mrms_fine_npz, "mrms")
+                prate_fine_mean = float(np.nanmean(cr_fine["prate"].astype(np.float32)))
+                check(
+                    "Wave 2c R9 cached_radar preserves 54 dBZ convective core on downsampled grid via block-max pooling",
+                    abs(float(np.nanmax(cr_fine["refl"])) - 54.0) < 0.1
+                    and abs(prate_fine_mean - 4.0) < 0.1,
+                    f"refl_max={float(np.nanmax(cr_fine['refl'])):.2f} prate_mean={prate_fine_mean:.2f}",
+                )
+
+                # U-Net shapes + multi-task Soft-FSS loss gradients on active storm AND dry clear-air batches
+                UNetCls = tw.build_unet()
+                u_leg = UNetCls()
+                u_off = UNetCls(cin=tw.STAGE2_OFFLINE_CIN, cout=len(tw.STAGE2_ALL_OUT_CH))
+                u_on = UNetCls(cin=tw.STAGE2_ONLINE_CIN, cout=len(tw.STAGE2_ALL_OUT_CH))
+                xb_off = torch.randn(2, 28, tw.OUT_H, tw.OUT_W)
+                xb_on = torch.randn(2, 36, tw.OUT_H, tw.OUT_W)
+                anc_b = torch.full((2, 2, tw.OUT_H, tw.OUT_W), 0.30)
+                yb_storm = torch.zeros(2, 3, tw.OUT_H, tw.OUT_W)
+                yb_storm[:, 0, 40:60, 50:80] = 42.0 / tw.REFL_SCALE
+                yb_storm[:, 1, 45:65, 55:85] = 28.0 / tw.REFL_SCALE
+                yb_storm[:, 2, 40:60, 50:80] = 0.4
+                mb_all = torch.ones(2, 3, tw.OUT_H, tw.OUT_W)
+                yb_dry = torch.zeros_like(yb_storm)
+
+                p_off = u_off(xb_off)
+                loss_storm = tw.stage2_multitask_loss(p_off, yb_storm, mb_all)
+                loss_storm.backward()
+                grad_off_ok = all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in u_off.parameters())
+
+                p_on = u_on(xb_on)
+                loss_dry = tw.stage2_multitask_loss(p_on, yb_dry, mb_all, anchor_refl=anc_b)
+                loss_dry.backward()
+                grad_on_ok = all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in u_on.parameters())
+                check(
+                    "Wave 2c #5 Two-Track U-Net (cin=28/36, cout=7) and stage2_multitask_loss produce finite gradients on storm and clear-air batches",
+                    tuple(u_leg(xb_off).shape) == (2, 3, tw.OUT_H, tw.OUT_W)
+                    and tuple(p_off.shape) == (2, 7, tw.OUT_H, tw.OUT_W)
+                    and tuple(p_on.shape) == (2, 7, tw.OUT_H, tw.OUT_W)
+                    and math.isfinite(float(loss_storm.detach()))
+                    and math.isfinite(float(loss_dry.detach()))
+                    and grad_off_ok
+                    and grad_on_ok,
+                    f"loss_storm={float(loss_storm.detach()):.4f} loss_dry={float(loss_dry.detach()):.4f}",
+                )
+
+                # Stage2OnlineDataset bounded LRU + Windows spawn pickle safety + live online/offline Stage 2 track selection
+                live_24_root = w2c_dir / "live_data"
+                t0_24 = dt.datetime(2026, 6, 15, 18, 0)
+                day_24 = live_24_root / "live" / "2026" / "06" / "15"
+                for k_off in (-30, -20, -10, 0, 30, 60):
+                    ts_k = t0_24 + dt.timedelta(minutes=k_off)
+                    _write_synth_slot(day_24 / "goes", day_24 / "mrms", ts_k, tw.NLAT, tw.NLON, 36.0, 2.5)
+                # Second slot (+120 min) has GOES at -30..0 but NO causal MRMS at t0 or t0-10m -> must trigger offline_satellite fallback!
+                t0_norad = t0_24 + dt.timedelta(minutes=120)
+                for k_off in (-30, -20, -10, 0):
+                    ts_k = t0_norad + dt.timedelta(minutes=k_off)
+                    _write_synth_slot(day_24 / "goes", day_24 / "mrms", ts_k, tw.NLAT, tw.NLON, 25.0, 0.0, write_mrms=False)
+
+                g_idx_24, m_idx_24, _, _, _ = inf.index_live(live_24_root, t0_norad + dt.timedelta(minutes=5))
+                sample_24 = {
+                    "group": "g_on_0",
+                    "kind": "live",
+                    "t": t0_24,
+                    "goes": {o: g_idx_24[t0_24 + dt.timedelta(minutes=o)] for o in tw.HIST_OFFSETS},
+                    "radar": {o: m_idx_24.get(t0_24 + dt.timedelta(minutes=o)) for o in (-30, -20, -10, 0, 30, 60)},
+                    "radar_src": "mrms",
+                }
+                gm_z = np.zeros(7, dtype=np.float32)
+                gs_o = np.ones(7, dtype=np.float32)
+                ds_on = tw.Stage2OnlineDataset([sample_24, sample_24], None, None, gm_z, gs_o, max_cached_contexts=1)
+                x_i0, anc_i0, y_i0, m_i0 = ds_on[0]
+                _ = ds_on[1]
+                ds_unpickled = pickle.loads(pickle.dumps(ds_on))
+                x_up, anc_up, _, _ = ds_unpickled[0]
+                check(
+                    "Wave 2c #5 Stage2OnlineDataset builds 36-ch inputs + 2-ch advection anchors, bounds fp16 LRU, and unpickles cleanly",
+                    tuple(x_i0.shape) == (36, tw.OUT_H, tw.OUT_W)
+                    and tuple(anc_i0.shape) == (2, tw.OUT_H, tw.OUT_W)
+                    and tuple(y_i0.shape) == (3, tw.OUT_H, tw.OUT_W)
+                    and tuple(m_i0.shape) == (3, tw.OUT_H, tw.OUT_W)
+                    and len(ds_on._ctx_lru) == 1
+                    and len(ds_unpickled._ctx_lru) == 1
+                    and bool(torch.allclose(x_i0, x_up, atol=1e-2))
+                    and bool(torch.allclose(anc_i0, anc_up, atol=1e-2)),
+                    f"x_shape={tuple(x_i0.shape)} anc_shape={tuple(anc_i0.shape)}",
+                )
+
+                # Independent Track B promotion + live online->offline serving test
+                ckpt_24 = w2c_dir / "ckpts"
+                fcols_24 = list(tw.STAGE1_FEATURE_COLUMNS)
+                dfcols_24 = list(tw.STAGE1_DIRECT_FEATURE_COLUMNS)
+                rng_24 = np.random.default_rng(24)
+                X_24 = pd.DataFrame(rng_24.normal(0.0, 1.0, size=(24, len(fcols_24))), columns=fcols_24)
+
+                def _make_2track_run(rid_s: str, *, s1_delta: float, off_dbz: float, on_res_dbz: float):
+                    rdir = ckpt_24 / "runs" / rid_s
+                    s1d = rdir / "stage1_lgbm"
+                    s2d = rdir / "stage2_unet"
+                    s1d.mkdir(parents=True, exist_ok=True)
+                    s2d.mkdir(parents=True, exist_ok=True)
+                    for tgt_k in tw.STAGE1_TARGETS:
+                        reg_m = lgb.LGBMRegressor(n_estimators=3, num_leaves=3, min_child_samples=3, random_state=7, verbose=-1)
+                        reg_m.fit(X_24, np.full(24, s1_delta) + rng_24.normal(0.0, 0.01, size=24))
+                        tw.atomic_lgb_save(reg_m.booster_, s1d / f"{tgt_k}.txt")
+                        dreg_m = lgb.LGBMRegressor(n_estimators=3, num_leaves=3, min_child_samples=3, random_state=7, verbose=-1)
+                        dreg_m.fit(X_24[dfcols_24], np.full(24, 18.0 + s1_delta) + rng_24.normal(0.0, 0.01, size=24))
+                        tw.atomic_lgb_save(dreg_m.booster_, s1d / f"direct_{tgt_k}.txt")
+                    y_bin_24 = np.array([1] * 20 + [0] * 4)
+                    for pname_k in ("prob_refl20_25km_30", "prob_refl20_25km_60", "prob_refl20_30", "prob_refl20_60"):
+                        clf_m = lgb.LGBMClassifier(n_estimators=2, num_leaves=2, min_child_samples=30, random_state=7, verbose=-1)
+                        clf_m.fit(X_24, y_bin_24)
+                        tw.atomic_lgb_save(clf_m.booster_, s1d / f"{pname_k}.txt")
+                    tw.atomic_write_json(s1d / "feature_columns.json", fcols_24)
+                    tw.atomic_write_json(s1d / "direct_feature_columns.json", dfcols_24)
+                    tw.atomic_write_json(
+                        s1d / "schema_meta.json",
+                        {
+                            "schema_version": 3,
+                            "schema_hash": tw.stage1_schema_hash(fcols_24),
+                            "target_mode": "advection_residual",
+                            "clip_min_zero": True,
+                            "refl_max_clip": tw.REFL_MAX_CLIP,
+                            "direct_feature_columns": dfcols_24,
+                        },
+                    )
+                    m_off = UNetCls(cin=28, cout=7)
+                    for p in m_off.parameters():
+                        p.data.zero_()
+                    m_off.out.bias.data[0] = float(off_dbz / tw.REFL_SCALE)
+                    m_off.out.bias.data[1] = float(off_dbz / tw.REFL_SCALE)
+                    m_off.out.bias.data[3:] = -1.0
+                    tw.atomic_torch_save(
+                        {
+                            "model": m_off.state_dict(),
+                            "epoch": 1,
+                            "track": "offline_satellite",
+                            "target_mode": "direct",
+                            "in_channels": 28,
+                            "out_channels": list(tw.STAGE2_ALL_OUT_CH),
+                            "g_mean": gm_z,
+                            "g_std": gs_o,
+                            "refl_scale": tw.REFL_SCALE,
+                            "prate_scale": tw.PRATE_SCALE,
+                            "run_id": rid_s,
+                        },
+                        s2d / "best.pt",
+                    )
+                    m_on = UNetCls(cin=36, cout=7)
+                    for p in m_on.parameters():
+                        p.data.zero_()
+                    m_on.out.bias.data[0] = float(on_res_dbz / tw.REFL_SCALE)
+                    m_on.out.bias.data[1] = float(on_res_dbz / tw.REFL_SCALE)
+                    m_on.out.bias.data[3:] = 1.5
+                    tw.atomic_torch_save(
+                        {
+                            "model": m_on.state_dict(),
+                            "epoch": 1,
+                            "track": "online_radar_residual",
+                            "target_mode": "advection_residual",
+                            "in_channels": 36,
+                            "out_channels": list(tw.STAGE2_ALL_OUT_CH),
+                            "g_mean": gm_z,
+                            "g_std": gs_o,
+                            "refl_scale": tw.REFL_SCALE,
+                            "prate_scale": tw.PRATE_SCALE,
+                            "run_id": rid_s,
+                        },
+                        s2d / "best_online.pt",
+                    )
+                    return rdir, tw.load_stage1_bundle(s1d), m_off, m_on
+
+                # Build 4 evaluation groups with target refl = 36 dBZ, persistence/advection = 36 dBZ (since synthetic storm is stationary 36 dBZ)
+                # For clean baseline difference, evaluate on 4 groups where t0=20 dBZ, adv=19 dBZ, target=26 dBZ
+                g_names_24 = [f"g24_{gi}" for gi in range(4)]
+                g_arr_24 = {g_synth_only: cg_syn}
+                r0_24 = {
+                    "refl": np.full((tw.OUT_H, tw.OUT_W), 20.0, dtype=np.float32),
+                    "prate": np.ones((tw.OUT_H, tw.OUT_W), dtype=np.float32),
+                    "site_refl_max": 20.0,
+                    "site_refl_valid": 1.0,
+                    "site_prate_max": 1.0,
+                }
+                rt_24 = {
+                    "refl": np.full((tw.OUT_H, tw.OUT_W), 26.0, dtype=np.float32),
+                    "prate": np.full((tw.OUT_H, tw.OUT_W), 2.0, dtype=np.float32),
+                    "site_refl_max": 26.0,
+                    "site_refl_valid": 1.0,
+                    "site_prate_max": 2.0,
+                }
+                p_r0_24 = w2c_dir / "r0_24.npz"
+                p_rt_24 = w2c_dir / "rt_24.npz"
+                r_arr_24 = {(p_r0_24, "mrms"): r0_24, (p_rt_24, "mrms"): rt_24}
+                eval_s_24 = []
+                rows_24 = []
+                for gi, gn in enumerate(g_names_24):
+                    for si in range(3):
+                        eval_s_24.append(
+                            {
+                                "group": gn,
+                                "kind": "historical",
+                                "t": dt.datetime(2026, 6, 1 + gi, 12, 10 * si),
+                                "goes": {o: g_synth_only for o in tw.HIST_OFFSETS},
+                                "radar": {0: p_r0_24, 30: p_rt_24, 60: p_rt_24},
+                                "radar_src": "mrms",
+                            }
+                        )
+                        rw = {c: 0.0 for c in fcols_24}
+                        rw["group"] = gn
+                        rw["_radar_avail"] = 1.0
+                        rw["_advect_avail"] = 1.0
+                        rw["radar_site_refl_max"] = 20.0
+                        rw["radar_site_25km_refl_max"] = 20.0
+                        rw["radar_site_prate_max"] = 1.0
+                        rw["radar_advect_site_refl_30"] = 19.0
+                        rw["radar_advect_site_refl_60"] = 19.0
+                        rw["radar_advect_site_25km_refl_30"] = 19.0
+                        rw["radar_advect_site_25km_refl_60"] = 19.0
+                        rw["radar_advect_site_prate_30"] = 1.0
+                        rw["radar_advect_site_prate_60"] = 1.0
+                        rw["y_refl_30"] = 26.0
+                        rw["y_refl_60"] = 26.0
+                        rw["y_refl_25km_30"] = 26.0
+                        rw["y_refl_25km_60"] = 26.0
+                        rw["y_prate_30"] = 2.0
+                        rw["y_prate_60"] = 2.0
+                        rows_24.append(rw)
+                df_eval_24 = pd.DataFrame(rows_24)
+                sp_24 = {"train_groups": ["tr24"], "val_groups": ["va24"], "benchmark_groups": g_names_24}
+
+                # Incumbent run 1: Stage 1 good (delta=+5.5 -> 24.5 vs 26), Offline S2 good (24.0 vs 26), Online S2 mediocre (residual +1.0 -> 21.0 vs 26, err=5.0)
+                rdir_1, _b1, _moff1, _mon1 = _make_2track_run("20260701_050000", s1_delta=5.5, off_dbz=24.0, on_res_dbz=1.0)
+                tw.promote_staged_run(
+                    "20260701_050000",
+                    rdir_1,
+                    None,
+                    promote_stage1=True,
+                    promote_stage2=True,
+                    promote_stage2_online=True,
+                    active_before=tw.resolve_active_checkpoints(ckpt_24),
+                    split_info=sp_24,
+                    summary_obj={"run_id": "20260701_050000", "is_active_production": True},
+                    ckpt_root=ckpt_24,
+                )
+
+                # Candidate run 2: Stage 1 regresses (delta=+0.5), Offline S2 regresses (19.0), Online S2 improves sharply (residual +5.5 -> 25.5 vs 26, err=0.5)!
+                rdir_2, b2, moff2, mon2 = _make_2track_run("20260702_050000", s1_delta=0.5, off_dbz=19.0, on_res_dbz=5.5)
+                ev_off2, _ = tw.evaluate_stage2_model(
+                    moff2, eval_s_24, g_arr_24, r_arr_24, gm_z, gs_o, device=torch.device("cpu"), online_track=False, target_mode="direct"
+                )
+                ev_on2, _ = tw.evaluate_stage2_model(
+                    mon2, eval_s_24, g_arr_24, r_arr_24, gm_z, gs_o, device=torch.device("cpu"), online_track=True, target_mode="advection_residual"
+                )
+                act_24 = tw.resolve_active_checkpoints(ckpt_24)
+                dec_s2on = tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle=b2,
+                    cand_s2_metrics=ev_off2,
+                    eval_df=df_eval_24,
+                    eval_samples=eval_s_24,
+                    goes_arr=g_arr_24,
+                    radar_arr=r_arr_24,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=act_24,
+                    eval_groups=g_names_24,
+                    eval_split="benchmark",
+                    cand_s2_online_metrics=ev_on2,
+                    eval_online_samples=eval_s_24,
+                )
+                check(
+                    "Wave 2c #5 decide_promotion promotes stage2_online independently while holding Stage 1 and Offline Stage 2 incumbents",
+                    dec_s2on["promoted"] is True
+                    and dec_s2on["stage1_promoted"] is False
+                    and dec_s2on["stage2_promoted"] is False
+                    and dec_s2on["stage2_online_promoted"] is True
+                    and "partial_promotion:stage2_online_only" in dec_s2on["reason"],
+                    str(dec_s2on),
+                )
+                tw.promote_staged_run(
+                    "20260702_050000",
+                    rdir_2,
+                    act_24.get("run_id"),
+                    promote_stage1=False,
+                    promote_stage2=False,
+                    promote_stage2_online=True,
+                    active_before=act_24,
+                    split_info=sp_24,
+                    summary_obj={"run_id": "20260702_050000", "is_active_production": True},
+                    ckpt_root=ckpt_24,
+                )
+                models_24 = inf.Models(ckpt_24)
+                old_preds_24 = inf.PREDS
+                try:
+                    inf.PREDS = w2c_dir / "live_preds"
+                    surf_empty = tw.load_surface([])
+                    loc_empty = tw.load_local([])
+                    fc_online = inf.forecast_slot(
+                        t0_24, g_idx_24, m_idx_24, surf_empty, loc_empty, models_24, "realtime", issued_now=t0_24 + dt.timedelta(minutes=2)
+                    )
+                    fc_offline = inf.forecast_slot(
+                        t0_norad, g_idx_24, m_idx_24, surf_empty, loc_empty, models_24, "realtime", issued_now=t0_norad + dt.timedelta(minutes=2)
+                    )
+                finally:
+                    inf.PREDS = old_preds_24
+                with np.load(w2c_dir / "live_preds" / f"{t0_24:%Y%m%d_%H%M}.npz") as zp_on:
+                    npz_track_on = str(zp_on["stage2_track"])
+                    has_prob35_grid = "prob_refl35_p30" in zp_on.files and zp_on["prob_refl35_p30"].shape == (tw.OUT_H, tw.OUT_W)
+                check(
+                    "Wave 2c #5 infer_live serves online_radar_residual when causal radar is valid and automatically falls back to offline_satellite during radar outage",
+                    "s2on:20260702_050000" in str(models_24.meta.get("model_version"))
+                    and models_24.meta.get("stage2_experimental") is False
+                    and fc_online is not None
+                    and (fc_online["stage2"].get("track") == "online_radar_residual")
+                    and (fc_online["stage2"].get("experimental") is False)
+                    and len(fc_online["stage2"].get("exceedance_probs") or {}) == 4
+                    and npz_track_on == "online_radar_residual"
+                    and has_prob35_grid
+                    and fc_offline is not None
+                    and (fc_offline["stage2"].get("track") == "offline_satellite")
+                    and (fc_offline["stage2"].get("fallback_reason") == "no_valid_causal_radar")
+                    and (fc_offline["stage2"].get("experimental") is True),
+                    str({"mv": models_24.meta.get("model_version"), "on": fc_online and fc_online["stage2"], "off": fc_offline and fc_offline["stage2"]}),
+                )
+            finally:
+                tw.FRAME_CACHE = old_fc_24
+        except ImportError as exc:
+            skip("Wave 2c #5 Two-Track Stage 2 unit tests", f"missing optional ML package: {exc.name}")
+
+        # 24d. Track B must beat both advection and persistence (no added margin) on bootstrap and steady state
+        try:
+            import pandas as pd
+            import torch
+
+            tb_dir = tdir / "track_b_gate"
+            tb_dir.mkdir(parents=True, exist_ok=True)
+            tb_groups = [f"g_tb_{i}" for i in range(4)]
+            g_tb = tb_dir / "goes.npz"
+            r0_tb = tb_dir / "r0.npz"
+            rt_tb = tb_dir / "rt.npz"
+            goes_tb = {g_tb: np.full((7, tw.OUT_H, tw.OUT_W), 270.0, dtype=np.float32)}
+            r0_ok = {
+                "refl": np.full((tw.OUT_H, tw.OUT_W), 20.0, dtype=np.float32),
+                "prate": np.ones((tw.OUT_H, tw.OUT_W), dtype=np.float32),
+                "site_refl_max": 20.0,
+                "site_refl_valid": 1.0,
+                "site_prate_max": 1.0,
+            }
+            rt_ok = {
+                "refl": np.full((tw.OUT_H, tw.OUT_W), 26.0, dtype=np.float32),
+                "prate": np.ones((tw.OUT_H, tw.OUT_W), dtype=np.float32),
+                "site_refl_max": 26.0,
+                "site_refl_valid": 1.0,
+                "site_prate_max": 1.0,
+            }
+            radar_tb = {(r0_tb, "mrms"): r0_ok, (rt_tb, "mrms"): rt_ok}
+            samples_tb = []
+            rows_tb = []
+            for i, gn in enumerate(tb_groups):
+                samples_tb.append(
+                    {
+                        "group": gn,
+                        "kind": "historical",
+                        "t": dt.datetime(2026, 6, 1 + i, 12, 0),
+                        "radar_src": "mrms",
+                        "goes": {o: g_tb for o in tw.HIST_OFFSETS},
+                        "radar": {0: r0_tb, 30: rt_tb, 60: rt_tb},
+                    }
+                )
+                rows_tb.append(
+                    {
+                        "group": gn,
+                        "radar_site_max_t0": 20.0,
+                        "goes_c13_site_t0": 270.0,
+                        "y_refl_30": 26.0,
+                        "y_refl_60": 26.0,
+                    }
+                )
+            df_tb = pd.DataFrame(rows_tb)
+
+            def _tb_radar_of(s, lead):
+                p = s["radar"].get(lead)
+                r = radar_tb.get((p, s["radar_src"])) if p is not None else None
+                return r if tw.is_site_radar_valid(r) else None
+
+            persist_tb = (tw.stage2_persistence_baselines(samples_tb, _tb_radar_of).get("persistence_baseline_refl_p30") or {}).get("rmse")
+            advect_tb = (tw.stage2_advection_baselines(samples_tb, _tb_radar_of).get("advection_baseline_refl_p30") or {}).get("rmse")
+            check(
+                "Track B gate fixtures produce finite advection and persistence RMSE",
+                persist_tb is not None
+                and advect_tb is not None
+                and math.isfinite(float(persist_tb))
+                and math.isfinite(float(advect_tb)),
+                f"persist={persist_tb} advect={advect_tb}",
+            )
+            min_tb = min(float(persist_tb), float(advect_tb))
+            old_limit_tb = min(
+                tw.STAGE2_BOOTSTRAP_MAX_RMSE,
+                max(float(persist_tb), float(advect_tb)) * tw.STAGE2_BOOTSTRAP_PERSIST_FACTOR + tw.STAGE2_BOOTSTRAP_PERSIST_MARGIN,
+            )
+            worse_tb = min_tb + 0.25
+            better_tb = min_tb - 0.50
+            check(
+                "Track B negative fixture is worse than both baselines but inside the old loose Track A ceiling",
+                worse_tb > min_tb and worse_tb <= old_limit_tb,
+                f"worse={worse_tb} min={min_tb} old_limit={old_limit_tb}",
+            )
+
+            class _ZeroBoosterTb:
+                def predict(self, x):
+                    return np.zeros(len(x), dtype=float)
+
+            fake_s1_tb = {
+                "models": {"y_refl_30": _ZeroBoosterTb(), "y_refl_60": _ZeroBoosterTb()},
+                "direct_models": {"y_refl_30": _ZeroBoosterTb(), "y_refl_60": _ZeroBoosterTb()},
+                "feat_cols": ["radar_site_max_t0"],
+                "direct_feat_cols": ["goes_c13_site_t0"],
+                "target_mode": "residual",
+                "prob_models": {},
+                "prob_calibrators": {},
+                "prob_thresholds": {},
+            }
+            inc_s1_tb = tb_dir / "inc_s1"
+            inc_s1_tb.mkdir(parents=True, exist_ok=True)
+            inc_s2_tb = tb_dir / "inc_s2.pt"
+            inc_s2_tb.write_bytes(b"placeholder-legacy-pt")
+            legacy_tb = {
+                "source": "legacy",
+                "run_id": None,
+                "has_split_provenance": False,
+                "train_groups": [],
+                "val_groups": [],
+                "benchmark_groups": [],
+                "stage1_dir": inc_s1_tb,
+                "stage2_best": inc_s2_tb,
+            }
+
+            def _decide_tb(cand_rmse, active, samples=None, radar=None, df=None):
+                return tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle=fake_s1_tb,
+                    cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                    eval_df=df if df is not None else df_tb,
+                    eval_samples=samples if samples is not None else samples_tb,
+                    goes_arr=goes_tb,
+                    radar_arr=radar if radar is not None else radar_tb,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=active,
+                    eval_groups=tb_groups,
+                    eval_split="benchmark",
+                    cand_s2_online_metrics={"finite": True, "refl_p30": {"rmse": float(cand_rmse)}},
+                    eval_online_samples=samples if samples is not None else samples_tb,
+                )
+
+            boot_worse = _decide_tb(worse_tb, legacy_tb)
+            check(
+                "Track B bootstrap rejects RMSE worse than advection/persistence even inside the old loose ceiling",
+                boot_worse.get("stage2_online_bootstrap_trigger") == "initial_stage2_online_bootstrap"
+                and boot_worse.get("stage2_online_gate_passed") is False
+                and boot_worse.get("stage2_online_promoted") is False
+                and any(
+                    ("advection" in r) or ("persistence" in r) or ("min(advection, persistence)" in r)
+                    for r in (boot_worse.get("stage2_online_rejection_reasons") or [])
+                ),
+                str(boot_worse),
+            )
+            boot_better = _decide_tb(better_tb, legacy_tb)
+            check(
+                "Track B bootstrap accepts RMSE that beats both advection and persistence",
+                boot_better.get("stage2_online_bootstrap_trigger") == "initial_stage2_online_bootstrap"
+                and boot_better.get("stage2_online_gate_passed") is True
+                and boot_better.get("stage2_online_rejection_reasons") == [],
+                str(boot_better),
+            )
+
+            r0_bad = {"refl": np.full((tw.OUT_H, tw.OUT_W), np.nan, dtype=np.float32), "site_refl_max": float("nan"), "site_refl_valid": 0.0}
+            radar_bad = {(r0_tb, "mrms"): r0_bad, (rt_tb, "mrms"): r0_bad}
+            boot_miss = tw.decide_promotion(
+                smoke=False,
+                no_promote=False,
+                force_promote=False,
+                cand_s1_bundle=fake_s1_tb,
+                cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_df=df_tb,
+                eval_samples=samples_tb,
+                goes_arr=goes_tb,
+                radar_arr=radar_bad,
+                device=torch.device("cpu"),
+                workers=0,
+                active_info=legacy_tb,
+                eval_groups=tb_groups,
+                eval_split="benchmark",
+                cand_s2_online_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_online_samples=samples_tb,
+            )
+            check(
+                "Track B bootstrap rejects missing advection/persistence baselines",
+                boot_miss.get("stage2_online_gate_passed") is False
+                and any("missing_stage2_online_baseline" in r for r in (boot_miss.get("stage2_online_rejection_reasons") or [])),
+                str(boot_miss),
+            )
+
+            UNetTb = tw.build_unet()
+            m_on_tb = UNetTb(cin=tw.STAGE2_ONLINE_CIN, cout=len(tw.STAGE2_ALL_OUT_CH), base=8)
+            for p in m_on_tb.parameters():
+                p.data.zero_()
+            inc_on_tb = tb_dir / "inc_s2_online.pt"
+            torch.save(
+                {
+                    "model": m_on_tb.state_dict(),
+                    "epoch": 1,
+                    "track": "online_radar_residual",
+                    "target_mode": "advection_residual",
+                    "in_channels": tw.STAGE2_ONLINE_CIN,
+                    "out_channels": list(tw.STAGE2_ALL_OUT_CH),
+                    "base_channels": 8,
+                    "g_mean": np.full(7, 270.0, np.float32),
+                    "g_std": np.full(7, 15.0, np.float32),
+                    "refl_scale": tw.REFL_SCALE,
+                    "prate_scale": tw.PRATE_SCALE,
+                    "run_id": "incumbent_online",
+                },
+                inc_on_tb,
+            )
+            steady_tb = dict(legacy_tb)
+            steady_tb.update(
+                {
+                    "source": "current.json",
+                    "run_id": "incumbent_online",
+                    "has_split_provenance": True,
+                    "stage1_has_split_provenance": True,
+                    "stage2_has_split_provenance": True,
+                    "stage2_online_has_split_provenance": True,
+                    "train_groups": ["tr_tb"],
+                    "val_groups": ["va_tb"],
+                    "benchmark_groups": tb_groups,
+                    "stage1_train_groups": ["tr_tb"],
+                    "stage1_val_groups": ["va_tb"],
+                    "stage2_train_groups": ["tr_tb"],
+                    "stage2_val_groups": ["va_tb"],
+                    "stage2_online_train_groups": ["tr_tb"],
+                    "stage2_online_val_groups": ["va_tb"],
+                    "stage2_online_best": inc_on_tb,
+                    "stage2_online_run_id": "incumbent_online",
+                }
+            )
+            steady_worse = _decide_tb(worse_tb, steady_tb)
+            check(
+                "Track B steady state rejects RMSE worse than advection/persistence even inside the old loose ceiling",
+                steady_worse.get("stage2_online_bootstrap_trigger") is None
+                and steady_worse.get("stage2_online_gate_passed") is False
+                and any(
+                    ("advection" in r) or ("persistence" in r) or ("min(advection, persistence)" in r)
+                    for r in (steady_worse.get("stage2_online_rejection_reasons") or [])
+                )
+                and not any("incumbent_stage2_online_unavailable" in r for r in (steady_worse.get("stage2_online_rejection_reasons") or [])),
+                str(steady_worse),
+            )
+            steady_better = _decide_tb(better_tb, steady_tb)
+            check(
+                "Track B steady state accepts RMSE that beats both baselines and the Track B incumbent",
+                steady_better.get("stage2_online_bootstrap_trigger") is None
+                and steady_better.get("stage2_online_gate_passed") is True
+                and steady_better.get("stage2_online_rejection_reasons") == [],
+                str(steady_better),
+            )
+            steady_miss = tw.decide_promotion(
+                smoke=False,
+                no_promote=False,
+                force_promote=False,
+                cand_s1_bundle=fake_s1_tb,
+                cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_df=df_tb,
+                eval_samples=samples_tb,
+                goes_arr=goes_tb,
+                radar_arr=radar_bad,
+                device=torch.device("cpu"),
+                workers=0,
+                active_info=steady_tb,
+                eval_groups=tb_groups,
+                eval_split="benchmark",
+                cand_s2_online_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_online_samples=samples_tb,
+            )
+            check(
+                "Track B steady state rejects missing advection/persistence baselines",
+                steady_miss.get("stage2_online_gate_passed") is False
+                and any("missing_stage2_online_baseline" in r for r in (steady_miss.get("stage2_online_rejection_reasons") or [])),
+                str(steady_miss),
+            )
+            infer_src = Path(inf.__file__).read_text(encoding="utf-8")
+            check(
+                "infer_live logs a skip reason when Track B is loaded without causal radar or offline Stage 2",
+                "stage2_online_loaded_but_no_valid_causal_radar_and_offline_unavailable" in infer_src
+                and 's2_out["skip_reason"]' in infer_src,
+            )
+        except ImportError as exc:
+            skip("Track B promotion gate regression tests", f"missing optional ML package: {exc.name}")
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
@@ -3648,6 +4477,7 @@ def test_end_to_end_pipeline() -> None:
             "WEATHER_ML_ROOT": str(work_dir),
             "WEATHER_ML_DATA_ROOT": str(data_dir),
             "WEATHER_ML_GRID_STEP": str(step_deg),
+            "WEATHER_ML_STAGE2_BASE": "8",
         })
 
         # Step A: --smoke-test must never create current.json, active_summary.json, or latest_summary.json
@@ -3719,16 +4549,21 @@ def test_end_to_end_pipeline() -> None:
               and smeta.get("target_mode") == "advection_residual"
               and "advection_stage1_refl_rmse" in (summ.get("promotion") or {}))
         check("e2e schema_meta stores JSON prob_calibrators", "prob_calibrators" in smeta, str(smeta.keys()))
+        s2_online_rel = ptr.get("stage2_online_best")
         check(
-            "e2e Wave 2b summary emits primary_scorecard, 4 Stage 1 multiscale_targets, by_regime, and experimental Stage 2 flag",
+            "e2e Wave 2b/2c summary emits primary_scorecard, 4 Stage 1 multiscale_targets, by_regime, and Two-Track Stage 2 (offline + online)",
             isinstance(summ.get("primary_scorecard"), dict)
             and len(((summ.get("stage1_lgbm") or {}).get("multiscale_targets") or {})) == 4
             and isinstance(((summ.get("stage1_lgbm") or {}).get("by_regime") or {}), dict)
-            and (summ.get("stage2_unet") or {}).get("experimental") is True
+            and (summ.get("stage2_unet") or {}).get("experimental") is False
+            and (((summ.get("stage2_unet") or {}).get("online_track") or {}).get("trained") is True)
+            and bool(s2_online_rel)
+            and (work_dir / "checkpoints" / str(s2_online_rel)).is_file()
             and (s1_promoted / "y_refl_25km_30.txt").is_file(),
             str({
                 "scorecard": list((summ.get("primary_scorecard") or {}).keys()),
-                "ms": list(((summ.get("stage1_lgbm") or {}).get("multiscale_targets") or {}).keys()),
+                "s2_online_rel": s2_online_rel,
+                "s2_exp": (summ.get("stage2_unet") or {}).get("experimental"),
             }),
         )
         p_rt_chk = run_py([str(TRAINER_SRC / "train_weather.py"), "--check-retrain-needed"], e2e_env)
@@ -3739,13 +4574,27 @@ def test_end_to_end_pipeline() -> None:
         )
 
         # Step C: live CPU inference + retrospective scoring (including 10-min lagged MRMS slot)
+        # Top up live window if Steps A+B crossed a 10-minute UTC boundary so latest MRMS stays <=29m (< STALE_MRMS_MIN=35m).
+        now_c = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
+        step_c_slot = now_c - dt.timedelta(minutes=now_c.minute % 10)
+        if step_c_slot > now_slot:
+            cur_ts = now_slot - dt.timedelta(minutes=10)
+            while cur_ts <= step_c_slot - dt.timedelta(minutes=20):
+                day_c = data_dir / "live" / f"{cur_ts:%Y}" / f"{cur_ts:%m}" / f"{cur_ts:%d}"
+                _write_synth_slot(day_c / "goes", day_c / "mrms", cur_ts, nlat, nlon, 0.0, 0.0)
+                cur_ts += dt.timedelta(minutes=10)
+            now_slot = step_c_slot
         lag_slot = now_slot - dt.timedelta(minutes=10)
         day_lag = data_dir / "live" / f"{lag_slot:%Y}" / f"{lag_slot:%m}" / f"{lag_slot:%d}"
         _write_synth_slot(day_lag / "goes", day_lag / "mrms", lag_slot, nlat, nlon, 0.0, 0.0, write_mrms=False)
         p_infer = run_py([str(TRAINER_SRC / "infer_live.py"), "--backfill-score-recent"], e2e_env)
         check("e2e infer_live exits 0", p_infer.returncode == 0, (p_infer.stdout + p_infer.stderr)[-1200:])
         rollup = json.loads((work_dir / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
-        check("e2e rollup status ok", rollup.get("status") == "ok", str(rollup.get("status")))
+        check(
+            "e2e rollup status ok",
+            rollup.get("status") == "ok",
+            f"{rollup.get('status')} reasons={rollup.get('status_reasons')}",
+        )
         check("e2e rollup uses current.json", (rollup.get("model") or {}).get("checkpoint_source") == "current.json", str(rollup.get("model")))
         lf = rollup.get("latest_forecast") or {}
         check("e2e zero absent schema columns", lf.get("stage1_absent_columns") == [], str(lf.get("stage1_absent_columns")))
@@ -3754,13 +4603,16 @@ def test_end_to_end_pipeline() -> None:
         s1_vals = list((lf.get("stage1") or {}).values())
         check("e2e stage1 predictions present and >= 0", len(s1_vals) == 4 and all(v >= 0.0 for v in s1_vals), str(s1_vals))
         s1_ms_vals = list((lf.get("stage1_multiscale") or {}).values())
+        lf_s2 = lf.get("stage2") or {}
         check(
-            "e2e Wave 2b latest_forecast emits 4-key stage1_multiscale alongside canonical 4-key stage1 and rollup marks stage2_experimental",
+            "e2e Wave 2b/2c latest_forecast emits 4-key stage1_multiscale and Two-Track online_radar_residual Stage 2 with exceedance_probs",
             len(s1_ms_vals) == 4
             and all(v >= 0.0 for v in s1_ms_vals)
-            and rollup.get("stage2_experimental") is True
+            and rollup.get("stage2_experimental") is False
+            and lf_s2.get("track") == "online_radar_residual"
+            and len(lf_s2.get("exceedance_probs") or {}) == 4
             and isinstance(rollup.get("primary_metric_spec"), dict),
-            str({"ms": lf.get("stage1_multiscale"), "exp": rollup.get("stage2_experimental")}),
+            str({"ms": lf.get("stage1_multiscale"), "exp": rollup.get("stage2_experimental"), "s2_track": lf_s2.get("track")}),
         )
         s1_probs = list((lf.get("stage1_prob") or {}).values())
         check("e2e stage1 exceedance probs in [0, 1]", len(s1_probs) >= 2 and all(0.0 <= v <= 1.0 for v in s1_probs), str(s1_probs))

@@ -179,27 +179,14 @@ def fs():
     return _fs
 
 
+import goes_align
+
+ABI_CROP_MARGIN_RAD = 1.5e-4  # ~2 ABI 2 km pixels of bilinear safety margin around domain perimeter
+
+
 def latlon_to_abi_xy(lat_deg, lon_deg, proj):
     """GOES-R PUG exact geodetic (lat, lon) -> ABI fixed-grid scan angles (x, y) in rad."""
-    r_eq = float(proj.attrs["semi_major_axis"])
-    r_pol = float(proj.attrs["semi_minor_axis"])
-    h = float(proj.attrs["perspective_point_height"])
-    lon_0 = np.deg2rad(float(proj.attrs["longitude_of_projection_origin"]))
-    H = r_eq + h
-    e2 = 1.0 - (r_pol / r_eq) ** 2
-
-    lat = np.deg2rad(lat_deg)
-    lon = np.deg2rad(lon_deg)
-    phi_c = np.arctan((r_pol ** 2 / r_eq ** 2) * np.tan(lat))
-    r_c = r_pol / np.sqrt(1.0 - e2 * np.cos(phi_c) ** 2)
-
-    sx = H - r_c * np.cos(phi_c) * np.cos(lon - lon_0)
-    sy = -r_c * np.cos(phi_c) * np.sin(lon - lon_0)
-    sz = r_c * np.sin(phi_c)
-
-    x = np.arcsin(-sy / np.sqrt(sx**2 + sy**2 + sz**2))
-    y = np.arctan(sz / sx)
-    return float(x), float(y)
+    return goes_align.latlon_to_abi_xy(lat_deg, lon_deg, proj)
 
 
 def scan_start(key):
@@ -246,6 +233,35 @@ def select_goes_satellite(slot_utc: datetime, *, probe_s3: bool = False, list_ho
     return preferred
 
 
+def _domain_abi_xy_bounds(proj) -> tuple[float, float, float, float]:
+    """Compute ABI `(x_min, x_max, y_min, y_max)` covering the full curved lat/lon domain perimeter."""
+    lats_edge = np.linspace(LAT_MIN, LAT_MAX, 17, dtype=np.float64)
+    lons_edge = np.linspace(LON_MIN, LON_MAX, 17, dtype=np.float64)
+    perim_lats = np.concatenate([
+        lats_edge,
+        lats_edge,
+        np.full_like(lons_edge, LAT_MIN),
+        np.full_like(lons_edge, LAT_MAX),
+    ])
+    perim_lons = np.concatenate([
+        np.full_like(lats_edge, LON_MIN),
+        np.full_like(lats_edge, LON_MAX),
+        lons_edge,
+        lons_edge,
+    ])
+    xs, ys = goes_align.latlon_to_abi_xy_arrays(perim_lats, perim_lons, proj)
+    xs_fin = xs[np.isfinite(xs)]
+    ys_fin = ys[np.isfinite(ys)]
+    if xs_fin.size == 0 or ys_fin.size == 0:
+        raise ValueError("Domain falls outside geostationary ABI Earth disk")
+    return (
+        float(xs_fin.min() - ABI_CROP_MARGIN_RAD),
+        float(xs_fin.max() + ABI_CROP_MARGIN_RAD),
+        float(ys_fin.min() - ABI_CROP_MARGIN_RAD),
+        float(ys_fin.max() + ABI_CROP_MARGIN_RAD),
+    )
+
+
 def crop_and_save(s3_key, out_file):
     import xarray as xr
 
@@ -256,14 +272,10 @@ def crop_and_save(s3_key, out_file):
     try:
         with xr.open_dataset(io.BytesIO(raw), engine="h5netcdf") as ds:
             proj = ds["goes_imager_projection"]
-            corners = [
-                latlon_to_abi_xy(lat, lon, proj)
-                for lat in (LAT_MIN, LAT_MAX)
-                for lon in (LON_MIN, LON_MAX)
-            ]
-            xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+            proj_meta = goes_align.extract_proj_attrs(proj)
+            x_min, x_max, y_min, y_max = _domain_abi_xy_bounds(proj_meta)
             # ABI y runs north->south (descending), x runs west->east (ascending)
-            sub = ds[HRIT_BANDS].sel(x=slice(min(xs), max(xs)), y=slice(max(ys), min(ys)))
+            sub = ds[HRIT_BANDS].sel(x=slice(x_min, x_max), y=slice(y_max, y_min))
             stack = np.stack([sub[b].values.astype(np.float16) for b in HRIT_BANDS], axis=0)
             with open(tmp, "wb") as fh:
                 np.savez_compressed(
@@ -273,6 +285,7 @@ def crop_and_save(s3_key, out_file):
                     time_utc=str(ds["t"].values),
                     x=sub["x"].values,
                     y=sub["y"].values,
+                    proj_attrs=np.array(json.dumps(proj_meta, sort_keys=True)),
                     satellite=np.array(s3_key.split("/")[0]),
                     source=np.array(s3_key),
                 )
@@ -691,8 +704,9 @@ MRMS_PRODUCTS = {
 }
 MRMS_START = datetime(2020, 10, 14, tzinfo=timezone.utc)  # noaa-mrms-pds archive begins here
 MRMS_TOLERANCE = timedelta(minutes=3)
+MRMS_COHERENT_TOLERANCE = timedelta(seconds=60)
 NEXRAD_BUCKET = os.environ.get("NEXRAD_BUCKET", "unidata-nexrad-level2")  # noaa-nexrad-level2 returns 403 anonymously
-NEXRAD_SITE = os.environ.get("WEATHER_ML_NEXRAD_SITE", "").strip().upper()  # nearest NEXRAD, e.g. KXXX  # noaa-nexrad-level2 returns 403 anonymously
+NEXRAD_SITE = os.environ.get("WEATHER_ML_NEXRAD_SITE", "").strip().upper()  # nearest NEXRAD, e.g. KXXX
 
 _mrms_listing_cache = {}
 
@@ -719,16 +733,43 @@ def mrms_list_day(product, day, refresh=False):
     return out
 
 
-def mrms_nearest(product, slot, refresh=False):
+def mrms_nearest(product, slot, refresh=False, *, anchor_utc=None, anchor_tolerance=MRMS_COHERENT_TOLERANCE):
+    """Select the MRMS GRIB2 object nearest to `slot` (or nearest to `anchor_utc` within <=60s when given)."""
     cands = []
     for day in {slot.date(), (slot - MRMS_TOLERANCE).date(), (slot + MRMS_TOLERANCE).date()}:
         cands += mrms_list_day(product, datetime(day.year, day.month, day.day, tzinfo=timezone.utc), refresh=refresh)
-    best = None
-    for t, k in cands:
-        d = abs(t - slot)
-        if d <= MRMS_TOLERANCE and (best is None or d < best[0]):
-            best = (d, t, k)
-    return (best[1], best[2]) if best else (None, None)
+    in_window = [(t, k) for t, k in cands if abs(t - slot) <= MRMS_TOLERANCE]
+    if not in_window:
+        return (None, None)
+    if anchor_utc is not None:
+        best_coh = None
+        for t, k in in_window:
+            da = abs(t - anchor_utc)
+            if da <= anchor_tolerance and (best_coh is None or (da, abs(t - slot)) < (best_coh[0], best_coh[1])):
+                best_coh = (da, abs(t - slot), t, k)
+        if best_coh is not None:
+            return (best_coh[2], best_coh[3])
+    best = min(in_window, key=lambda tk: abs(tk[0] - slot))
+    return best
+
+
+def _parse_used_product_utc(entry_val: str | None) -> datetime | None:
+    if not entry_val or "@" not in str(entry_val):
+        return None
+    stamp = str(entry_val).rsplit("@", 1)[-1].strip()
+    try:
+        return datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _call_mrms_nearest(product, slot, refresh=False, anchor_utc=None):
+    if anchor_utc is not None:
+        try:
+            return mrms_nearest(product, slot, refresh=refresh, anchor_utc=anchor_utc)
+        except TypeError:
+            pass
+    return mrms_nearest(product, slot, refresh=refresh)
 
 
 def read_mrms_crop(key):
@@ -789,6 +830,8 @@ def mrms_slot_needs_refetch(path: Path) -> bool:
 def mrms_slot_save(slot, out_file, refresh=False):
     """Save or repair one 10-minute MRMS slot (4 products) cropped to the regional box.
 
+    Selects `reflectivity` first and anchors auxiliary products (`precip_rate`, `precip_flag`, `mesh`)
+    to the reflectivity scan timestamp (`<= 60s`) before falling back to `MRMS_TOLERANCE` around `slot`.
     When out_file already exists with a non-empty `missing` product list, existing valid
     product arrays are preserved and only the previously missing products are re-queried.
     Returns dict of stats or None if nothing is available.
@@ -814,12 +857,27 @@ def mrms_slot_save(slot, out_file, refresh=False):
             prev_arrays, prev_lat, prev_lon, prev_used = {}, None, None, {}
 
     arrays, lat, lon, used, missing = {}, prev_lat, prev_lon, {}, []
+    anchor_utc: datetime | None = None
+    if prev_missing is not None and "reflectivity" not in prev_missing:
+        anchor_utc = _parse_used_product_utc(prev_used.get("reflectivity"))
+    product_times: dict[str, datetime] = {}
+    if anchor_utc is not None:
+        product_times["reflectivity"] = anchor_utc
+
     for name, product in MRMS_PRODUCTS.items():
         if prev_missing is not None and name not in prev_missing and name in prev_arrays and lat is not None:
             arrays[name] = prev_arrays[name]
             used[name] = prev_used.get(name, product)
+            pt = _parse_used_product_utc(used[name])
+            if pt is not None:
+                product_times[name] = pt
             continue
-        t, key = mrms_nearest(product, slot, refresh=refresh)
+        t, key = _call_mrms_nearest(
+            product,
+            slot,
+            refresh=refresh,
+            anchor_utc=(anchor_utc if name != "reflectivity" else None),
+        )
         if key is None:
             missing.append(name)
             continue
@@ -845,6 +903,9 @@ def mrms_slot_save(slot, out_file, refresh=False):
                 sub[sub == -3] = np.nan  # MRMS precip/MESH missing flag
             arrays[name] = sub.astype(np.float16)
         used[name] = f"{product}@{t:%Y%m%d-%H%M%S}"
+        product_times[name] = t
+        if name == "reflectivity":
+            anchor_utc = t
     if lat is None:
         return None
     shape = (len(lat), len(lon))
@@ -856,6 +917,10 @@ def mrms_slot_save(slot, out_file, refresh=False):
                 arrays[name] = np.full(shape, -3, dtype=np.int8)
             else:
                 arrays[name] = np.full(shape, np.nan, dtype=np.float16)
+    max_skew_s = 0.0
+    if len(product_times) >= 2:
+        t_vals = list(product_times.values())
+        max_skew_s = float((max(t_vals) - min(t_vals)).total_seconds())
     out_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
     try:
@@ -869,6 +934,8 @@ def mrms_slot_save(slot, out_file, refresh=False):
                 lat=lat,
                 lon=lon,
                 time_utc=np.array(slot.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                anchor_time_utc=np.array(anchor_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if anchor_utc else ""),
+                max_product_skew_s=np.float32(max_skew_s),
                 products=np.array([f"{k}={v}" for k, v in used.items()]),
                 missing=np.array(missing),
                 missing_values=np.array(
@@ -883,7 +950,7 @@ def mrms_slot_save(slot, out_file, refresh=False):
         except OSError:
             pass
         raise
-    return {"shape": shape, "missing": missing, "updated": True}
+    return {"shape": shape, "missing": missing, "updated": True, "max_product_skew_s": max_skew_s}
 
 
 def ten_minute_slots(start, end):

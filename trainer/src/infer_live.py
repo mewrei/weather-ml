@@ -302,6 +302,7 @@ class Models:
         active = tw.resolve_active_checkpoints(ckpt_root or CKPT)
         s1_dir: Path = active["stage1_dir"]
         s2_best: Path = active["stage2_best"]
+        s2_online_best: Path | None = active.get("stage2_online_best")
         summary_path: Path = active["summary_path"]
 
         self.errors: list[str] = []
@@ -309,15 +310,22 @@ class Models:
         self.s1: dict = {}
         self.feat_cols: list[str] = []
         self.s2 = None
+        self.s2_meta: dict | None = None
         self.g_mean = self.g_std = None
         self.refl_scale = tw.REFL_SCALE
         self.prate_scale = tw.PRATE_SCALE
+        self.s2_online = None
+        self.s2_online_meta: dict | None = None
+        self.g_mean_online = self.g_std_online = None
+        self.refl_scale_online = tw.REFL_SCALE
+        self.prate_scale_online = tw.PRATE_SCALE
         self.meta = {
             "checkpoint_source": active.get("source"),
             "promoted_run_id": active.get("run_id"),
             "promoted_utc": active.get("promoted_utc"),
             "stage1_run_id": active.get("stage1_run_id") or active.get("run_id"),
             "stage2_run_id": active.get("stage2_run_id") or active.get("run_id"),
+            "stage2_online_run_id": active.get("stage2_online_run_id"),
             "stage2_experimental": True,
         }
         try:
@@ -339,18 +347,17 @@ class Models:
             import torch
             torch.set_num_threads(max(1, min(8, os.cpu_count() or 4)))
             ck = torch.load(s2_best, map_location="cpu", weights_only=False)
-            UNet = tw.build_unet()
-            m = UNet()
-            m.load_state_dict(ck["model"])
-            m.eval()
+            m, s2_meta = tw.load_stage2_checkpoint_model(ck, "cpu")
             self.s2 = m
+            self.s2_meta = s2_meta
             self.g_mean = np.asarray(ck["g_mean"], np.float32)
             self.g_std = np.asarray(ck["g_std"], np.float32)
-            self.refl_scale = float(ck.get("refl_scale", tw.REFL_SCALE))
-            self.prate_scale = float(ck.get("prate_scale", tw.PRATE_SCALE))
+            self.refl_scale = float(s2_meta.get("refl_scale", tw.REFL_SCALE))
+            self.prate_scale = float(s2_meta.get("prate_scale", tw.PRATE_SCALE))
             self.meta["stage2_run_id"] = active.get("stage2_run_id") or ck.get("run_id")
             self.meta["stage2_epoch"] = ck.get("epoch")
-            self.meta["stage2_out_channels"] = list(ck.get("out_channels", []))
+            self.meta["stage2_in_channels"] = s2_meta.get("in_channels")
+            self.meta["stage2_out_channels"] = list(s2_meta.get("out_channels", []))
         except Exception as e:
             self.errors.append(f"stage2 load failed: {e!r}")
         try:
@@ -359,6 +366,36 @@ class Models:
             self.meta["stage2_best_bytes"] = st.st_size
         except OSError:
             pass
+        if isinstance(s2_online_best, Path) and s2_online_best.is_file():
+            try:
+                import torch
+                torch.set_num_threads(max(1, min(8, os.cpu_count() or 4)))
+                ck_on = torch.load(s2_online_best, map_location="cpu", weights_only=False)
+                m_on, s2o_meta = tw.load_stage2_checkpoint_model(ck_on, "cpu")
+                self.s2_online = m_on
+                self.s2_online_meta = s2o_meta
+                self.g_mean_online = np.asarray(ck_on["g_mean"], np.float32)
+                self.g_std_online = np.asarray(ck_on["g_std"], np.float32)
+                self.refl_scale_online = float(s2o_meta.get("refl_scale", tw.REFL_SCALE))
+                self.prate_scale_online = float(s2o_meta.get("prate_scale", tw.PRATE_SCALE))
+                self.meta["stage2_online_run_id"] = active.get("stage2_online_run_id") or ck_on.get("run_id")
+                self.meta["stage2_online_epoch"] = ck_on.get("epoch")
+                self.meta["stage2_online_in_channels"] = s2o_meta.get("in_channels")
+                self.meta["stage2_online_out_channels"] = list(s2o_meta.get("out_channels", []))
+                st_on = s2_online_best.stat()
+                self.meta["stage2_online_best_mtime_utc"] = iso(
+                    dt.datetime.fromtimestamp(st_on.st_mtime, dt.timezone.utc).replace(tzinfo=None)
+                )
+                self.meta["stage2_online_best_bytes"] = st_on.st_size
+            except Exception as e:
+                self.errors.append(f"stage2_online load failed: {e!r}")
+        tracks_loaded: list[str] = []
+        if self.s2 is not None:
+            tracks_loaded.append("offline_satellite")
+        if self.s2_online is not None:
+            tracks_loaded.append("online_radar_residual")
+        self.meta["stage2_tracks_loaded"] = tracks_loaded
+        self.meta["stage2_experimental"] = bool(self.s2_online is None)
         try:
             summ = json.loads(summary_path.read_text(encoding="utf-8"))
             summ_promoted = (summ.get("promotion") or {}).get("promoted")
@@ -378,8 +415,13 @@ class Models:
             self.meta["stage1_mtime_utc"] = iso(dt.datetime.fromtimestamp(max(p.stat().st_mtime for p in s1_files), dt.timezone.utc).replace(tzinfo=None))
         s1_rid = self.meta.get("stage1_run_id")
         s2_rid = self.meta.get("stage2_run_id")
+        s2o_rid = self.meta.get("stage2_online_run_id") if self.s2_online is not None else None
         if s1_rid and s2_rid and s1_rid != s2_rid:
             run_tag = f"s1:{s1_rid}+s2:{s2_rid}"
+            if s2o_rid and s2o_rid != s2_rid:
+                run_tag += f"+s2on:{s2o_rid}"
+        elif s2o_rid and s2_rid and s2o_rid != s2_rid:
+            run_tag = f"s1:{s1_rid or s2_rid}+s2:{s2_rid}+s2on:{s2o_rid}"
         else:
             run_tag = self.meta.get("promoted_run_id") or s1_rid or s2_rid or self.meta.get("summary_run_id") or "legacy"
         self.meta["model_version"] = f"{run_tag}@{self.meta.get('stage2_best_mtime_utc')}"
@@ -520,6 +562,7 @@ def forecast_slot(
     rec["mrms_trend_span_min"] = int(trend_span_min) if rm30_slot is not None else None
     adv_grids: dict[str, np.ndarray] = {}
     adv_fc_for_s1: dict | None = None
+    r_adv_prev: dict | None = None
     if r0 is not None:
         r0_refl_val = max(0.0, float(r0["site_refl_max"]))
         r0_5km_raw = tw._radar_box_max_dbz(r0, "5km")
@@ -588,6 +631,7 @@ def forecast_slot(
             }
         except Exception as e:
             adv_grids = {}
+            r_adv_prev = None
             adv_fc_for_s1 = {"available": False}
             anomaly("advection_baseline_error", "warning", {"error": repr(e)}, t0)
             rec["advection_as_issued"] = {
@@ -684,20 +728,63 @@ def forecast_slot(
     if s1_prob_out:
         rec["stage1_prob"] = s1_prob_out
 
-    # ---- Stage 2 (experimental satellite-only U-Net until Wave 2c online track lands)
-    s2_out = {"experimental": True}
+    # ---- Stage 2 (Two-Track U-Net on CPU: Online Radar + Advection-Residual when causal radar r0 is valid,
+    #      automatically falling back to Offline Satellite-Only during MRMS/internet outages)
+    s2_online_m = getattr(models, "s2_online", None)
+    s2_offline_m = getattr(models, "s2", None)
+    use_online_s2 = (r0 is not None) and (s2_online_m is not None)
+    s2_out: dict = {
+        "experimental": not bool(use_online_s2),
+    }
     pred_path = None
-    if models.s2 is not None:
+    if use_online_s2 or s2_offline_m is not None:
         try:
             import torch
-            x = torch.from_numpy(tw.normalize_goes_stack(frames, models.g_mean, models.g_std)[None])
             tstart = time.time()
-            with torch.no_grad():
-                p = models.s2(x).float().numpy()[0]
+            if use_online_s2 and r0 is not None and s2_online_m is not None:
+                x_goes = tw.normalize_goes_stack(
+                    frames,
+                    getattr(models, "g_mean_online", models.g_mean),
+                    getattr(models, "g_std_online", models.g_std),
+                )
+                refl_scale_used = float(getattr(models, "refl_scale_online", models.refl_scale))
+                prate_scale_used = float(getattr(models, "prate_scale_online", models.prate_scale))
+                extra_x, anchor_refl = tw.build_stage2_online_tensors(
+                    r0,
+                    r_adv_prev,
+                    adv_fc_for_s1,
+                    refl_scale=refl_scale_used,
+                    prate_scale=prate_scale_used,
+                )
+                x = torch.from_numpy(np.concatenate([x_goes, extra_x], axis=0)[None])
+                with torch.no_grad():
+                    raw_p = s2_online_m(x).float().numpy()[0]
+                s2_on_meta = getattr(models, "s2_online_meta", None) or {}
+                s2_tmode = str(s2_on_meta.get("target_mode") or "advection_residual")
+                p_refl = (raw_p[:2] + anchor_refl) if s2_tmode == "advection_residual" else raw_p[:2]
+                s2_track = "online_radar_residual"
+                s2_fallback_reason = None
+            else:
+                assert s2_offline_m is not None
+                x = torch.from_numpy(tw.normalize_goes_stack(frames, models.g_mean, models.g_std)[None])
+                with torch.no_grad():
+                    raw_p = s2_offline_m(x).float().numpy()[0]
+                s2_off_meta = getattr(models, "s2_meta", None) or {}
+                s2_tmode = str(s2_off_meta.get("target_mode") or "direct")
+                p_refl = raw_p[:2]
+                refl_scale_used = models.refl_scale
+                prate_scale_used = models.prate_scale
+                s2_track = "offline_satellite"
+                s2_fallback_reason = "no_valid_causal_radar" if (s2_online_m is not None and r0 is None) else None
+
             s2_out["forward_s"] = round(time.time() - tstart, 3)
-            refl30_raw = p[0] * models.refl_scale
-            refl60_raw = p[1] * models.refl_scale
-            prate30_raw = np.expm1(np.clip(p[2], -5.0, 5.0) * math.log1p(models.prate_scale))
+            s2_out["track"] = s2_track
+            s2_out["target_mode"] = s2_tmode
+            if s2_fallback_reason:
+                s2_out["fallback_reason"] = s2_fallback_reason
+            refl30_raw = p_refl[0] * refl_scale_used
+            refl60_raw = p_refl[1] * refl_scale_used
+            prate30_raw = np.expm1(np.clip(raw_p[2], -5.0, 5.0) * math.log1p(prate_scale_used))
             refl30 = np.clip(refl30_raw, 0.0, tw.REFL_MAX_CLIP)
             refl60 = np.clip(refl60_raw, 0.0, tw.REFL_MAX_CLIP)
             prate30 = np.clip(prate30_raw, 0.0, None)
@@ -706,9 +793,30 @@ def forecast_slot(
             s2_out["prate_p30"] = grid_stats(prate30)
             s2_out["raw_min"] = {"refl_p30": float(np.min(refl30_raw)), "refl_p60": float(np.min(refl60_raw)), "prate_p30": float(np.min(prate30_raw))}
             s2_out["raw_max"] = {"refl_p30": float(np.max(refl30_raw)), "refl_p60": float(np.max(refl60_raw)), "prate_p30": float(np.max(prate30_raw))}
-            s2_out["raw_log_prate_min"] = float(np.min(p[2]))
-            finite = bool(np.isfinite(p).all())
+            s2_out["raw_log_prate_min"] = float(np.min(raw_p[2]))
+            finite = bool(np.isfinite(raw_p).all()) and bool(np.isfinite(p_refl).all())
             s2_out["finite"] = finite
+
+            extra_prob_npz: dict[str, np.ndarray] = {}
+            if raw_p.shape[0] >= 7:
+                rs, cs = site_box_resized()
+                exc_out: dict[str, dict] = {}
+                for ei, pname in enumerate(("prob_refl20_p30", "prob_refl35_p30", "prob_refl20_p60", "prob_refl35_p60")):
+                    lgt = np.clip(raw_p[3 + ei], -30.0, 30.0)
+                    pg = (1.0 / (1.0 + np.exp(-lgt))).astype(np.float32)
+                    extra_prob_npz[pname] = pg.astype(np.float16)
+                    box_p = pg[rs, cs]
+                    box_fin = box_p[np.isfinite(box_p)]
+                    fin_p = pg[np.isfinite(pg)]
+                    exc_out[pname] = {
+                        "site_max": float(box_fin.max()) if box_fin.size else None,
+                        "site_mean": float(box_fin.mean()) if box_fin.size else None,
+                        "grid_max": float(fin_p.max()) if fin_p.size else None,
+                        "grid_mean": float(fin_p.mean()) if fin_p.size else None,
+                        "grid_frac_ge50": float((fin_p >= 0.5).mean()) if fin_p.size else None,
+                    }
+                s2_out["exceedance_probs"] = exc_out
+
             PREDS.mkdir(parents=True, exist_ok=True)
             pred_path = PREDS / f"{t0:%Y%m%d_%H%M}.npz"
             tmp = pred_path.with_name(f".{pred_path.name}.tmp.{os.getpid()}")
@@ -724,7 +832,9 @@ def forecast_slot(
                     refl_p60=refl60.astype(np.float16),
                     prate_p30=prate30.astype(np.float16),
                     t0_utc=iso(t0),
+                    stage2_track=s2_track,
                     model_version=str(models.meta.get("model_version")),
+                    **extra_prob_npz,
                     **extra_adv_npz,
                 )
             tw._os_replace_with_retry(tmp, pred_path)
@@ -732,7 +842,24 @@ def forecast_slot(
         except Exception as e:
             anomaly("model_error", "error", {"stage": "stage2", "error": repr(e)}, t0)
     else:
-        anomaly("model_error", "error", {"stage": "stage2", "error": "checkpoint not loaded"}, t0)
+        if s2_online_m is not None and s2_offline_m is None and r0 is None:
+            skip_reason = "stage2_online_loaded_but_no_valid_causal_radar_and_offline_unavailable"
+            s2_out["skipped"] = True
+            s2_out["skip_reason"] = skip_reason
+            anomaly(
+                "model_error",
+                "error",
+                {
+                    "stage": "stage2",
+                    "error": skip_reason,
+                    "stage2_online_loaded": True,
+                    "stage2_offline_loaded": False,
+                    "causal_radar_r0": False,
+                },
+                t0,
+            )
+        else:
+            anomaly("model_error", "error", {"stage": "stage2", "error": "checkpoint not loaded"}, t0)
     rec["stage2"] = s2_out
 
     # ---- sanity anomalies
@@ -2013,17 +2140,23 @@ def rollup(
         }
         s2 = latest_forecast.get("stage2") or {}
         lf["stage2"] = {
-            "experimental": True,
+            "experimental": bool(s2.get("experimental", True)),
+            "track": s2.get("track"),
+            "target_mode": s2.get("target_mode"),
+            "fallback_reason": s2.get("fallback_reason"),
+            "exceedance_probs": s2.get("exceedance_probs"),
             **{k: s2.get(k) for k in ("refl_p30", "refl_p60", "prate_p30", "forward_s")},
         }
     kinds = {}
     for a in anomalies:
         kinds[a.get("kind")] = kinds.get(a.get("kind"), 0) + 1
+    model_meta = extra.get("model") if isinstance(extra.get("model"), dict) else {}
+    s2_exp_top = bool(model_meta.get("stage2_experimental", True))
     out = {
         "last_run_local": dt.datetime.now().isoformat(timespec="seconds"),
         "last_run_utc": iso(now),
         "status": status,
-        "stage2_experimental": True,
+        "stage2_experimental": s2_exp_top,
         "primary_metric_spec": tw.PRIMARY_SUCCESS_METRIC,
         "min_n_paired_for_skill": int(min_n_paired_for_skill),
         **extra,
@@ -2196,8 +2329,9 @@ def main() -> int:
     models = Models()
     for e in models.errors:
         anomaly("model_error", "error", {"error": e, "model": models.meta})
+    s2_tracks_str = "+".join(models.meta.get("stage2_tracks_loaded") or []) or "MISSING"
     log(f"models: {models.meta.get('model_version')} ({models.meta.get('checkpoint_source')}) "
-        f"stage1={sorted(models.s1)} probs={models.meta.get('stage1_prob_models')} stage2={'ok' if models.s2 is not None else 'MISSING'}")
+        f"stage1={sorted(models.s1)} probs={models.meta.get('stage1_prob_models')} stage2={s2_tracks_str}")
 
     surf = tw.load_surface(surf_files)
     local = tw.load_local(local_files)
@@ -2255,7 +2389,7 @@ def main() -> int:
             log(f"forecast t0={iso(t0)} ({reason}, delay={rec.get('issue_delay_min')}m): "
                 f"S1 refl +30={fmt(s1.get('y_refl_30'))} +60={fmt(s1.get('y_refl_60'))} dBZ, "
                 f"prate +30={fmt(s1.get('y_prate_30'))} +60={fmt(s1.get('y_prate_60'))}{p_info} | "
-                f"S2 site max +30={fmt((s2.get('refl_p30') or {}).get('site_max'))} +60={fmt((s2.get('refl_p60') or {}).get('site_max'))} dBZ | "
+                f"S2[{s2.get('track', 'offline')}] site max +30={fmt((s2.get('refl_p30') or {}).get('site_max'))} +60={fmt((s2.get('refl_p60') or {}).get('site_max'))} dBZ | "
                 f"persistence t0 site={fmt((rec.get('persistence_as_issued') or {}).get('site_refl_max_t0'))}")
 
     new_scores = score_pending(mrms)
@@ -2269,7 +2403,7 @@ def main() -> int:
 
     failed_reasons: list[str] = []
     degraded_reasons: list[str] = []
-    if not models.s1 and models.s2 is None:
+    if not models.s1 and models.s2 is None and models.s2_online is None:
         failed_reasons.append("no_models_loaded")
     elif models.errors:
         degraded_reasons.append("partial_model_load")
