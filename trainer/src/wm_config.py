@@ -128,6 +128,8 @@ NEXRAD_SITE = (env("WEATHER_ML_NEXRAD_SITE", "KXXX") or "KXXX").upper()
 # ---------------------------------------------------------------- memory & frame-cache scaling (R10)
 # Maximum resized GOES frames held simultaneously in trainer RAM LRU (~1.14 MiB/frame; 512 ~= 585 MiB, 0 = pure SSD).
 GOES_RAM_CACHE_FRAMES = max(0, int(env("WEATHER_ML_GOES_RAM_CACHE_FRAMES", "512")))
+# Maximum resized radar frames held simultaneously in trainer RAM LRU (~0.34 MiB/frame; 1024 ~= 350 MiB, 0 = pure SSD).
+RADAR_RAM_CACHE_FRAMES = max(0, int(env("WEATHER_ML_RADAR_RAM_CACHE_FRAMES", "1024")))
 # Age- and disk-budget pruning for unreferenced files under <ROOT>/cache/frames/ (<= 0 disables that limit).
 FRAME_CACHE_MAX_AGE_DAYS = float(env("WEATHER_ML_FRAME_CACHE_MAX_AGE_DAYS", "45"))
 FRAME_CACHE_MAX_GIB = float(env("WEATHER_ML_FRAME_CACHE_MAX_GIB", "40"))

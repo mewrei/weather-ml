@@ -30,6 +30,7 @@ from wm_data import (
     is_site_radar_valid,
     log,
     resolve_active_checkpoints,
+    safe_torch_load,
 )
 from wm_features import prepare_df_for_stage1_bundle
 from wm_stage1 import (
@@ -37,6 +38,7 @@ from wm_stage1 import (
     evaluate_stage1_split,
     load_stage1_bundle,
     predict_stage1_df,
+    predict_stage1_multiscale_df,
 )
 from wm_stage2 import (
     evaluate_stage2_model,
@@ -179,19 +181,42 @@ def build_primary_scorecard(
     }
 
 
-def _composite_s1_rmse(eval_dict: dict) -> float | None:
+STAGE1_COMPOSITE_REFL_SPECS: tuple[tuple[str, str], ...] = (
+    ("targets", "y_refl_30"),
+    ("targets", "y_refl_60"),
+    ("multiscale_targets", "y_refl_25km_30"),
+    ("multiscale_targets", "y_refl_25km_60"),
+)
+
+
+def _available_s1_refl_targets(eval_dict: dict) -> set[str]:
+    found: set[str] = set()
+    if not isinstance(eval_dict, dict):
+        return found
+    for bucket, tgt in STAGE1_COMPOSITE_REFL_SPECS:
+        v = ((eval_dict.get(bucket) or {}).get(tgt) or {}).get("rmse")
+        if v is not None and math.isfinite(float(v)):
+            found.add(tgt)
+    return found
+
+
+def _composite_s1_rmse(eval_dict: dict, *, target_filter: set[str] | None = None) -> float | None:
     vals = []
-    for tgt in ("y_refl_30", "y_refl_60"):
-        v = (eval_dict.get("targets", {}).get(tgt) or {}).get("rmse")
+    for bucket, tgt in STAGE1_COMPOSITE_REFL_SPECS:
+        if target_filter is not None and tgt not in target_filter:
+            continue
+        v = ((eval_dict.get(bucket) or {}).get(tgt) or {}).get("rmse")
         if v is not None and math.isfinite(float(v)):
             vals.append(float(v))
     return float(np.mean(vals)) if vals else None
 
 
-def _composite_s1_wet_rmse(eval_dict: dict, min_wet: int = 5) -> float | None:
+def _composite_s1_wet_rmse(eval_dict: dict, min_wet: int = 5, *, target_filter: set[str] | None = None) -> float | None:
     vals = []
-    for tgt in ("y_refl_30", "y_refl_60"):
-        wo = ((eval_dict.get("targets", {}).get(tgt) or {}).get("wet_only")) or {}
+    for bucket, tgt in STAGE1_COMPOSITE_REFL_SPECS:
+        if target_filter is not None and tgt not in target_filter:
+            continue
+        wo = (((eval_dict.get(bucket) or {}).get(tgt) or {}).get("wet_only")) or {}
         if int(wo.get("n") or 0) >= min_wet and wo.get("rmse") is not None and math.isfinite(float(wo["rmse"])):
             vals.append(float(wo["rmse"]))
     return float(np.mean(vals)) if vals else None
@@ -208,20 +233,24 @@ def _extract_s1_storm_csi(eval_dict: dict, min_positives: int = 3) -> tuple[str 
     return None, None
 
 
-def _composite_s1_persistence_rmse(eval_dict: dict) -> float | None:
+def _composite_s1_persistence_rmse(eval_dict: dict, *, target_filter: set[str] | None = None) -> float | None:
     vals = []
-    for tgt in ("y_refl_30", "y_refl_60"):
-        pb = ((eval_dict.get("targets", {}).get(tgt) or {}).get("persistence_baseline")) or {}
+    for bucket, tgt in STAGE1_COMPOSITE_REFL_SPECS:
+        if target_filter is not None and tgt not in target_filter:
+            continue
+        pb = (((eval_dict.get(bucket) or {}).get(tgt) or {}).get("persistence_baseline")) or {}
         v = pb.get("rmse")
         if v is not None and math.isfinite(float(v)):
             vals.append(float(v))
     return float(np.mean(vals)) if vals else None
 
 
-def _composite_s1_advection_rmse(eval_dict: dict) -> float | None:
+def _composite_s1_advection_rmse(eval_dict: dict, *, target_filter: set[str] | None = None) -> float | None:
     vals = []
-    for tgt in ("y_refl_30", "y_refl_60"):
-        ab = ((eval_dict.get("targets", {}).get(tgt) or {}).get("advection_baseline")) or {}
+    for bucket, tgt in STAGE1_COMPOSITE_REFL_SPECS:
+        if target_filter is not None and tgt not in target_filter:
+            continue
+        ab = (((eval_dict.get(bucket) or {}).get(tgt) or {}).get("advection_baseline")) or {}
         v = ab.get("rmse")
         if v is not None and math.isfinite(float(v)):
             vals.append(float(v))
@@ -292,13 +321,15 @@ def _stage1_paired_group_bootstrap(
 ) -> dict:
     if len(eval_df) == 0 or "group" not in eval_df.columns:
         return {"available": False, "n_groups": 0, "suppressed_reason": "missing_group_column"}
-    c_preds, _ = predict_stage1_df(cand_bundle, eval_df)
-    i_preds, _ = predict_stage1_df(inc_bundle, inc_eval_df)
+    c_preds_base, _ = predict_stage1_df(cand_bundle, eval_df)
+    i_preds_base, _ = predict_stage1_df(inc_bundle, inc_eval_df)
+    c_preds = {**c_preds_base, **predict_stage1_multiscale_df(cand_bundle, eval_df)}
+    i_preds = {**i_preds_base, **predict_stage1_multiscale_df(inc_bundle, inc_eval_df)}
     g_col = eval_df["group"].astype(str).to_numpy()
     g_w: dict[str, float] = {}
     g_sc: dict[str, float] = {}
     g_sr: dict[str, float] = {}
-    for tgt in ("y_refl_30", "y_refl_60"):
+    for _bucket, tgt in STAGE1_COMPOSITE_REFL_SPECS:
         if tgt not in eval_df.columns or tgt not in c_preds or tgt not in i_preds:
             continue
         yv = eval_df[tgt].to_numpy(dtype=float)
@@ -806,6 +837,8 @@ def decide_promotion(
     s2_compat_notes: list[str] = []
     s2o_compat_notes: list[str] = []
 
+    cand_vs_inc_s1_rmse = cand_s1_rmse
+    cand_vs_inc_s1_wet_rmse = cand_s1_wet_rmse
     try:
         inc_bundle = load_stage1_bundle(inc_s1_dir)
         inc_s1_loadable = bool(inc_bundle.get("models"))
@@ -819,16 +852,22 @@ def decide_promotion(
             if inc_eval_df is not eval_df:
                 compat_notes.append("incumbent_stage1_evaluated_with_retired_doy_compat")
             inc_s1_eval = evaluate_stage1_split(inc_bundle, inc_eval_df)
-            inc_s1_rmse = _composite_s1_rmse(inc_s1_eval)
-            inc_s1_wet_rmse = _composite_s1_wet_rmse(inc_s1_eval)
+            common_s1_tgts = _available_s1_refl_targets(cand_s1_eval) & _available_s1_refl_targets(inc_s1_eval)
+            if common_s1_tgts:
+                inc_s1_rmse = _composite_s1_rmse(inc_s1_eval, target_filter=common_s1_tgts)
+                inc_s1_wet_rmse = _composite_s1_wet_rmse(inc_s1_eval, target_filter=common_s1_tgts)
+                cand_vs_inc_s1_rmse = _composite_s1_rmse(cand_s1_eval, target_filter=common_s1_tgts)
+                cand_vs_inc_s1_wet_rmse = _composite_s1_wet_rmse(cand_s1_eval, target_filter=common_s1_tgts)
+            else:
+                inc_s1_rmse = _composite_s1_rmse(inc_s1_eval)
+                inc_s1_wet_rmse = _composite_s1_wet_rmse(inc_s1_eval)
     except Exception as exc:
         note = f"incumbent_stage1_error:{type(exc).__name__}"
         compat_notes.append(note)
         s1_compat_notes.append(note)
 
     try:
-        import torch
-        ck = torch.load(inc_s2_best, map_location=device, weights_only=False)
+        ck = safe_torch_load(inc_s2_best, map_location=device)
         inc_m, inc_meta = load_stage2_checkpoint_model(ck, device)
         inc_g_mean = np.asarray(ck["g_mean"], np.float32)
         inc_g_std = np.asarray(ck["g_std"], np.float32)
@@ -858,8 +897,7 @@ def decide_promotion(
     has_inc_s2_online = isinstance(inc_s2_on_best, Path) and inc_s2_on_best.is_file()
     if has_online_cand and has_inc_s2_online and online_eval_s:
         try:
-            import torch
-            ck_on = torch.load(inc_s2_on_best, map_location=device, weights_only=False)
+            ck_on = safe_torch_load(inc_s2_on_best, map_location=device)
             inc_m_on, inc_meta_on = load_stage2_checkpoint_model(ck_on, device)
             inc_on_mean = np.asarray(ck_on["g_mean"], np.float32)
             inc_on_std = np.asarray(ck_on["g_std"], np.float32)
@@ -898,10 +936,15 @@ def decide_promotion(
             s1_reasons.append("missing_stage1_persistence_baseline_require_force_promote")
         elif float(cand_s1_rmse) > float(persist_s1_rmse) * 1.03 + 0.05:
             s1_reasons.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > persistence {persist_s1_rmse:.3f}")
-        elif inc_s1_rmse is not None and math.isfinite(float(inc_s1_rmse)) and float(cand_s1_rmse) > float(inc_s1_rmse) * 1.03 + 0.05:
-            s1_reasons.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
+        elif (
+            inc_s1_rmse is not None
+            and cand_vs_inc_s1_rmse is not None
+            and math.isfinite(float(inc_s1_rmse))
+            and float(cand_vs_inc_s1_rmse) > float(inc_s1_rmse) * 1.03 + 0.05
+        ):
+            s1_reasons.append(f"stage1_refl_rmse {cand_vs_inc_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
     else:
-        if inc_s1_rmse is None or inc_bundle is None:
+        if inc_s1_rmse is None or inc_bundle is None or cand_vs_inc_s1_rmse is None:
             s1_reasons.append(f"incumbent_stage1_unavailable:{','.join(s1_compat_notes) or 'missing_metric'}")
         else:
             s1_boot_ci = _stage1_paired_group_bootstrap(cand_s1_bundle, inc_bundle, eval_df, inc_eval_df)
@@ -910,16 +953,16 @@ def decide_promotion(
                 if hi95 > 0.0:
                     s1_reasons.append(
                         f"stage1_block_bootstrap_upper_ci95 {hi95:+.3f} > 0.000 "
-                        f"(cand {cand_s1_rmse:.3f} vs incumbent {inc_s1_rmse:.3f})"
+                        f"(cand {cand_vs_inc_s1_rmse:.3f} vs incumbent {inc_s1_rmse:.3f})"
                     )
-            elif float(cand_s1_rmse) > float(inc_s1_rmse) + 0.02:
-                s1_reasons.append(f"stage1_refl_rmse {cand_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
+            elif float(cand_vs_inc_s1_rmse) > float(inc_s1_rmse) + 0.02:
+                s1_reasons.append(f"stage1_refl_rmse {cand_vs_inc_s1_rmse:.3f} > incumbent {inc_s1_rmse:.3f}")
             if (
-                cand_s1_wet_rmse is not None
+                cand_vs_inc_s1_wet_rmse is not None
                 and inc_s1_wet_rmse is not None
-                and float(cand_s1_wet_rmse) > float(inc_s1_wet_rmse) + 0.15
+                and float(cand_vs_inc_s1_wet_rmse) > float(inc_s1_wet_rmse) + 0.15
             ):
-                s1_reasons.append(f"stage1_wet_refl_rmse {cand_s1_wet_rmse:.3f} > incumbent {inc_s1_wet_rmse:.3f} + 0.150")
+                s1_reasons.append(f"stage1_wet_refl_rmse {cand_vs_inc_s1_wet_rmse:.3f} > incumbent {inc_s1_wet_rmse:.3f} + 0.150")
             if cand_s1_csi_key is not None and cand_s1_csi is not None:
                 inc_blk = ((inc_s1_eval.get("targets") or {}).get("y_refl_30") or {}).get(cand_s1_csi_key) or {}
                 inc_csi_v = inc_blk.get("csi")
@@ -1641,26 +1684,33 @@ def prune_run_dirs(ckpt_root: Path, keep_full: int = 5, keep_smoke: int = 2) -> 
     if ptr_file.is_file():
         try:
             ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
-            for k in (
-                "run_id",
-                "previous_run_id",
-                "stage1_run_id",
-                "previous_stage1_run_id",
-                "stage2_run_id",
-                "previous_stage2_run_id",
-                "stage2_online_run_id",
-                "previous_stage2_online_run_id",
-            ):
-                if ptr.get(k):
-                    protected.add(str(ptr[k]))
-            for pk in ("stage1_dir", "stage2_best", "stage2_online_best", "summary"):
-                pval = ptr.get(pk)
-                if isinstance(pval, str):
-                    parts = Path(pval).parts
-                    if len(parts) >= 2 and parts[0] == "runs":
-                        protected.add(parts[1])
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"WARNING: prune_run_dirs aborted; failed reading {ptr_file}: {type(exc).__name__}: {exc}")
+            return []
+        if not isinstance(ptr, dict):
+            log(f"WARNING: prune_run_dirs aborted; {ptr_file} is not a JSON object")
+            return []
+        for k in (
+            "run_id",
+            "previous_run_id",
+            "stage1_run_id",
+            "previous_stage1_run_id",
+            "stage2_run_id",
+            "previous_stage2_run_id",
+            "stage2_online_run_id",
+            "previous_stage2_online_run_id",
+        ):
+            if ptr.get(k):
+                protected.add(str(ptr[k]))
+        for pk in ("stage1_dir", "stage2_best", "stage2_online_best", "summary"):
+            pval = ptr.get(pk)
+            if isinstance(pval, str):
+                parts = Path(pval.replace("\\", "/")).parts
+                if len(parts) >= 2 and parts[0] == "runs":
+                    protected.add(parts[1])
+        if not protected:
+            log(f"WARNING: prune_run_dirs aborted; {ptr_file} yielded no protected run IDs")
+            return []
 
     all_dirs = sorted([p for p in runs_root.iterdir() if p.is_dir()], key=lambda p: p.name)
     smoke_dirs = [p for p in all_dirs if p.name.endswith("_smoke")]

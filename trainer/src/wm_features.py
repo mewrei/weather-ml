@@ -477,12 +477,17 @@ def _region_refl_stats(vals_1d: np.ndarray, n_total: int) -> tuple[float, float,
 
 def _extract_radar_spatial_stats(
     r: dict | None,
-    memo: dict[int, dict[str, tuple[float, float, float, float]]] | None = None,
+    memo: dict | None = None,
 ) -> dict[str, tuple[float, float, float, float]]:
     if not is_site_radar_valid(r) or r is None or "refl" not in r:
         return {}
-    if memo is not None and id(r) in memo:
-        return memo[id(r)]
+    cached_inline = r.get("_spatial_stats")
+    if isinstance(cached_inline, dict):
+        return cached_inline
+    ck_raw = r.get("_cache_key")
+    memo_key = f"ck:{ck_raw}" if ck_raw is not None else None
+    if memo is not None and memo_key is not None and memo_key in memo:
+        return memo[memo_key]
     arr = np.asarray(r["refl"], dtype=np.float32)
     if arr.shape != (OUT_H, OUT_W):
         return {}
@@ -494,8 +499,12 @@ def _extract_radar_spatial_stats(
         stats[bname] = _region_refl_stats(clipped[rs, cs].ravel(), n_tot)
     for rname, (fidx, n_tot) in ring_masks.items():
         stats[rname] = _region_refl_stats(flat[fidx] if n_tot > 0 else flat[:0], n_tot)
-    if memo is not None:
-        memo[id(r)] = stats
+    if isinstance(r, dict):
+        r["_spatial_stats"] = stats
+    if memo is not None and memo_key is not None:
+        if len(memo) >= 4096:
+            memo.clear()
+        memo[memo_key] = stats
     return stats
 
 
