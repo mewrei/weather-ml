@@ -950,7 +950,24 @@ def forecast_slot(
         except Exception as e:
             anomaly("model_error", "error", {"stage": "stage2", "error": repr(e)}, t0)
     else:
-        anomaly("model_error", "error", {"stage": "stage2", "error": "checkpoint not loaded"}, t0)
+        if s2_online_m is not None and s2_offline_m is None and r0 is None:
+            skip_reason = "stage2_online_loaded_but_no_valid_causal_radar_and_offline_unavailable"
+            s2_out["skipped"] = True
+            s2_out["skip_reason"] = skip_reason
+            anomaly(
+                "model_error",
+                "error",
+                {
+                    "stage": "stage2",
+                    "error": skip_reason,
+                    "stage2_online_loaded": True,
+                    "stage2_offline_loaded": False,
+                    "causal_radar_r0": False,
+                },
+                t0,
+            )
+        else:
+            anomaly("model_error", "error", {"stage": "stage2", "error": "checkpoint not loaded"}, t0)
     rec["stage2"] = s2_out
 
     # ---- sanity anomalies
