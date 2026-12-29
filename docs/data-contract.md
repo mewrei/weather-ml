@@ -23,7 +23,7 @@ The `collector/` container and the `trainer/` host communicate **exclusively** t
       mrms/*.npz                       # 10-minute 4-product MRMS regional crops (schema_version 1 or 2)
       nexrad/*                         # Raw NEXRAD Level II volume scans (pre-2020-10-14 events)
   live/
-    _status.json                       # Collector per-source health & freshness (Docker HEALTHCHECK)
+    _status.json                       # Collector per-source health & freshness (Docker HEALTHCHECK); MRMS is degraded when live window slots are missing or stale
     _mrms_watermark.json               # Persistent live MRMS contiguous slot watermark & daily gap-scan state
     YYYY/MM/DD/
       goes/*.npz                       # Live 10-minute 7-band GOES ABI crops (schema_version 2)

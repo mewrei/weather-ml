@@ -730,13 +730,20 @@ _mrms_listing_cache = {}
 
 
 def mrms_list_day(product, day, refresh=False):
-    """Return sorted [(timestamp, key)] for one product/day (cached)."""
+    """Return sorted [(timestamp, key)] for one product/day (cached).
+
+    The in-process cache avoids repeat S3 LIST calls within a cycle. Any real
+    LIST refreshes the s3fs directory cache so newly published objects appear
+    after `_mrms_listing_cache` is dropped at the start of a live cycle.
+    """
     ck = (product, day.strftime("%Y%m%d"))
     if not refresh and ck in _mrms_listing_cache:
         return _mrms_listing_cache[ck]
     prefix = f"{MRMS_BUCKET}/CONUS/{product}/{day:%Y%m%d}/"
     try:
-        keys = fs().ls(prefix, refresh=refresh)
+        # s3fs keeps its own dircache; refresh=False would hide files published
+        # after the first listing of this prefix in the process lifetime.
+        keys = fs().ls(prefix, refresh=True)
     except FileNotFoundError:
         keys = []
     out = []
@@ -1010,10 +1017,15 @@ def _invalidate_mrms_listing_days(day_stamps: set[str]) -> None:
             _mrms_listing_cache.pop(ck, None)
 
 
+def _mrms_slot_path(slot: datetime) -> Path:
+    return DATA / "live" / f"{slot:%Y/%m/%d}" / "mrms" / f"{slot:%Y%m%d_%H%M}.npz"
+
+
 def live_mrms(now):
     # Latest completed 10-min slot FIRST, plus persistent watermark catch-up (up to MRMS_MAX_CATCHUP_HOURS)
-    # and an automatic once-per-UTC-day 24h gap scan, while invalidating _mrms_listing_cache ONCE per cycle
-    # so each MRMS product is listed at most once per day per cycle (instead of ~72-150 S3 LIST calls).
+    # and an automatic once-per-UTC-day 24h gap scan. Invalidate _mrms_listing_cache once per cycle so
+    # each needed product/day is listed at most once; mrms_list_day refreshes the s3fs directory cache
+    # on that LIST so newly published slots appear.
     latest = now.replace(second=0, microsecond=0)
     latest -= timedelta(minutes=latest.minute % 10)
     if now - latest < timedelta(minutes=3):
@@ -1046,12 +1058,12 @@ def live_mrms(now):
     } if slots else set()
     _invalidate_mrms_listing_days(touched_days)
 
-    latest_out = DATA / "live" / f"{latest:%Y/%m/%d}" / "mrms" / f"{latest:%Y%m%d_%H%M}.npz"
+    latest_out = _mrms_slot_path(latest)
     saved = repaired = already = failed = 0
     latest_failed = False
     last_err = None
     for slot in reversed(slots):
-        out = DATA / "live" / f"{slot:%Y/%m/%d}" / "mrms" / f"{slot:%Y%m%d_%H%M}.npz"
+        out = _mrms_slot_path(slot)
         if not mrms_slot_needs_refetch(out):
             already += 1
             continue
@@ -1072,15 +1084,21 @@ def live_mrms(now):
             last_err = f"{slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}"
             log(f"  MRMS ERROR {slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}")
 
-    # Advance contiguous watermark only up to the first still-incomplete slot
+    # Count incomplete window slots, and advance the contiguous watermark only
+    # up to the first still-incomplete slot.
     new_wm_slot = wm_slot
+    missing_slots = 0
+    stale_slots = 0
+    watermark_open = True
     for slot in slots:
-        out_s = DATA / "live" / f"{slot:%Y/%m/%d}" / "mrms" / f"{slot:%Y%m%d_%H%M}.npz"
-        if not mrms_slot_needs_refetch(out_s):
-            if new_wm_slot is None or slot > new_wm_slot:
-                new_wm_slot = slot
-        else:
-            break
+        out_s = _mrms_slot_path(slot)
+        if mrms_slot_needs_refetch(out_s):
+            missing_slots += 1
+            if slot < latest:
+                stale_slots += 1
+            watermark_open = False
+        elif watermark_open and (new_wm_slot is None or slot > new_wm_slot):
+            new_wm_slot = slot
     if new_wm_slot is not None or daily_gap_scan:
         _save_mrms_watermark({
             "updated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1092,19 +1110,32 @@ def live_mrms(now):
             "last_daily_gap_scan_day": today_str,
         })
 
+    latest_missing = mrms_slot_needs_refetch(latest_out)
     _last_cycle_details["mrms"] = {
         "saved": saved,
         "repaired": repaired,
         "already_complete": already,
         "failed_slots": failed,
+        "missing_slots": missing_slots,
+        "stale_slots": stale_slots,
         "latest_failed": latest_failed,
+        "latest_missing": latest_missing,
         "last_slot_error": last_err,
         "window_slots": len(slots),
         "daily_gap_scan": daily_gap_scan,
+        "latest_slot_utc": latest.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "last_complete_slot_utc": (
+            new_wm_slot.strftime("%Y-%m-%dT%H:%M:%SZ") if new_wm_slot is not None else None
+        ),
     }
-    if failed > 0 and (latest_failed or mrms_slot_needs_refetch(latest_out)):
+    if failed > 0 and (latest_failed or latest_missing):
         raise RuntimeError(f"MRMS failed with newest slot {latest:%Y%m%d_%H%M} incomplete ({last_err})")
-    if saved == 0:
+    if missing_slots:
+        log(
+            f"  MRMS: {missing_slots}/{len(slots)} window slots missing or incomplete"
+            f" ({stale_slots} stale, latest_missing={latest_missing})"
+        )
+    elif saved == 0:
         log("  MRMS: all recent slots already complete")
     return saved
 
@@ -1351,9 +1382,19 @@ def evaluate_collector_status(sources: dict) -> tuple[str, list[str]]:
     goes_det = (sources.get("goes") or {}).get("details") or {}
     if int(goes_det.get("failed_keys", 0)) > 0 and int((sources.get("goes") or {}).get("consecutive_errors", 0)) == 0:
         degraded_reasons.append(f"goes partial key errors ({goes_det.get('failed_keys')})")
-    mrms_det = (sources.get("mrms") or {}).get("details") or {}
-    if int(mrms_det.get("failed_slots", 0)) > 0 and int((sources.get("mrms") or {}).get("consecutive_errors", 0)) == 0:
+    mrms_info = sources.get("mrms") or {}
+    mrms_det = mrms_info.get("details") or {}
+    mrms_ce = int(mrms_info.get("consecutive_errors", 0))
+    if int(mrms_det.get("failed_slots", 0)) > 0 and mrms_ce == 0:
         degraded_reasons.append(f"mrms partial slot errors ({mrms_det.get('failed_slots')})")
+    missing_n = int(mrms_det.get("missing_slots", 0) or 0)
+    stale_n = int(mrms_det.get("stale_slots", 0) or 0)
+    if (missing_n > 0 or stale_n > 0 or bool(mrms_det.get("latest_missing"))) and mrms_ce == 0:
+        degraded_reasons.append(
+            f"mrms missing slots ({missing_n} missing, {stale_n} stale)"
+        )
+    if str(mrms_info.get("status") or "") == "degraded" and mrms_ce == 0 and missing_n == 0 and stale_n == 0:
+        degraded_reasons.append("mrms degraded")
     if failing_reasons:
         return "failing", failing_reasons + degraded_reasons
     if degraded_reasons:
@@ -1457,6 +1498,10 @@ def run_live():
                 st["last_error"] = None
                 if name in _last_cycle_details:
                     st["details"] = _last_cycle_details[name]
+                if name == "mrms":
+                    mrms_det = st.get("details") or {}
+                    if int(mrms_det.get("missing_slots", 0) or 0) > 0 or bool(mrms_det.get("latest_missing")):
+                        st["status"] = "degraded"
                 if was_alerting:
                     alert_sent_at.pop(name, None)
                     send_collector_alert(
