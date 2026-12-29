@@ -427,13 +427,30 @@ def _stage2_fss_scales_px() -> dict[str, int]:
     return out
 
 
-def _sample_persistence_refl_grid(s: dict, radar_arr: dict | None) -> np.ndarray:
-    """Return resized t0 reflectivity grid in dBZ for wet_mask alignment (NaN where t0 radar is absent/uncovered)."""
-    p = s["radar"].get(0)
-    if p is None:
-        return np.full((OUT_H, OUT_W), np.nan, dtype=np.float32)
-    r0 = radar_arr.get((p, s["radar_src"])) if (radar_arr is not None and (p, s["radar_src"]) in radar_arr) else cached_radar(p, s["radar_src"])
-    if not is_site_radar_valid(r0) or r0 is None or "refl" not in r0:
+def _sample_persistence_refl_grid(
+    s: dict,
+    radar_arr: dict | None,
+    *,
+    allow_lag10_fallback: bool = False,
+) -> np.ndarray:
+    """Return resized causal persistence reflectivity grid in dBZ for wet_mask alignment (NaN where causal radar is absent)."""
+    def _r_of(off: int):
+        p = s["radar"].get(off)
+        if p is None:
+            return None
+        r = (
+            radar_arr.get((p, s["radar_src"]))
+            if (radar_arr is not None and (p, s["radar_src"]) in radar_arr)
+            else cached_radar(p, s["radar_src"])
+        )
+        return r if is_site_radar_valid(r) else None
+
+    r0 = (
+        select_persistence_radar(_r_of, prefer_lag_min=0, allow_lag10_fallback=True)["r0"]
+        if allow_lag10_fallback
+        else _r_of(0)
+    )
+    if r0 is None or "refl" not in r0:
         return np.full((OUT_H, OUT_W), np.nan, dtype=np.float32)
     a0 = r0["refl"].astype(np.float32)
     return np.where(np.isfinite(a0), np.clip(a0, 0.0, REFL_MAX_CLIP), np.nan).astype(np.float32)
@@ -521,7 +538,10 @@ def evaluate_stage2_model(
             bsz = y_np.shape[0]
             batch_samples = samples_subset[offset : offset + bsz]
             offset += bsz
-            p0_batch = np.stack([_sample_persistence_refl_grid(s, radar_arr) for s in batch_samples], axis=0)
+            p0_batch = np.stack(
+                [_sample_persistence_refl_grid(s, radar_arr, allow_lag10_fallback=is_online) for s in batch_samples],
+                axis=0,
+            )
             p0_fin_batch = np.isfinite(p0_batch)
             has_p0_vec = p0_fin_batch.reshape(bsz, -1).any(axis=1)
 
@@ -682,14 +702,29 @@ def evaluate_stage2_model(
     return res, sample_imgs
 
 
-def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dict:
+def stage2_persistence_baselines(
+    samples_subset: list[dict],
+    radar_of_fn,
+    *,
+    allow_lag10_fallback: bool = False,
+) -> dict:
     out: dict = {}
     if not samples_subset:
         return out
+
+    def _causal_r0(s: dict):
+        if allow_lag10_fallback:
+            return select_persistence_radar(
+                lambda off, _s=s: radar_of_fn(_s, off),
+                prefer_lag_min=0,
+                allow_lag10_fallback=True,
+            )["r0"]
+        return radar_of_fn(s, 0)
+
     for lead, bkey in ((30, "persistence_baseline_refl_p30"), (60, "persistence_baseline_refl_p60")):
         ys, ps = [], []
         for s in samples_subset:
-            rt, r0 = radar_of_fn(s, lead), radar_of_fn(s, 0)
+            rt, r0 = radar_of_fn(s, lead), _causal_r0(s)
             if not is_site_radar_valid(rt) or not is_site_radar_valid(r0) or rt is None or r0 is None:
                 continue
             at, a0 = rt["refl"].astype(np.float32), r0["refl"].astype(np.float32)
@@ -716,7 +751,7 @@ def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dic
             out[bkey] = pb
     ys_pr, ps_pr = [], []
     for s in samples_subset:
-        rt, r0 = radar_of_fn(s, 30), radar_of_fn(s, 0)
+        rt, r0 = radar_of_fn(s, 30), _causal_r0(s)
         if not is_site_radar_valid(rt) or not is_site_radar_valid(r0) or rt is None or r0 is None or "prate" not in rt or "prate" not in r0:
             continue
         at, a0 = rt["prate"].astype(np.float32), r0["prate"].astype(np.float32)
@@ -731,7 +766,12 @@ def stage2_persistence_baselines(samples_subset: list[dict], radar_of_fn) -> dic
     return out
 
 
-def stage2_advection_baselines(samples_subset: list[dict], radar_of_fn) -> dict:
+def stage2_advection_baselines(
+    samples_subset: list[dict],
+    radar_of_fn,
+    *,
+    allow_lag10_fallback: bool = False,
+) -> dict:
     """Evaluate semi-Lagrangian radar advection on the exact same finite pixel domain and wet_only mask as persistence."""
     out: dict = {}
     if not samples_subset:
@@ -741,17 +781,29 @@ def stage2_advection_baselines(samples_subset: list[dict], radar_of_fn) -> dict:
     adv_cache: list[tuple[dict, dict | None, dict]] = []
     motion_active = 0
     for s in samples_subset:
-        r0 = radar_of_fn(s, 0)
+        if allow_lag10_fallback:
+            sel = select_persistence_radar(
+                lambda off, _s=s: radar_of_fn(_s, off),
+                prefer_lag_min=0,
+                allow_lag10_fallback=True,
+            )
+            r0 = sel["r0"]
+            r0_off = int(sel["r0_offset_min"]) if sel["r0_offset_min"] is not None else 0
+            lag_min = int(sel["lag_min"] or 0)
+        else:
+            r0 = radar_of_fn(s, 0)
+            r0_off = 0
+            lag_min = 0
         if not is_site_radar_valid(r0) or r0 is None:
             continue
         r_prev, _prev_off, dt_m = adv.select_advection_prev_radar(
-            lambda off, _s=s: radar_of_fn(_s, off), 0, is_site_radar_valid
+            lambda off, _s=s: radar_of_fn(_s, off), r0_off, is_site_radar_valid
         )
         adv_fc = adv.forecast_advection_from_radar(
             r0,
             r_prev,
             dt_motion_min=dt_m,
-            lag_min=0,
+            lag_min=lag_min,
             horizons=(30, 60),
             site_box_slices=(rs, cs),
             km_per_px_y=km_y,
@@ -1204,6 +1256,18 @@ def train_two_track_stage2(
             "history": online_history,
             "val_metrics": val_online_metrics,
             "benchmark_metrics": bench_online_metrics,
+            "val_persistence": (
+                stage2_persistence_baselines(val_online_s, radar_of, allow_lag10_fallback=True) if val_online_s else {}
+            ),
+            "val_advection": (
+                stage2_advection_baselines(val_online_s, radar_of, allow_lag10_fallback=True) if val_online_s else {}
+            ),
+            "benchmark_persistence": (
+                stage2_persistence_baselines(bench_online_s, radar_of, allow_lag10_fallback=True) if bench_online_s else {}
+            ),
+            "benchmark_advection": (
+                stage2_advection_baselines(bench_online_s, radar_of, allow_lag10_fallback=True) if bench_online_s else {}
+            ),
             "best_checkpoint": str(best_online_path),
         }
         if online_track_trained
@@ -1260,6 +1324,7 @@ def train_two_track_stage2(
             target_mode="direct",
         )
         conf_s2_on = None
+        confirm_online_s: list[dict] = []
         if online_track_trained and online_model is not None:
             confirm_online_s = filter_online_stage2_samples(confirm_s, radar_arr)
             if confirm_online_s:
@@ -1282,6 +1347,16 @@ def train_two_track_stage2(
             "stage2_online": conf_s2_on,
             "stage2_persistence": stage2_persistence_baselines(confirm_s, radar_of),
             "stage2_advection": stage2_advection_baselines(confirm_s, radar_of),
+            "stage2_online_persistence": (
+                stage2_persistence_baselines(confirm_online_s, radar_of, allow_lag10_fallback=True)
+                if confirm_online_s
+                else None
+            ),
+            "stage2_online_advection": (
+                stage2_advection_baselines(confirm_online_s, radar_of, allow_lag10_fallback=True)
+                if confirm_online_s
+                else None
+            ),
         }
 
     if sample_imgs is not None:

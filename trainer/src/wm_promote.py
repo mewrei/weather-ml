@@ -52,6 +52,8 @@ def build_primary_scorecard(
     s2_online_metrics: dict | None = None,
     s2_persist: dict | None = None,
     s2_advect: dict | None = None,
+    s2_online_persist: dict | None = None,
+    s2_online_advect: dict | None = None,
 ) -> dict:
     """Build the locked-in Wave 2b (R5) primary scorecard centered on 25 km exceedance BSS vs advection."""
     exc = (s1_eval or {}).get("exceedance") or {}
@@ -102,6 +104,10 @@ def build_primary_scorecard(
     s2_on_p30 = (s2_online_metrics or {}).get("refl_p30") or {}
     s2_pers_p30 = (s2_persist or {}).get("persistence_baseline_refl_p30") or {}
     s2_adv_p30 = (s2_advect or {}).get("advection_baseline_refl_p30") or {}
+    s2_on_pers_src = s2_online_persist if s2_online_persist is not None else s2_persist
+    s2_on_adv_src = s2_online_advect if s2_online_advect is not None else s2_advect
+    s2_on_pers_p30 = (s2_on_pers_src or {}).get("persistence_baseline_refl_p30") or {}
+    s2_on_adv_p30 = (s2_on_adv_src or {}).get("advection_baseline_refl_p30") or {}
 
     return {
         "spec": PRIMARY_SUCCESS_METRIC,
@@ -162,9 +168,9 @@ def build_primary_scorecard(
                 "refl_p30_csi35": (s2_on_p30.get("csi35") or {}).get("csi"),
                 "fss_20km_20dbz": (s2_on_p30.get("fss") or {}).get("fss_20km_20dbz"),
                 "fss_20km_35dbz": (s2_on_p30.get("fss") or {}).get("fss_20km_35dbz"),
-                "persistence_refl_p30_rmse": s2_pers_p30.get("rmse"),
-                "advection_refl_p30_rmse": s2_adv_p30.get("rmse"),
-                "advection_refl_p30_csi35": (s2_adv_p30.get("csi35") or {}).get("csi"),
+                "persistence_refl_p30_rmse": s2_on_pers_p30.get("rmse"),
+                "advection_refl_p30_rmse": s2_on_adv_p30.get("rmse"),
+                "advection_refl_p30_csi35": (s2_on_adv_p30.get("csi35") or {}).get("csi"),
             }
             if s2_online_metrics is not None
             else None
@@ -639,6 +645,20 @@ def decide_promotion(
         if eval_online_samples is not None
         else (filter_online_stage2_samples(eval_samples, radar_arr) if (has_online_cand and eval_samples) else [])
     )
+    s2o_pers_eval = (
+        stage2_persistence_baselines(online_eval_s, _eval_radar_of, allow_lag10_fallback=True)
+        if (has_online_cand and online_eval_s)
+        else {}
+    )
+    persist_s2o_rmse = (s2o_pers_eval.get("persistence_baseline_refl_p30") or {}).get("rmse")
+    s2o_adv_eval = (
+        stage2_advection_baselines(online_eval_s, _eval_radar_of, allow_lag10_fallback=True)
+        if (has_online_cand and online_eval_s)
+        else {}
+    )
+    advect_s2o_p30 = s2o_adv_eval.get("advection_baseline_refl_p30") or {}
+    advect_s2o_rmse = advect_s2o_p30.get("rmse")
+    advect_s2o_csi35 = (advect_s2o_p30.get("csi35") or {}).get("csi")
 
     base_metrics = {
         "persistence_stage1_refl_rmse": persist_s1_rmse,
@@ -651,6 +671,9 @@ def decide_promotion(
         "candidate_stage2_refl_p30_rmse": cand_s2_rmse,
         "candidate_stage2_wet_refl_p30_rmse": cand_s2_wet_rmse,
         "candidate_stage2_refl_p30_csi35": cand_s2_csi35,
+        "persistence_stage2_online_refl_p30_rmse": persist_s2o_rmse if has_online_cand else None,
+        "advection_stage2_online_refl_p30_rmse": advect_s2o_rmse if has_online_cand else None,
+        "advection_stage2_online_refl_p30_csi35": advect_s2o_csi35 if has_online_cand else None,
         "candidate_stage2_online_refl_p30_rmse": cand_s2o_rmse if has_online_cand else None,
         "candidate_stage2_online_wet_refl_p30_rmse": cand_s2o_wet_rmse,
         "candidate_stage2_online_refl_p30_csi35": cand_s2o_csi35,
@@ -697,7 +720,7 @@ def decide_promotion(
         )
         init_s2_reasons = stage2_initial_baseline_reasons(cand_s2_rmse, persist_s2_rmse, advect_s2_rmse)
         init_s2o_reasons = (
-            stage2_online_baseline_reasons(cand_s2o_rmse, persist_s2_rmse, advect_s2_rmse)
+            stage2_online_baseline_reasons(cand_s2o_rmse, persist_s2o_rmse, advect_s2o_rmse)
             if has_online_cand
             else []
         )
@@ -986,7 +1009,7 @@ def decide_promotion(
             s2o_boot_reason = _stage_bootstrap_reason("stage2_online")
 
         s2o_reasons.extend(
-            stage2_online_baseline_reasons(cand_s2o_rmse, persist_s2_rmse, advect_s2_rmse)
+            stage2_online_baseline_reasons(cand_s2o_rmse, persist_s2o_rmse, advect_s2o_rmse)
         )
 
         if s2o_boot_reason is not None:

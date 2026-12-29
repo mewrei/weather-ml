@@ -55,6 +55,7 @@ from wm_data import (  # noqa: F401
     LOGS,
     LON0,
     LazyGoesFrameStore,
+    MIN_PRECIP_WINDOW_60_SLOTS,
     MIN_SITE_REFL_VALID,
     MULTISCALE_BOX_KM,
     NEXRAD_CACHE,
@@ -465,12 +466,16 @@ def main() -> int:
             "stage2_online": cp["stage2_online"],
             "stage2_persistence": cp["stage2_persistence"],
             "stage2_advection": cp["stage2_advection"],
+            "stage2_online_persistence": cp.get("stage2_online_persistence"),
+            "stage2_online_advection": cp.get("stage2_online_advection"),
             "primary_scorecard": build_primary_scorecard(
                 conf_s1,
                 s2_metrics=cp["stage2"],
                 s2_online_metrics=cp["stage2_online"],
                 s2_persist=cp["stage2_persistence"],
                 s2_advect=cp["stage2_advection"],
+                s2_online_persist=cp.get("stage2_online_persistence"),
+                s2_online_advect=cp.get("stage2_online_advection"),
             ),
         }
 
@@ -527,6 +532,7 @@ def main() -> int:
     )
     promotion["eval_split"] = eval_split_name
 
+    online_trk_info = stage2.get("online_track") or {}
     primary_scorecard = {
         "eval_split": eval_split_name,
         "benchmark": build_primary_scorecard(
@@ -535,6 +541,8 @@ def main() -> int:
             s2_online_metrics=bench_online_metrics if (online_track_trained and bench_online_s) else None,
             s2_persist=stage2.get("benchmark_persistence"),
             s2_advect=stage2.get("benchmark_advection"),
+            s2_online_persist=online_trk_info.get("benchmark_persistence"),
+            s2_online_advect=online_trk_info.get("benchmark_advection"),
         ) if bench_s else None,
         "val": build_primary_scorecard(
             va_s1_eval,
@@ -542,6 +550,8 @@ def main() -> int:
             s2_online_metrics=val_online_metrics if (online_track_trained and val_online_s) else None,
             s2_persist=stage2,
             s2_advect=stage2,
+            s2_online_persist=online_trk_info.get("val_persistence"),
+            s2_online_advect=online_trk_info.get("val_advection"),
         ) if val_s else None,
     }
 

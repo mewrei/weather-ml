@@ -43,15 +43,16 @@ Design principles visible in the code:
   NOAA MRMS radar (AWS S3)                 -> ambientWeather2mqtt -> MQTT broker
   NEXRAD Level II (AWS S3, pre-MRMS)     Self-hosted LibreWXR (storm cells,
   IEM ASOS/AWOS surface obs                alerts, lightning, radar frame index)
-              |                                     |
+              |                          Local SDR (SatDump HRIT, ACARS/VDL2)
               +------------------+------------------+
                                  v
               +--------------------------------------+
-              | collector/  (Docker Compose)         |
+              | collector/  (Docker Compose + SDR)   |
               |  weather-live: 10-min cycle          |
               |  weather-storm-discover: MRMS scan   |
-              |  weather-backfill: historical events |
-              |  weather-mrms-backfill: radar labels |
+              |  weather-backfill / mrms-backfill    |
+              |  gap_backfill.py / hrit_ingest.py    |
+              |  acars_wx_logger.py (optional SDR)   |
               +--------------------------------------+
                                  | writes
                                  v
@@ -64,11 +65,11 @@ Design principles visible in the code:
                                  v
    GPU host (e.g. RTX 3080)      +--------------------------------------+
    daily 05:00  ---------------> | trainer/src/run_daily_training.ps1   |
-                                 |  LM Studio unload (free VRAM)        |
-                                 |  grid_nexrad.py                      |
-                                 |  train_weather.py                    |
+   + 15m lock watchdog           |  LM Studio unload (free VRAM)        |
+     (watchdog_training_lock)    |  grid_nexrad.py                      |
+                                 |  train_weather.py (wm_*.py)          |
                                  |    Stage 1 LightGBM (tabular)        |
-                                 |    Stage 2 PyTorch U-Net (spatial)   |
+                                 |    Stage 2 Two-Track U-Net (spatial) |
                                  |  LM Studio reload                    |
                                  +--------------------------------------+
                                  | checkpoints/
@@ -222,8 +223,10 @@ train/serve import surface used by `infer_live.py`.
   fallback regressors (when `t0` radar is unavailable) and 9 calibrated binary
   exceedance classifiers: `P(>= 20 dBZ)` and `P(>= 35 dBZ)` at +30/+60 min over
   50 km and 25 km site boxes, plus `prob_precip_site_60` (despite its name, this
-  is `P(5 km max reflectivity >= 20 dBZ at any time in [t0+10m..t0+60m])`, not a
-  rain-rate probability; the key is kept for checkpoint compatibility), trained with unweighted binary log-loss,
+  is `P(5 km max reflectivity >= 20 dBZ at any time in [t0+10m..t0+60m])`,
+  requiring at least 5 of 6 valid forward 10-minute radar slots rather than a
+  partial window, and not a rain-rate probability; the key is kept for checkpoint
+  compatibility), trained with unweighted binary log-loss,
   event/day grouped out-of-fold Platt scaling in `schema_meta.json`, and
   out-of-fold decision thresholds. Features (180 canonical columns, omitting
   retired `doy_sin`/`doy_cos` while keeping a zero-downtime compatibility shim
@@ -236,7 +239,7 @@ train/serve import surface used by `infer_live.py`.
   motion vector, and semi-Lagrangian advected site projections / deltas
   (simulating live `t0-10m` MRMS lag on 35% of training rows and reporting
   `lag10_benchmark`). Evaluates per storm regime (`by_regime` from
-  `historical/discovered_events.json` / `metadata.json`) and per radar source
+  `events.json`, `historical/discovered_events.json`, and `metadata.json`) and per radar source
   (`by_radar_source`: `mrms` vs `nexrad_gridded`), and emits a top-level
   `primary_scorecard` anchored to the locked-in **Primary Success Metric**:
   mean Brier Skill Score of `P(>= 35 dBZ within 25 km)` at +30/+60 min vs
@@ -278,8 +281,9 @@ train/serve import surface used by `infer_live.py`.
   `CSI35`/`CSI20` non-regression on smaller splits), alongside tightened Stage 2
   baseline bounds. Track B (online radar + advection-residual) is held to a
   stricter bar than Track A: on bootstrap and steady-state paths its +30 min
-  RMSE must be `<=` both the advection and persistence baselines (no added
-  margin) and it must still beat any Track B incumbent. A missing or NaN
+  RMSE must be `<=` both the advection and persistence baselines evaluated on
+  the identical causal-radar (`t0` / `t0-10m` fallback) online sample set (no
+  added margin) and it must still beat any Track B incumbent. A missing or NaN
   Track B baseline fails closed. Independently of whether the bootstrap can run, a Stage 1
   candidate must strictly beat both advection and persistence on benchmark RMSE,
   have a Primary Success Metric (mean BSS vs advection) `> 0`, and not trail the
@@ -361,9 +365,14 @@ Each run:
    reflectivity coverage (partial MRMS slots missing reflectivity are held until
    repaired rather than scored as `0 dBZ`): model vs actual vs
    `persistence_as_issued` and `advection_as_issued` across 50 km, 25 km, and
-   5 km site boxes (plus `prob_precip_site_60` once all six `[t0+10m..t0+60m]`
-   slots mature), never substituting fresher `mrms[t0]` that arrived after
-   forecast issue time while recording true `t0` reflectivity diagnostically.
+   5 km site boxes (plus `prob_precip_site_60` once at least 5 of the 6
+   `[t0+10m..t0+60m]` slots have valid site radar coverage, deferring `+60`
+   finalization for up to a 60-minute grace window past `t0+60m` so MRMS
+   catch-up can fill delayed intermediate slots, and omitting
+   `prob_precip_site_60` rather than scoring incomplete windows as dry if fewer
+   than 5 valid slots exist after the grace period), never substituting fresher
+   `mrms[t0]` that arrived after forecast issue time while recording true `t0`
+   reflectivity diagnostically.
    Records effective lead time, site errors, pixel-level grid contingency counts
    (`hits`, `misses`, `false_alarms`, `CSI`, `POD`, `FAR` at `20` and `35` dBZ),
    and multi-scale Fractions Skill Score (`FSS` at `4`, `20`, and `50` km and
@@ -579,6 +588,19 @@ Register the schedules (optional):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File trainer\tasks\register_tasks.ps1
+```
+
+### Testing & verification
+
+Run the deterministic regression, pytest, ACARS, and privacy test suites from the
+repository root:
+
+```bash
+python scripts/privacy_check.py
+python scripts/test_privacy_check.py
+python scripts/test_acars_wx_logger.py
+python scripts/regression_test.py
+python -m pytest trainer/tests -q
 ```
 
 ## Roadmap

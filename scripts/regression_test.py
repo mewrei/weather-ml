@@ -3640,18 +3640,36 @@ def test_trainer() -> None:
 
             reg_root = w2b_dir / "reg_root"
             (reg_root / "historical" / "20240115_win").mkdir(parents=True, exist_ok=True)
+            (reg_root / "events.json").write_text(
+                json.dumps([{"name": "20240410_curated", "sat": 16, "start": "2024-04-10T18:00", "hours": 12, "label": "severe"}]),
+                encoding="utf-8",
+            )
             (reg_root / "historical" / "discovered_events.json").write_text(
-                json.dumps({"events": [{"name": "20240501_sup", "regime": "supercell"}]}),
+                json.dumps({
+                    "events": [
+                        {
+                            "name": "20240501_sup",
+                            "sat": 16,
+                            "start": "2024-05-01T18:00",
+                            "hours": 10,
+                            "label": "supercell",
+                            "discovery": {"season": "MAM", "regime": "supercell"},
+                        }
+                    ]
+                }),
                 encoding="utf-8",
             )
             (reg_root / "historical" / "20240115_win" / "metadata.json").write_text(
-                json.dumps({"regime": "winter"}),
+                json.dumps({
+                    "event": {"name": "20240115_win", "sat": 16, "start": "2024-01-15T12:00", "hours": 12, "label": "winter"},
+                    "status": "complete",
+                }),
                 encoding="utf-8",
             )
             loaded_regs = tw.load_group_regimes(reg_root)
             check(
-                "Wave 2b R5 load_group_regimes merges discovered_events.json and event metadata.json regimes",
-                loaded_regs == {"20240501_sup": "supercell", "20240115_win": "winter"},
+                "Wave 2b R5 load_group_regimes merges events.json, discovered_events.json (label/discovery.regime), and nested metadata.json['event'] regimes",
+                loaded_regs == {"20240410_curated": "severe", "20240501_sup": "supercell", "20240115_win": "winter"},
                 str(loaded_regs),
             )
 
@@ -5017,6 +5035,88 @@ def test_trainer() -> None:
             and len(kept_lines) == 160
             and rot_res2.get("rotated") is False,
             f"r1={rot_res1} r2={rot_res2}",
+        )
+
+        # 26. Wave 4 P0 (F2 >=5/6 60-minute precip window maturity + grace period, F7 Track B online baseline pairing)
+        g_w4 = Path("/synth/w4/goes.npz")
+        r_w4_dry = Path("/synth/w4/r_dry.npz")
+        r_w4_storm = Path("/synth/w4/r_storm.npz")
+        r_w4_lag = Path("/synth/w4/r_lag.npz")
+        g_w4_map = {g_w4: np.full((7, tw.OUT_H, tw.OUT_W), 272.0, dtype=np.float32)}
+        r_w4_map = {
+            (r_w4_dry, "mrms"): {
+                "refl": np.zeros((tw.OUT_H, tw.OUT_W), dtype=np.float32),
+                "prate": np.zeros((tw.OUT_H, tw.OUT_W), dtype=np.float32),
+                "site_refl_max": np.float32(0.0),
+                "site_refl_valid": np.float32(1.0),
+                "site_prate_max": np.float32(0.0),
+            },
+            (r_w4_storm, "mrms"): {
+                "refl": np.full((tw.OUT_H, tw.OUT_W), 31.0, dtype=np.float32),
+                "prate": np.full((tw.OUT_H, tw.OUT_W), 2.5, dtype=np.float32),
+                "site_refl_max": np.float32(31.0),
+                "site_refl_valid": np.float32(1.0),
+                "site_prate_max": np.float32(2.5),
+            },
+            (r_w4_lag, "mrms"): {
+                "refl": np.full((tw.OUT_H, tw.OUT_W), 27.0, dtype=np.float32),
+                "prate": np.full((tw.OUT_H, tw.OUT_W), 1.5, dtype=np.float32),
+                "site_refl_max": np.float32(27.0),
+                "site_refl_valid": np.float32(1.0),
+                "site_prate_max": np.float32(1.5),
+            },
+        }
+        t_w4 = dt.datetime(2026, 6, 12, 12, 0)
+        df_w4 = tw.featurize_samples(
+            [
+                {
+                    "group": "ev_w4",
+                    "kind": "historical",
+                    "t": t_w4,
+                    "radar_src": "mrms",
+                    "goes": {o: g_w4 for o in tw.HIST_OFFSETS},
+                    "radar": {0: r_w4_dry, 30: r_w4_dry, 60: r_w4_dry},  # 2/6 forward slots -> incomplete
+                },
+                {
+                    "group": "ev_w4",
+                    "kind": "historical",
+                    "t": t_w4 + dt.timedelta(minutes=10),
+                    "radar_src": "mrms",
+                    "goes": {o: g_w4 for o in tw.HIST_OFFSETS},
+                    "radar": {0: r_w4_dry, 10: r_w4_dry, 20: r_w4_storm, 30: r_w4_dry, 50: r_w4_dry, 60: r_w4_dry},  # 5/6
+                },
+            ],
+            g_w4_map,
+            r_w4_map,
+            {"ev_w4": (None, None)},
+        )
+        check(
+            "Wave 4 P0 F2 featurize_samples requires >=5/6 valid [t0+10m..t0+60m] slots for y_refl_5km_max60",
+            math.isnan(float(df_w4.loc[0, "y_refl_5km_max60"]))
+            and abs(float(df_w4.loc[1, "y_refl_5km_max60"]) - 31.0) < 1e-4,
+            str(df_w4["y_refl_5km_max60"].tolist()),
+        )
+
+        w4_lag_only_samples = [
+            {
+                "group": "ev_w4",
+                "kind": "historical",
+                "t": t_w4,
+                "radar_src": "mrms",
+                "goes": {o: g_w4 for o in tw.HIST_OFFSETS},
+                "radar": {-10: r_w4_lag, 30: r_w4_storm, 60: r_w4_storm},  # t0 missing, t0-10m valid
+            }
+        ]
+        w4_r_of = lambda s, lead: r_w4_map.get((s["radar"].get(lead), s["radar_src"]))
+        off_p_w4 = tw.stage2_persistence_baselines(w4_lag_only_samples, w4_r_of)
+        on_p_w4 = tw.stage2_persistence_baselines(w4_lag_only_samples, w4_r_of, allow_lag10_fallback=True)
+        on_a_w4 = tw.stage2_advection_baselines(w4_lag_only_samples, w4_r_of, allow_lag10_fallback=True)
+        check(
+            "Wave 4 P0 F7 Track B Stage 2 persistence and advection baselines include t0-10m fallback samples when allow_lag10_fallback=True",
+            "persistence_baseline_refl_p30" not in off_p_w4
+            and abs(float((on_p_w4.get("persistence_baseline_refl_p30") or {}).get("rmse") or -1.0) - 4.0) < 1e-4
+            and abs(float((on_a_w4.get("advection_baseline_refl_p30") or {}).get("rmse") or -1.0) - 4.0) < 1e-4,
+            f"off={off_p_w4} on_p={on_p_w4} on_a={on_a_w4}",
         )
 
 
