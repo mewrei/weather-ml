@@ -2196,26 +2196,101 @@ BENCHMARK_GROWTH_MAX_GROUPS = 12
 BENCHMARK_GROWTH_MIN_REMAINING = 4
 
 
+def _collect_train_val_groups(obj: dict | None) -> set[str]:
+    """Train/val group names recorded on a pointer or summary, including nested `split` blocks."""
+    groups: set[str] = set()
+    if not isinstance(obj, dict):
+        return groups
+    blobs = [obj]
+    split = obj.get("split")
+    if isinstance(split, dict):
+        blobs.append(split)
+    for blob in blobs:
+        for prefix in ("", "stage1_", "stage2_"):
+            for kind in ("train_groups", "val_groups"):
+                groups.update(str(v) for v in (blob.get(f"{prefix}{kind}") or []) if v)
+    return groups
+
+
+def incumbent_checkpoints_present(ckpt_dir: Path | None) -> bool:
+    """True when an active Stage 1 + Stage 2 incumbent can be resolved, or legacy weight files exist."""
+    if ckpt_dir is None:
+        return False
+    try:
+        info = resolve_active_checkpoints(ckpt_dir)
+        s1 = info.get("stage1_dir")
+        s2 = info.get("stage2_best")
+        if s1 is not None and Path(s1).is_dir() and s2 is not None and Path(s2).is_file():
+            return True
+    except Exception:
+        pass
+    return (ckpt_dir / "current.json").is_file() or (
+        (ckpt_dir / "stage1_lgbm").is_dir() and (ckpt_dir / "stage2_unet" / "best.pt").is_file()
+    )
+
+
 def active_training_groups(ckpt_dir: Path | None) -> set[str] | None:
     """Union of train/val groups of every active checkpoint (Stage 1 and Stage 2).
 
-    Returns None when split provenance is unknown (legacy incumbent), in which case no group can be
-    proven disjoint and the benchmark must not grow automatically.
+    Recovers groups from current.json (including legacy top-level `train_groups` / `val_groups`),
+    per-stage pointer keys, and matching active/latest/run summaries.     Returns None when split provenance is unknown (legacy incumbent, or no recoverable groups),
+    in which case no group can be proven disjoint and the benchmark must not grow automatically.
     """
+    if ckpt_dir is None:
+        return None
+    groups: set[str] = set()
+    ptr_obj: dict | None = None
+    ptr_file = ckpt_dir / "current.json"
+    if ptr_file.is_file():
+        try:
+            loaded = json.loads(ptr_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ptr_obj = loaded
+                groups |= _collect_train_val_groups(ptr_obj)
+        except Exception:
+            ptr_obj = None
     try:
         info = resolve_active_checkpoints(ckpt_dir)
     except Exception:
-        return None
-    if info.get("source") != "current.json":
-        return None
-    groups: set[str] = set()
-    any_prov = False
-    for prefix in ("", "stage1_", "stage2_"):
-        for kind in ("train_groups", "val_groups"):
-            vals = info.get(f"{prefix}{kind}") or []
-            any_prov = any_prov or bool(vals)
-            groups.update(str(v) for v in vals)
-    return groups if any_prov else None
+        info = {}
+    groups |= _collect_train_val_groups(info if isinstance(info, dict) else None)
+    run_ids = {
+        str(x)
+        for x in (
+            (ptr_obj or {}).get("run_id"),
+            (ptr_obj or {}).get("stage1_run_id"),
+            (ptr_obj or {}).get("stage2_run_id"),
+            info.get("run_id") if isinstance(info, dict) else None,
+            info.get("stage1_run_id") if isinstance(info, dict) else None,
+            info.get("stage2_run_id") if isinstance(info, dict) else None,
+        )
+        if x
+    }
+    summary_paths: list[Path] = [ckpt_dir / "active_summary.json", ckpt_dir / "latest_summary.json"]
+    summ_path = info.get("summary_path") if isinstance(info, dict) else None
+    if isinstance(summ_path, Path):
+        summary_paths.append(summ_path)
+    for rid in sorted(run_ids):
+        summary_paths.append(ckpt_dir / "runs" / rid / "summary.json")
+    seen: set[str] = set()
+    for sp in summary_paths:
+        key = str(sp)
+        if key in seen or not sp.is_file():
+            continue
+        seen.add(key)
+        try:
+            sobj = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(sobj, dict):
+            continue
+        sid = str(sobj.get("run_id") or "")
+        if run_ids and sid and sid not in run_ids:
+            continue
+        groups |= _collect_train_val_groups(sobj)
+    if groups:
+        return groups
+    return None
 
 
 def select_benchmark_growth(
@@ -2251,13 +2326,42 @@ def select_benchmark_growth(
 
 
 def prune_benchmark_in_sample(bench_names: set[str], protected: set[str] | None) -> list[str]:
-    """Benchmark groups an active checkpoint trained/early-stopped on; never prunes the benchmark to empty."""
-    if not protected:
+    """Benchmark groups an active checkpoint trained/early-stopped on.
+
+    Leaked groups are always removed when provenance is known, even if that empties the benchmark.
+    Growth can then add clean groups. Unknown provenance (`protected is None`) prunes nothing.
+    """
+    if protected is None:
         return []
-    leaked = sorted(n for n in bench_names if n in protected)
-    if leaked and len(bench_names) - len(leaked) < 1:
-        return []
-    return leaked
+    return sorted(n for n in bench_names if n in protected)
+
+
+def clean_benchmark_groups(bench_names: set[str] | list[str], protected: set[str] | None) -> list[str]:
+    """Benchmark groups that are eligible for bootstrap / gate evaluation."""
+    names = [str(n) for n in bench_names]
+    if protected is None:
+        return sorted(names)
+    return sorted(n for n in names if n not in protected)
+
+
+def benchmark_bootstrap_warning(
+    bench_names: set[str] | list[str],
+    protected: set[str] | None,
+    *,
+    min_groups: int = 4,
+) -> str | None:
+    """Warn when the clean benchmark is too small for the paired block bootstrap."""
+    clean = clean_benchmark_groups(bench_names, protected)
+    if len(clean) >= int(min_groups):
+        return None
+    leaked = []
+    if protected is not None:
+        leaked = sorted(str(n) for n in bench_names if str(n) in protected)
+    leak_note = f"; excluded leaked group(s) {leaked}" if leaked else ""
+    return (
+        f"clean_benchmark_below_bootstrap_min: {len(clean)} clean group(s) < {int(min_groups)}"
+        f"{leak_note}; paired bootstrap disabled; Stage 1 baseline and primary BSS gates still apply"
+    )
 
 
 def select_fresh_benchmark(names: list[str], gstats: dict[str, dict]) -> set[str]:
@@ -2362,8 +2466,11 @@ def split_samples(
     total_stormy = sum(1 for n in names if gstats[n]["is_stormy"])
     previous_saved_groups: list[str] | None = None
     protected = active_training_groups(ckpt_dir) if ckpt_dir is not None else None
+    has_incumbent = incumbent_checkpoints_present(ckpt_dir) if ckpt_dir is not None else False
     reseed_pool: list[str] | None = None
     reseed_fallback: set[str] = set()
+    reseed_handled = False
+    persisted_benchmark_loaded = False
 
     if env_bench:
         bench_names = {n for n in env_bench if n in by_group and n not in confirm_names}
@@ -2374,10 +2481,29 @@ def split_samples(
             if reseed_benchmark:
                 previous_saved_groups = saved_groups
                 log(f"re-seeding benchmark_groups.json (--reseed-benchmark); previous={saved_groups}")
-                if protected is not None:
+                if has_incumbent and protected is None:
+                    # Unknown incumbent train/val groups: refuse to reseed rather than leak in-sample events.
+                    bench_names = {n for n in saved_groups if n in by_group and n not in confirm_names}
+                    persisted_benchmark_loaded = True
+                    reseed_handled = True
+                    previous_saved_groups = None
+                    log(
+                        "WARNING: --reseed-benchmark refused because the active incumbent's train/val groups "
+                        f"are unknown; keeping existing benchmark_groups.json {sorted(bench_names)}"
+                    )
+                else:
                     # Never re-select groups any active checkpoint trained or early-stopped on.
-                    reseed_pool = [n for n in names if n not in protected]
-                    reseed_fallback = {n for n in saved_groups if n in by_group and n not in confirm_names}
+                    prot = protected or set()
+                    reseed_pool = [n for n in names if n not in prot]
+                    saved_present = {n for n in saved_groups if n in by_group and n not in confirm_names}
+                    leaked_saved = sorted(saved_present & prot)
+                    reseed_fallback = saved_present - prot
+                    if leaked_saved:
+                        log(
+                            f"WARNING: --reseed-benchmark previous benchmark contains leaked group(s) {leaked_saved}; "
+                            "they will be dropped if the disjoint reseed cannot run"
+                        )
+                    reseed_handled = True
             else:
                 missing_saved = [n for n in saved_groups if n not in by_group]
                 if missing_saved:
@@ -2385,6 +2511,7 @@ def split_samples(
                 cand = [n for n in saved_groups if n in by_group and n not in confirm_names]
                 if cand and len(cand) < len(names) - 1:
                     bench_names = set(cand)
+                    persisted_benchmark_loaded = True
                     has_storm = any(gstats[n]["is_stormy"] for n in cand)
                     if not has_storm and total_stormy >= 3:
                         log("NOTE: persisted benchmark_groups.json has 0 stormy groups while >=3 stormy groups exist; pass --reseed-benchmark to re-select.")
@@ -2416,11 +2543,23 @@ def split_samples(
             bench_names = fresh
         else:
             bench_names = set(reseed_fallback)
+            dropped = sorted(set(previous_saved_groups or []) - bench_names)
             log(
                 f"WARNING: --reseed-benchmark found too few groups disjoint from active checkpoints' train/val "
-                f"groups ({len(reseed_pool)} available); keeping previous benchmark {sorted(bench_names)}"
+                f"groups ({len(reseed_pool)} available); keeping previous clean benchmark {sorted(bench_names)}"
+                + (f" after dropping leaked/unavailable group(s) {dropped}" if dropped else "")
             )
-            previous_saved_groups = None  # nothing changes on disk
+            if persist_benchmark and bench_file is not None and dropped:
+                payload_fb: dict = {
+                    "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                    "groups": sorted(bench_names),
+                    "group_stats": {n: gstats[n] for n in sorted(bench_names)},
+                    "previous_groups": list(previous_saved_groups or []),
+                    "reseed_fallback_dropped_leaked_groups": dropped,
+                }
+                atomic_write_json(bench_file, payload_fb, default=str)
+            elif not dropped:
+                previous_saved_groups = None  # nothing changes on disk
         if fresh and bench_names == fresh and persist_benchmark and bench_file is not None:
             payload_r: dict = {
                 "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -2431,7 +2570,7 @@ def split_samples(
             }
             atomic_write_json(bench_file, payload_r, default=str)
 
-    if not bench_names and reseed_pool is None and len(names) >= 4:
+    if not bench_names and not reseed_handled and not persisted_benchmark_loaded and len(names) >= 4:
         bench_names = select_fresh_benchmark(names, gstats)
         if persist_benchmark and bench_file is not None and bench_names:
             payload: dict = {
@@ -2442,6 +2581,10 @@ def split_samples(
             if previous_saved_groups is not None:
                 payload["previous_groups"] = previous_saved_groups
             atomic_write_json(bench_file, payload, default=str)
+
+    boot_warn = benchmark_bootstrap_warning(bench_names, protected, min_groups=4)
+    if boot_warn:
+        log(f"WARNING: {boot_warn}")
 
     # 2. Stratified validation selection from remaining groups (keeps both storms and live days in train AND val)
     rem = [n for n in names if n not in bench_names]
@@ -2482,6 +2625,8 @@ def split_samples(
         train, val = val, []
     conf_suffix = f" confirmation={sorted(confirm_names)}" if confirm_names else ""
     note = f"stratified event/day split: val={sorted(val_names)} benchmark={sorted(bench_names)}{conf_suffix}"
+    if boot_warn:
+        note = f"{note} | {boot_warn}"
     return train, val, bench, note, "stratified_event_day"
 
 
@@ -3496,6 +3641,46 @@ def stage1_primary_stall_note(stage1_info: dict, promotion: dict) -> str | None:
     )
 
 
+def incumbent_in_sample_eval_groups(
+    active_info: dict,
+    eval_groups: list[str] | set[str] | None,
+    eval_split: str = "benchmark",
+) -> set[str]:
+    """Eval groups that an active checkpoint trained or early-stopped on."""
+    if not eval_groups or active_info.get("source") != "current.json":
+        return set()
+    eval_set = {str(g) for g in eval_groups}
+    leaked: set[str] = set()
+    for prefix in ("stage1", "stage2"):
+        has_prov = bool(active_info.get(f"{prefix}_has_split_provenance", active_info.get("has_split_provenance")))
+        if not has_prov:
+            continue
+        s_tr = set(active_info.get(f"{prefix}_train_groups") or active_info.get("train_groups") or [])
+        s_va = set(active_info.get(f"{prefix}_val_groups") or active_info.get("val_groups") or [])
+        s_used = (s_tr | s_va) if eval_split == "benchmark" else s_tr
+        leaked |= eval_set & {str(g) for g in s_used}
+    return leaked
+
+
+def _stage2_rmse_for_groups(metrics: dict | None, groups: set[str] | list[str]) -> float | None:
+    """Pixel-weighted Stage 2 +30 min RMSE over the named evaluation groups."""
+    by_g = (metrics or {}).get("by_group_refl_p30") or {}
+    n_pix = 0.0
+    sse = 0.0
+    for g in groups:
+        rec = by_g.get(g) or by_g.get(str(g))
+        if not isinstance(rec, dict):
+            continue
+        n = float(rec.get("n_pixels") or 0.0)
+        if n <= 0:
+            continue
+        n_pix += n
+        sse += float(rec.get("sum_sq_err") or 0.0)
+    if n_pix <= 0:
+        return None
+    return float(math.sqrt(sse / n_pix))
+
+
 def decide_promotion(
     *,
     smoke: bool,
@@ -3522,6 +3707,26 @@ def decide_promotion(
         return {"promoted": False, "stage1_promoted": False, "stage2_promoted": False, "all_stages_promoted": False, "reason": "sanity_failed_no_stage1_models"}
     if not cand_s2_metrics.get("finite", True):
         return {"promoted": False, "stage1_promoted": False, "stage2_promoted": False, "all_stages_promoted": False, "reason": "sanity_failed_stage2_non_finite"}
+
+    leaked_eval = incumbent_in_sample_eval_groups(
+        active_info,
+        eval_groups or [s.get("group") for s in eval_samples],
+        eval_split,
+    )
+    excluded_leaked_eval_groups = sorted(leaked_eval)
+    if leaked_eval:
+        eval_samples = [s for s in eval_samples if str(s.get("group")) not in leaked_eval]
+        if eval_df is not None and len(eval_df) and "group" in getattr(eval_df, "columns", []):
+            eval_df = eval_df.loc[~eval_df["group"].astype(str).isin(leaked_eval)].copy()
+        clean_groups = {str(s.get("group")) for s in eval_samples}
+        clean_s2_rmse = _stage2_rmse_for_groups(cand_s2_metrics, clean_groups)
+        if clean_s2_rmse is not None:
+            cand_s2_metrics = dict(cand_s2_metrics)
+            p30 = dict(cand_s2_metrics.get("refl_p30") or {})
+            p30["rmse"] = clean_s2_rmse
+            cand_s2_metrics["refl_p30"] = p30
+        if eval_groups:
+            eval_groups = [g for g in eval_groups if str(g) not in leaked_eval]
 
     def _eval_radar_of(s: dict, lead: int) -> dict | None:
         p = s["radar"].get(lead)
@@ -3894,6 +4099,7 @@ def decide_promotion(
         "stage2_bootstrap_rmse_limit": round(float(s2_boot_limit), 4),
         "stage1_block_bootstrap": s1_boot_ci,
         "stage2_block_bootstrap": s2_boot_ci,
+        "excluded_leaked_eval_groups": excluded_leaked_eval_groups,
         **base_metrics,
         "notes": compat_notes,
     }
@@ -4855,6 +5061,14 @@ def main() -> int:
         "confirmation_groups": sorted({s["group"] for s in confirm_s}),
         "quiet_downsampling": quiet_ds_info,
     }
+    boot_warn = benchmark_bootstrap_warning(
+        split_info["benchmark_groups"] or split_info["val_groups"],
+        active_training_groups(CKPT),
+        min_groups=PROMOTION_BOOTSTRAP_MIN_GROUPS,
+    )
+    if boot_warn:
+        split_info["benchmark_bootstrap_warning"] = boot_warn
+        log(f"WARNING: {boot_warn}")
     eval_split_name = "benchmark" if bench_s else "val"
     eval_samples = bench_s if bench_s else val_s
     eval_df = df_bm if len(bench_s) else df_va
@@ -4928,6 +5142,8 @@ def main() -> int:
     if stall_note:
         promotion["stage1_stall_warning"] = stall_note
         log(f"WARNING: {stall_note}")
+    if boot_warn:
+        promotion["benchmark_bootstrap_warning"] = boot_warn
 
     will_promote = bool(promotion.get("promoted"))
     s1_will_promote = bool(promotion.get("stage1_promoted", will_promote))
@@ -5022,6 +5238,7 @@ def main() -> int:
                     "stage2_promoted": s2_will_promote,
                     "reason": reason_str,
                     "stage1_stall_warning": promotion.get("stage1_stall_warning"),
+                    "benchmark_bootstrap_warning": promotion.get("benchmark_bootstrap_warning"),
                     "elapsed_s": summary["elapsed_s"],
                 },
             )

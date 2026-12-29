@@ -82,6 +82,44 @@ def run_py(args: list[str], env: dict[str, str], cwd: Path | None = None) -> sub
     )
 
 
+def run_baseline_copy_train(extra_args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Train a candidate whose Stage 1 residual is identically 0, so it copies the advection anchor.
+
+    A tie with advection/persistence is a deterministic Stage 1 baseline rejection, independent of OS.
+    """
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(TRAINER_SRC)!r})\n"
+        "import numpy as np\n"
+        "import lightgbm as lgb\n"
+        "_Booster = lgb.Booster\n"
+        "class _ZeroBooster(_Booster):\n"
+        "    def predict(self, data, *a, **kw):\n"
+        "        n = len(data) if hasattr(data, '__len__') else 1\n"
+        "        return np.zeros(n, dtype=float)\n"
+        "lgb.Booster = _ZeroBooster\n"
+        "_R = lgb.LGBMRegressor\n"
+        "class _ZR(_R):\n"
+        "    def predict(self, X, *a, **kw):\n"
+        "        return np.zeros(len(X), dtype=float)\n"
+        "lgb.LGBMRegressor = _ZR\n"
+        "import train_weather as tw\n"
+        f"sys.argv = ['train_weather.py', *{extra_args!r}]\n"
+        "raise SystemExit(tw.main())\n"
+    )
+    return run_py(["-c", code], env)
+
+
+def _rejection_names_baseline_or_bss(prom: dict) -> bool:
+    reasons = [
+        *(prom.get("stage1_rejection_reasons") or []),
+        *(prom.get("stage2_rejection_reasons") or []),
+        str(prom.get("reason") or ""),
+    ]
+    blob = " ".join(str(r) for r in reasons).lower()
+    return any(tok in blob for tok in ("does not beat advection", "does not beat persistence", "primary_bss", "baseline"))
+
+
 # ---------------------------------------------------------------- wm_config
 def test_wm_config() -> None:
     env = apply_synth_env()
@@ -982,6 +1020,108 @@ def test_trainer() -> None:
             any(s["group"].startswith("ev_storm_") for s in bmr)
             and reseeded_doc.get("previous_groups") == ["live_2026-06-02"],
             str(reseeded_doc),
+        )
+
+        # 3c. reseed/prune must not keep incumbent train/val groups, and unknown provenance refuses reseed
+        ckpt_leg = tdir / "ckpts_legacy_reseed"
+        ckpt_leg.mkdir(parents=True, exist_ok=True)
+        (ckpt_leg / "s1").mkdir()
+        (ckpt_leg / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(
+            ckpt_leg / "current.json",
+            {
+                "run_id": "legacy_r1",
+                "stage1_dir": "s1",
+                "stage2_best": "s2.pt",
+                "train_groups": ["ev_storm_a", "ev_storm_b", "live_2026-06-01"],
+                "val_groups": ["ev_storm_c"],
+            },
+        )
+        tw.atomic_write_json(ckpt_leg / "benchmark_groups.json", {"groups": ["ev_storm_a", "live_2026-06-02"]})
+        _trl, _val, bml, _notel, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_leg, persist_benchmark=True, reseed_benchmark=True
+        )
+        bml_g = {s["group"] for s in bml}
+        check(
+            "legacy current.json top-level train/val groups are excluded from --reseed-benchmark",
+            bml_g and not (bml_g & {"ev_storm_a", "ev_storm_b", "ev_storm_c", "live_2026-06-01"}),
+            str(bml_g),
+        )
+
+        ckpt_unk = tdir / "ckpts_unknown_reseed"
+        ckpt_unk.mkdir(parents=True, exist_ok=True)
+        (ckpt_unk / "s1").mkdir()
+        (ckpt_unk / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(ckpt_unk / "current.json", {"run_id": "unk", "stage1_dir": "s1", "stage2_best": "s2.pt"})
+        tw.atomic_write_json(ckpt_unk / "benchmark_groups.json", {"groups": ["live_2026-06-02"]})
+        before_unk = (ckpt_unk / "benchmark_groups.json").read_text(encoding="utf-8")
+        _tru, _vau, bmu, _noteu, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_unk, persist_benchmark=True, reseed_benchmark=True
+        )
+        check(
+            "reseed with unknown incumbent provenance keeps the existing benchmark file",
+            {s["group"] for s in bmu} == {"live_2026-06-02"}
+            and (ckpt_unk / "benchmark_groups.json").read_text(encoding="utf-8") == before_unk,
+            str({s["group"] for s in bmu}),
+        )
+
+        ckpt_fb = tdir / "ckpts_reseed_fallback"
+        ckpt_fb.mkdir(parents=True, exist_ok=True)
+        (ckpt_fb / "s1").mkdir()
+        (ckpt_fb / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(
+            ckpt_fb / "current.json",
+            {
+                "run_id": "fb",
+                "stage1_dir": "s1",
+                "stage2_best": "s2.pt",
+                "train_groups": ["ev_storm_a", "ev_storm_b", "ev_storm_c", "live_2026-06-01", "live_2026-06-02"],
+                "val_groups": ["live_2026-06-03"],
+            },
+        )
+        tw.atomic_write_json(ckpt_fb / "benchmark_groups.json", {"groups": ["ev_storm_a", "ev_storm_d"]})
+        _trf, _vaf, bmf, _notef, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_fb, persist_benchmark=True, reseed_benchmark=True
+        )
+        bmf_g = {s["group"] for s in bmf}
+        saved_fb = __import__("json").loads((ckpt_fb / "benchmark_groups.json").read_text(encoding="utf-8"))
+        check(
+            "reseed fallback drops leaked incumbent training groups instead of preserving them",
+            "ev_storm_a" not in bmf_g and "ev_storm_a" not in (saved_fb.get("groups") or []),
+            str({"bench": sorted(bmf_g), "saved": saved_fb}),
+        )
+
+        ckpt_pr = tdir / "ckpts_prune_all"
+        ckpt_pr.mkdir(parents=True, exist_ok=True)
+        (ckpt_pr / "s1").mkdir()
+        (ckpt_pr / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(
+            ckpt_pr / "current.json",
+            {
+                "run_id": "pr",
+                "stage1_dir": "s1",
+                "stage2_best": "s2.pt",
+                "train_groups": ["ev_storm_a", "ev_storm_b"],
+                "val_groups": ["live_2026-06-01"],
+            },
+        )
+        tw.atomic_write_json(ckpt_pr / "benchmark_groups.json", {"groups": ["ev_storm_a", "ev_storm_b"]})
+        _trp2, _vap2, bmp2, notep2, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_pr, persist_benchmark=True
+        )
+        bmp2_g = {s["group"] for s in bmp2}
+        check(
+            "prune removes an all-leaked benchmark and does not keep those groups beside grown clean ones",
+            "ev_storm_a" not in bmp2_g and "ev_storm_b" not in bmp2_g,
+            str(bmp2_g),
+        )
+        warn_clean = tw.benchmark_bootstrap_warning(bmp2_g or ["only"], set(), min_groups=tw.PROMOTION_BOOTSTRAP_MIN_GROUPS)
+        check(
+            "clean benchmark below the paired-bootstrap minimum is surfaced",
+            (len(bmp2_g) >= tw.PROMOTION_BOOTSTRAP_MIN_GROUPS and warn_clean is None)
+            or (warn_clean is not None and "clean_benchmark_below_bootstrap_min" in warn_clean)
+            or (len(bmp2_g) < tw.PROMOTION_BOOTSTRAP_MIN_GROUPS and "clean_benchmark_below_bootstrap_min" in notep2),
+            str({"bench": sorted(bmp2_g), "note": notep2, "warn": warn_clean}),
         )
 
         # 4. prune_run_dirs never deletes active or rollback run_ids
@@ -3518,36 +3658,28 @@ def test_end_to_end_pipeline() -> None:
         check("e2e smoke-test does NOT create active_summary.json", not (work_dir / "checkpoints" / "active_summary.json").exists())
         check("e2e smoke-test does NOT touch latest_summary.json", not (work_dir / "checkpoints" / "latest_summary.json").exists())
 
-        # Step B: full training run stages artifacts and promotes current.json + active_summary.json atomically
-        p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7"], e2e_env)
+        # Step B: a baseline-copying candidate must be rejected; then --force-promote installs an active model
+        p_train = run_baseline_copy_train(["--epochs", "1", "--seed", "7"], e2e_env)
         check("e2e full train exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
         ptr_path = work_dir / "checkpoints" / "current.json"
         active_summ_path = work_dir / "checkpoints" / "active_summary.json"
         summ_path = work_dir / "checkpoints" / "latest_summary.json"
-        # PR #11: the first promotion (no incumbent) is gated on baselines + primary BSS; a 1-epoch synthetic
-        # candidate usually fails, in which case nothing may be activated. Then force-promote to continue the pipeline.
         init_prom = json.loads(summ_path.read_text(encoding="utf-8")).get("promotion") or {}
-        init_s1_r = init_prom.get("stage1_rejection_reasons")
-        init_s2_r = init_prom.get("stage2_rejection_reasons")
+        init_s1_r = init_prom.get("stage1_rejection_reasons") or []
         check(
-            "e2e first promotion without incumbent applies baseline + primary BSS gates (PR #11)",
-            isinstance(init_s1_r, list)
-            and isinstance(init_s2_r, list)
-            and init_prom.get("promoted") is (not init_s1_r and not init_s2_r)
-            and ptr_path.is_file() is bool(init_prom.get("promoted"))
-            and (
-                init_prom.get("reason") == "initial_promotion_no_incumbent"
-                if init_prom.get("promoted")
-                else str(init_prom.get("reason")).startswith("rejected_initial_no_incumbent:")
-            ),
+            "e2e first promotion without incumbent rejects a baseline-copying candidate",
+            init_prom.get("promoted") is False
+            and not ptr_path.is_file()
+            and str(init_prom.get("reason")).startswith("rejected_initial_no_incumbent:")
+            and _rejection_names_baseline_or_bss(init_prom)
+            and any("does not beat advection" in str(r) or "does not beat persistence" in str(r) or "primary_bss" in str(r) for r in init_s1_r),
             str(init_prom),
         )
-        if not init_prom.get("promoted"):
-            time_wait0 = dt.datetime.now()
-            while (dt.datetime.now() - time_wait0).total_seconds() < 1.1:
-                pass  # distinct run_id (second resolution)
-            p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7", "--force-promote"], e2e_env)
-            check("e2e forced first promotion exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
+        time_wait0 = dt.datetime.now()
+        while (dt.datetime.now() - time_wait0).total_seconds() < 1.1:
+            pass  # distinct run_id (second resolution)
+        p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7", "--force-promote"], e2e_env)
+        check("e2e forced first promotion exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
         check("e2e full train writes current.json", ptr_path.is_file())
         check("e2e full train writes active_summary.json", active_summ_path.is_file())
         check("e2e full train writes latest_summary.json", summ_path.is_file())
@@ -3691,30 +3823,27 @@ def test_end_to_end_pipeline() -> None:
         # Step C3: legacy incumbent without current.json split provenance auto-bootstraps instead of deadlocking
         ptr_path.unlink()
         active_summ_path.unlink()
-        p_boot = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "11"], e2e_env)
+        p_boot = run_baseline_copy_train(["--epochs", "1", "--seed", "11"], e2e_env)
         check("e2e legacy bootstrap train exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
         boot_summ = json.loads(summ_path.read_text(encoding="utf-8"))
         boot_prom = boot_summ.get("promotion") or {}
-        # PR #11: the bootstrap path no longer deadlocks, but it still enforces the Stage 1 baseline/primary-BSS and
-        # Stage 2 baseline gates, so a weak synthetic candidate is correctly rejected (nothing activated).
+        boot_s1_r = boot_prom.get("stage1_rejection_reasons") or []
         check(
-            "e2e legacy incumbent without split provenance takes the bootstrap path and decides on quality gates",
-            boot_prom.get("bootstrap_mode") is True
+            "e2e legacy incumbent without split provenance rejects a baseline-copying candidate",
+            boot_prom.get("promoted") is False
+            and boot_prom.get("bootstrap_mode") is True
             and "legacy_incumbent_without_split_provenance" in str(boot_prom.get("reason"))
-            and boot_prom.get("stage1_promoted") is (not boot_prom.get("stage1_rejection_reasons"))
-            and ptr_path.is_file() is bool(boot_prom.get("promoted"))
-            and (
-                bool(boot_prom.get("promoted"))
-                or str(boot_prom.get("reason")).startswith("rejected_bootstrap(legacy_incumbent_without_split_provenance)")
-            ),
+            and str(boot_prom.get("reason")).startswith("rejected_bootstrap(legacy_incumbent_without_split_provenance)")
+            and not ptr_path.is_file()
+            and _rejection_names_baseline_or_bss(boot_prom)
+            and any("does not beat advection" in str(r) or "does not beat persistence" in str(r) or "primary_bss" in str(r) for r in boot_s1_r),
             str(boot_prom),
         )
-        if not boot_prom.get("promoted"):
-            time_wait1 = dt.datetime.now()
-            while (dt.datetime.now() - time_wait1).total_seconds() < 1.1:
-                pass
-            p_boot = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "11", "--force-promote"], e2e_env)
-            check("e2e forced legacy bootstrap exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
+        time_wait1 = dt.datetime.now()
+        while (dt.datetime.now() - time_wait1).total_seconds() < 1.1:
+            pass
+        p_boot = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "11", "--force-promote"], e2e_env)
+        check("e2e forced legacy bootstrap exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
         check(
             "e2e promotion over a legacy incumbent writes current.json and snapshots legacy weights",
             ptr_path.is_file()

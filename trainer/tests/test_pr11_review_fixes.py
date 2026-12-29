@@ -210,7 +210,8 @@ def test_growth_prunes_benchmark_groups_the_incumbent_trained_on(monkeypatch):
         assert names[2] not in bench_groups and names[8] in bench_groups
         saved = json.loads((ck / "benchmark_groups.json").read_text())
         assert saved["growth_log"][-1]["pruned"] == [names[2]]
-    assert tw.prune_benchmark_in_sample({"a"}, {"a"}) == []  # never prunes to empty
+    assert tw.prune_benchmark_in_sample({"a"}, {"a"}) == ["a"]  # leaked groups never stay in the benchmark
+    assert tw.prune_benchmark_in_sample({"a"}, None) == []
 
 
 def test_initial_promotion_stage2_baseline_bound():
@@ -226,3 +227,117 @@ def test_stall_note_when_primary_classifiers_skipped():
     note = tw.stage1_primary_stall_note(s1, prom)
     assert note and "prob_refl35_25km_30" in note and "force-promote" in note
     assert tw.stage1_primary_stall_note(s1, {"stage1_promoted": True}) is None
+
+
+# --- Follow-up review (9803399)
+def test_legacy_current_json_top_level_groups_are_protected_on_reseed(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(16)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        protected = names[:10]
+        _write_current(ck, protected[:8], protected[8:])  # legacy top-level keys only
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[1], names[4]]}))
+        _tr, _va, bench, _n, _k = tw.split_samples(_hist_samples(names), None, ck, persist_benchmark=True, reseed_benchmark=True)
+        bench_groups = {s["group"] for s in bench}
+        assert bench_groups and not bench_groups & set(protected)
+        assert tw.active_training_groups(ck) == set(protected)
+
+
+def test_reseed_recovers_groups_from_active_summary_when_pointer_omits_them(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(16)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        (ck / "s1").mkdir()
+        (ck / "s2.pt").write_bytes(b"x")
+        (ck / "current.json").write_text(json.dumps({"run_id": "r1", "stage1_dir": "s1", "stage2_best": "s2.pt"}))
+        (ck / "active_summary.json").write_text(
+            json.dumps({"run_id": "r1", "split": {"train_groups": names[:8], "val_groups": names[8:10]}})
+        )
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[1], names[12]]}))
+        assert tw.active_training_groups(ck) == set(names[:10])
+        _tr, _va, bench, _n, _k = tw.split_samples(_hist_samples(names), None, ck, persist_benchmark=True, reseed_benchmark=True)
+        assert {s["group"] for s in bench} and not ({s["group"] for s in bench} & set(names[:10]))
+
+
+def test_reseed_refuses_when_incumbent_groups_unknown(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(12)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        (ck / "s1").mkdir()
+        (ck / "s2.pt").write_bytes(b"x")
+        (ck / "current.json").write_text(json.dumps({"run_id": "legacy", "stage1_dir": "s1", "stage2_best": "s2.pt"}))
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[3], names[5]]}))
+        before = (ck / "benchmark_groups.json").read_text()
+        _tr, _va, bench, note, _k = tw.split_samples(
+            _hist_samples(names), None, ck, persist_benchmark=True, reseed_benchmark=True
+        )
+        assert {s["group"] for s in bench} == {names[3], names[5]}
+        assert (ck / "benchmark_groups.json").read_text() == before
+        assert tw.active_training_groups(ck) is None
+
+
+def test_reseed_fallback_drops_known_leaked_groups(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(8)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        _write_current(ck, names[:6], names[6:7])  # only hist_07 is disjoint
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[1], names[7]]}))
+        _tr, _va, bench, _n, _k = tw.split_samples(_hist_samples(names), None, ck, persist_benchmark=True, reseed_benchmark=True)
+        bench_groups = {s["group"] for s in bench}
+        assert names[1] not in bench_groups
+        assert bench_groups == {names[7]}
+        saved = json.loads((ck / "benchmark_groups.json").read_text())
+        assert saved["groups"] == [names[7]]
+        assert names[1] in (saved.get("reseed_fallback_dropped_leaked_groups") or saved.get("previous_groups") or [])
+
+
+def test_prune_all_leaked_groups_then_grow_clean(monkeypatch):
+    names = [f"hist_{i:02d}" for i in range(12)]
+    monkeypatch.setattr(tw, "_group_storm_stats", lambda by_group, radar_arr: _gstats(sorted(by_group)))
+    with tempfile.TemporaryDirectory() as d:
+        ck = Path(d)
+        _write_current(ck, names[:6], names[6:7])
+        (ck / "benchmark_groups.json").write_text(json.dumps({"groups": [names[1], names[2]]}))
+        _tr, _va, bench, note, _k = tw.split_samples(_hist_samples(names), None, ck, persist_benchmark=True)
+        bench_groups = {s["group"] for s in bench}
+        assert names[1] not in bench_groups and names[2] not in bench_groups
+        assert bench_groups
+        assert not bench_groups & set(names[:7])
+        saved = json.loads((ck / "benchmark_groups.json").read_text())
+        assert set(saved["groups"]) == bench_groups
+        assert set(saved["growth_log"][-1]["pruned"]) == {names[1], names[2]}
+
+
+def test_clean_benchmark_below_bootstrap_min_is_surfaced():
+    warn = tw.benchmark_bootstrap_warning(["a", "b", "leaked"], {"leaked"}, min_groups=4)
+    assert warn and "clean_benchmark_below_bootstrap_min" in warn
+    assert "2 clean" in warn
+    assert "baseline" in warn and "BSS" in warn
+    assert tw.benchmark_bootstrap_warning(["a", "b", "c", "d"], set(), min_groups=4) is None
+    assert tw.clean_benchmark_groups(["a", "leaked"], {"leaked"}) == ["a"]
+
+
+def test_leaked_eval_groups_are_excluded_from_gate_sets():
+    info = {
+        "source": "current.json",
+        "has_split_provenance": True,
+        "stage1_has_split_provenance": True,
+        "stage2_has_split_provenance": True,
+        "train_groups": ["g0", "g1"],
+        "val_groups": ["g2"],
+        "stage1_train_groups": ["g0", "g1"],
+        "stage1_val_groups": ["g2"],
+        "stage2_train_groups": ["g0"],
+        "stage2_val_groups": ["g2"],
+    }
+    leaked = tw.incumbent_in_sample_eval_groups(info, ["g1", "g2", "g3", "g4"], "benchmark")
+    assert leaked == {"g1", "g2"}
+    rmse = tw._stage2_rmse_for_groups(
+        {"by_group_refl_p30": {"g3": {"n_pixels": 4, "sum_sq_err": 16.0}, "g1": {"n_pixels": 100, "sum_sq_err": 0.0}}},
+        {"g3"},
+    )
+    assert rmse == 2.0
