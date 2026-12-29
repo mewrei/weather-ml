@@ -446,6 +446,7 @@ are imported from `train_weather.py`, so inference cannot drift from training.
 |   |-- regression_test.py       # deterministic unit + synthetic end-to-end tests
 |   |-- test_acars_wx_logger.py  # synthetic tests for the ACARS/VDL2 weather logger
 |   |-- test_privacy_check.py    # positive/negative tests for the privacy checker
+|   |-- run_regression_without_git.py  # CI helper: deploy regression with git off PATH
 |   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
 |   |-- collector.py             # live | backfill | mrms-backfill | discover-storms | hrit-ingest | healthcheck
@@ -521,6 +522,10 @@ git config core.hooksPath .githooks
 python scripts/privacy_check.py
 python scripts/test_privacy_check.py
 ```
+
+Git-backed privacy tests skip with `skipped: git unavailable` when `git` is
+missing, so collector and trainer regression gates can run on hosts without
+git. CI sets `WEATHER_ML_REQUIRE_GIT_TESTS=1` so those cases cannot skip there.
 
 To catch deployment-specific strings that should never be committed (home
 coordinates, hostnames, addresses), copy extra literals or `re:` patterns into

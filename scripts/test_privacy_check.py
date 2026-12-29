@@ -9,12 +9,19 @@ markers, and the optional local denylist. Sample secrets and coordinates in
 this file are assembled at runtime so the repository audit does not trip on
 the test source itself.
 
+Git-backed cases (staged blobs, denylist tracking, full-tree audit) run only
+when `git` is on PATH and this checkout is a git work tree. Deploy hosts and
+the collector image often have neither. Those cases print
+`skipped: git unavailable` and succeed, unless WEATHER_ML_REQUIRE_GIT_TESTS=1
+is set (CI), in which case a skip is a failure.
+
 Run directly:  python3 scripts/test_privacy_check.py
 """
 from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -206,11 +213,40 @@ def run_cli_smoke() -> None:
     check("repository privacy audit passes", proc.returncode == 0, proc.stdout + proc.stderr)
 
 
+def git_available(repo: Path | None = None) -> bool:
+    if shutil.which("git") is None:
+        return False
+    root = repo or REPO
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=root,
+            text=True,
+            capture_output=True,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
+def require_git_tests() -> bool:
+    return os.environ.get("WEATHER_ML_REQUIRE_GIT_TESTS", "").strip() in {"1", "true", "TRUE", "yes", "YES"}
+
+
 def main() -> int:
     try:
         run_unit_cases()
-        run_git_cases()
-        run_cli_smoke()
+        if git_available():
+            run_git_cases()
+            run_cli_smoke()
+        else:
+            print("skipped: git unavailable")
+            if require_git_tests():
+                print(
+                    "privacy_check tests FAILED: git is required but unavailable",
+                    file=sys.stderr,
+                )
+                return 1
     except AssertionError as exc:
         print("privacy_check tests FAILED:", exc, file=sys.stderr)
         return 1

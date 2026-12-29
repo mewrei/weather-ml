@@ -1208,9 +1208,12 @@ def test_acars_wx_logger() -> None:
 
 
 def test_privacy_check() -> None:
-    """Privacy checker unit tests plus a full-tree audit."""
+    """Privacy checker unit tests plus a full-tree audit when git is available."""
     proc = run_py([str(REPO / "scripts" / "test_privacy_check.py")], apply_synth_env())
-    check("privacy checker tests", proc.returncode == 0, (proc.stdout + proc.stderr)[-800:])
+    output = proc.stdout + proc.stderr
+    if "skipped: git unavailable" in output:
+        print("skipped: git unavailable")
+    check("privacy checker tests", proc.returncode == 0, output[-800:])
 
 
 # ---------------------------------------------------------------- trainer
