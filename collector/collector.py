@@ -2,7 +2,7 @@
 """weather-ml collector: GOES-16/19 ABI crops (regional box around the local site)
 + IEM ASOS surface + MRMS radar labels + LibreWXR snapshots + local station via MQTT.
 
-Usage: collector.py live | backfill | mrms-backfill | discover-storms | healthcheck
+Usage: collector.py live | backfill | mrms-backfill | discover-storms | hrit-ingest | healthcheck
 
 Site, domain, stations and service endpoints are configured with environment
 variables; see .env.example.
@@ -24,6 +24,12 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+
+def _normalize_mqtt_topic(raw: str) -> str:
+    val = (raw or "").strip()
+    return "" if val.lower() in ("", "none", "off", "false", "0", "disabled") else val
+
+
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 LIBREWXR = os.environ.get("LIBREWXR_URL", "").rstrip("/")  # e.g. http://librewxr:8080; empty disables LibreWXR snapshots
 EVENTS = Path(os.environ.get("EVENTS_FILE", "/app/events.json"))
@@ -37,8 +43,8 @@ HEALTHCHECK_MAX_CONSECUTIVE_ERRORS = max(1, int(os.environ.get("HEALTHCHECK_MAX_
 NOTIFY_URL = os.environ.get("WEATHER_ML_NOTIFY_URL", "").strip()
 NOTIFY_TOKEN = os.environ.get("WEATHER_ML_NOTIFY_TOKEN", "").strip()
 NOTIFY_FORMAT = os.environ.get("WEATHER_ML_NOTIFY_FORMAT", "auto").strip().lower()
-ALERT_TOPIC = os.environ.get("WEATHER_ML_ALERT_TOPIC", "weather-ml/alerts/collector").strip()
-HEARTBEAT_TOPIC = os.environ.get("WEATHER_ML_HEARTBEAT_TOPIC", "weather-ml/heartbeat/collector").strip()
+ALERT_TOPIC = _normalize_mqtt_topic(os.environ.get("WEATHER_ML_ALERT_TOPIC", "weather-ml/alerts/collector"))
+HEARTBEAT_TOPIC = _normalize_mqtt_topic(os.environ.get("WEATHER_ML_HEARTBEAT_TOPIC", "weather-ml/heartbeat/collector"))
 
 
 def _req_float(name):
@@ -185,6 +191,7 @@ import hrit_ingest
 ABI_CROP_MARGIN_RAD = 1.5e-4  # ~2 ABI 2 km pixels of bilinear safety margin around domain perimeter
 LIVE_ALIGN_OFFSET_SEC = int(os.environ.get("LIVE_ALIGN_OFFSET_SEC", "90"))
 MRMS_MAX_CATCHUP_HOURS = max(3, int(os.environ.get("MRMS_MAX_CATCHUP_HOURS", "24")))
+MRMS_AUX_RETRY_MINUTES = max(10, int(os.environ.get("MRMS_AUX_RETRY_MINUTES", "90")))
 _GOES_EXPECTED_LON0_RAW = os.environ.get("GOES_EXPECTED_LON0", "-75.2").strip()
 GOES_EXPECTED_LON0 = float(_GOES_EXPECTED_LON0_RAW) if _GOES_EXPECTED_LON0_RAW else None
 GOES_LON0_MAX_DRIFT_DEG = max(0.5, float(os.environ.get("GOES_LON0_MAX_DRIFT_DEG", "2.5")))
@@ -846,10 +853,36 @@ def mrms_slot_missing(path: Path) -> set[str] | None:
         return None
 
 
-def mrms_slot_needs_refetch(path: Path) -> bool:
-    """True when an MRMS slot file is absent, corrupt, or missing one or more products."""
+def _mrms_slot_has_valid_reflectivity(path: Path) -> bool:
+    try:
+        with np.load(path) as z:
+            if "reflectivity" not in z.files:
+                return False
+            return bool(np.isfinite(z["reflectivity"]).any())
+    except Exception:
+        return False
+
+
+def mrms_slot_needs_refetch(
+    path: Path,
+    *,
+    slot: datetime | None = None,
+    now: datetime | None = None,
+    aux_retry_minutes: int | None = None,
+) -> bool:
+    """True when an MRMS slot file is absent, corrupt, missing primary `reflectivity`, or within the aux retry window."""
     miss = mrms_slot_missing(path)
-    return miss is None or len(miss) > 0
+    if miss is None:
+        return True
+    if not miss:
+        return False
+    if "reflectivity" in miss or not _mrms_slot_has_valid_reflectivity(path):
+        return True
+    if slot is not None and now is not None:
+        limit_min = MRMS_AUX_RETRY_MINUTES if aux_retry_minutes is None else max(0, int(aux_retry_minutes))
+        if (now - slot).total_seconds() >= float(limit_min) * 60.0:
+            return False
+    return True
 
 
 def mrms_slot_save(slot, out_file, refresh=False):
@@ -1059,12 +1092,14 @@ def live_mrms(now):
     _invalidate_mrms_listing_days(touched_days)
 
     latest_out = _mrms_slot_path(latest)
-    saved = repaired = already = failed = 0
+    saved = repaired = already = failed = aged_out_aux = 0
     latest_failed = False
     last_err = None
     for slot in reversed(slots):
         out = _mrms_slot_path(slot)
-        if not mrms_slot_needs_refetch(out):
+        if not mrms_slot_needs_refetch(out, slot=slot, now=now):
+            if mrms_slot_needs_refetch(out):
+                aged_out_aux += 1
             already += 1
             continue
         was_partial = out.exists()
@@ -1085,14 +1120,15 @@ def live_mrms(now):
             log(f"  MRMS ERROR {slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}")
 
     # Count incomplete window slots, and advance the contiguous watermark only
-    # up to the first still-incomplete slot.
+    # up to the first still-incomplete slot (slots older than MRMS_AUX_RETRY_MINUTES
+    # whose primary reflectivity is valid age out missing auxiliary GRIBs cleanly).
     new_wm_slot = wm_slot
     missing_slots = 0
     stale_slots = 0
     watermark_open = True
     for slot in slots:
         out_s = _mrms_slot_path(slot)
-        if mrms_slot_needs_refetch(out_s):
+        if mrms_slot_needs_refetch(out_s, slot=slot, now=now):
             missing_slots += 1
             if slot < latest:
                 stale_slots += 1
@@ -1110,11 +1146,12 @@ def live_mrms(now):
             "last_daily_gap_scan_day": today_str,
         })
 
-    latest_missing = mrms_slot_needs_refetch(latest_out)
+    latest_missing = mrms_slot_needs_refetch(latest_out, slot=latest, now=now)
     _last_cycle_details["mrms"] = {
         "saved": saved,
         "repaired": repaired,
         "already_complete": already,
+        "aged_out_aux_only_slots": aged_out_aux,
         "failed_slots": failed,
         "missing_slots": missing_slots,
         "stale_slots": stale_slots,
@@ -1297,25 +1334,97 @@ def run_mrms_backfill():
 
 
 # ---------------------------------------------------------------- status, healthcheck & notifications
-def _publish_mqtt_message(topic: str, payload: dict, retain: bool = False) -> bool:
-    if not MQTT_HOST or not topic:
+_mqtt_pub_lock = __import__("threading").Lock()
+_mqtt_pub_state: dict = {"client": None, "key": None, "connected_evt": None}
+
+
+def _reset_mqtt_publisher() -> None:
+    """Stop and clear the cached persistent MQTT publisher client (used on config change or tests)."""
+    with _mqtt_pub_lock:
+        old = _mqtt_pub_state.get("client")
+        _mqtt_pub_state["client"] = None
+        _mqtt_pub_state["key"] = None
+        _mqtt_pub_state["connected_evt"] = None
+    if old is not None:
+        try:
+            old.loop_stop()
+        except Exception:
+            pass
+        try:
+            old.disconnect()
+        except Exception:
+            pass
+
+
+def _ensure_mqtt_publisher(mqtt_mod=None):
+    """Return `(client, connected_evt)` for a persistent background MQTT publisher, avoiding `publish.single` churn."""
+    import threading
+
+    if mqtt_mod is None:
+        import paho.mqtt.client as mqtt_mod  # type: ignore[no-redef]
+    cfg_key = (MQTT_HOST, int(MQTT_PORT), MQTT_USERNAME or "", MQTT_PASSWORD or "")
+    with _mqtt_pub_lock:
+        cur = _mqtt_pub_state.get("client")
+        evt = _mqtt_pub_state.get("connected_evt")
+        if cur is not None and _mqtt_pub_state.get("key") == cfg_key and evt is not None:
+            return cur, evt
+        old = cur
+        _mqtt_pub_state["client"] = None
+        _mqtt_pub_state["key"] = None
+        _mqtt_pub_state["connected_evt"] = None
+    if old is not None:
+        try:
+            old.loop_stop()
+        except Exception:
+            pass
+        try:
+            old.disconnect()
+        except Exception:
+            pass
+
+    conn_evt = threading.Event()
+    client, _ver = _create_mqtt_client(mqtt_mod, f"weather-ml-collector-notify-{os.getpid()}")
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+
+    def _on_pub_connect(c, u, flags, reason_code, *a):
+        ok = (reason_code == 0) if isinstance(reason_code, int) else (not bool(getattr(reason_code, "is_failure", False)))
+        if ok:
+            conn_evt.set()
+        else:
+            conn_evt.clear()
+
+    def _on_pub_disconnect(c, u, *a):
+        conn_evt.clear()
+
+    client.on_connect = _on_pub_connect
+    client.on_disconnect = _on_pub_disconnect
+    if hasattr(client, "reconnect_delay_set"):
+        client.reconnect_delay_set(min_delay=5, max_delay=300)
+    client.connect_async(MQTT_HOST, int(MQTT_PORT), keepalive=60)
+    client.loop_start()
+    conn_evt.wait(timeout=2.0)
+    with _mqtt_pub_lock:
+        _mqtt_pub_state["client"] = client
+        _mqtt_pub_state["key"] = cfg_key
+        _mqtt_pub_state["connected_evt"] = conn_evt
+    return client, conn_evt
+
+
+def _publish_mqtt_message(topic: str, payload: dict, retain: bool = False, *, mqtt_mod=None) -> bool:
+    norm_topic = _normalize_mqtt_topic(topic)
+    if not MQTT_HOST or not norm_topic:
         return False
     try:
-        import paho.mqtt.publish as publish
-
-        auth = {"username": MQTT_USERNAME, "password": MQTT_PASSWORD} if MQTT_USERNAME else None
-        publish.single(
-            topic,
-            payload=json.dumps(payload, default=str),
-            qos=0,
-            retain=retain,
-            hostname=MQTT_HOST,
-            port=MQTT_PORT,
-            client_id="weather-ml-collector-notify",
-            keepalive=10,
-            auth=auth,
-        )
-        return True
+        client, conn_evt = _ensure_mqtt_publisher(mqtt_mod=mqtt_mod)
+        is_conn = client.is_connected() if hasattr(client, "is_connected") else conn_evt.is_set()
+        if not is_conn and not conn_evt.wait(timeout=0.5):
+            return False
+        if hasattr(client, "is_connected") and not client.is_connected():
+            return False
+        info = client.publish(norm_topic, payload=json.dumps(payload, default=str), qos=0, retain=retain)
+        rc = getattr(info, "rc", 0)
+        return int(rc) == 0
     except Exception:
         return False
 
