@@ -137,6 +137,22 @@ def run_unit_cases() -> None:
     found = issues_for("endpoint other-host\n", name="sample.py", denylist=[(deny_literal, None)])
     check("denylist does not flag unrelated lines", found == [], joined(found))
 
+    for forbidden_rel in (
+        "collector/messages.sqlite3",
+        "certs/client.p12",
+        "keys/id_ed25519",
+        ".netrc",
+        "trainer/checkpoints/latest_summary.json",
+        "trainer/logs/inference_latest_rollup.json",
+        "collector/acars-wx-logger-state.json",
+    ):
+        f_issues = issues_for("ok\n", name=forbidden_rel)
+        check(
+            f"forbidden path {forbidden_rel} is flagged",
+            any("forbidden" in x for x in f_issues),
+            joined(f_issues),
+        )
+
 
 def run_git_cases() -> None:
     secret_val = "s3cr3t-" + "value-42"

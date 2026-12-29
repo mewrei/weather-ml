@@ -87,8 +87,29 @@ try {
 
     if ($canProceed) {
         $lockStartedUnix = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        Set-Content -Path $LockFile -Value @("$PID", "started_unix=$lockStartedUnix") -Encoding ascii
-        $haveLock = $true
+        try {
+            $lockBytes = [System.Text.Encoding]::ASCII.GetBytes("$PID`r`nstarted_unix=$lockStartedUnix`r`n")
+            $fs = [System.IO.File]::Open(
+                $LockFile,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::ReadWrite
+            )
+            try {
+                $fs.Write($lockBytes, 0, $lockBytes.Length)
+                $fs.Flush()
+            } finally {
+                $fs.Dispose()
+            }
+            $haveLock = $true
+        } catch [System.IO.IOException] {
+            Log "Concurrent run acquired $LockFile first ($_). Exiting cleanly."
+            $exitCode = 2
+            $failureReason = "train.lock concurrently acquired"
+            $canProceed = $false
+        }
+    }
+    if ($canProceed) {
 
         # ---- dataset share (WEATHER_ML_DATA_ROOT, then WEATHER_ML_DATA_ROOT_FALLBACK)
         $dataRoots = @(Get-WeatherMlDataRoots)

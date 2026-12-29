@@ -254,6 +254,11 @@ function Repair-WeatherMlOrphanedLock {
         }
     }
 
+    $recheck = Get-WeatherMlLockState -LockFile $lockFile -MaxHours $MaxHours
+    if ($recheck.Active -or ($state.Exists -and $recheck.Exists -and ($recheck.OwnerPid -ne $state.OwnerPid))) {
+        & $writeMsg ("Skipping lock removal: a live process acquired {0} during LM Studio reload (pid={1}, reason={2})." -f $lockFile, $recheck.OwnerPid, $recheck.Reason)
+        return [pscustomobject]@{ Repaired = $false; Active = $recheck.Active; State = $recheck; ReloadedModels = $reloadedCount }
+    }
     if (Test-Path -LiteralPath $lockFile) {
         Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
     }
