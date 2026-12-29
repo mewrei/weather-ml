@@ -4101,6 +4101,279 @@ def test_trainer() -> None:
         except ImportError as exc:
             skip("Wave 2c #5 Two-Track Stage 2 unit tests", f"missing optional ML package: {exc.name}")
 
+        # 24d. Track B must beat both advection and persistence (no added margin) on bootstrap and steady state
+        try:
+            import pandas as pd
+            import torch
+
+            tb_dir = tdir / "track_b_gate"
+            tb_dir.mkdir(parents=True, exist_ok=True)
+            tb_groups = [f"g_tb_{i}" for i in range(4)]
+            g_tb = tb_dir / "goes.npz"
+            r0_tb = tb_dir / "r0.npz"
+            rt_tb = tb_dir / "rt.npz"
+            goes_tb = {g_tb: np.full((7, tw.OUT_H, tw.OUT_W), 270.0, dtype=np.float32)}
+            r0_ok = {
+                "refl": np.full((tw.OUT_H, tw.OUT_W), 20.0, dtype=np.float32),
+                "prate": np.ones((tw.OUT_H, tw.OUT_W), dtype=np.float32),
+                "site_refl_max": 20.0,
+                "site_refl_valid": 1.0,
+                "site_prate_max": 1.0,
+            }
+            rt_ok = {
+                "refl": np.full((tw.OUT_H, tw.OUT_W), 26.0, dtype=np.float32),
+                "prate": np.ones((tw.OUT_H, tw.OUT_W), dtype=np.float32),
+                "site_refl_max": 26.0,
+                "site_refl_valid": 1.0,
+                "site_prate_max": 1.0,
+            }
+            radar_tb = {(r0_tb, "mrms"): r0_ok, (rt_tb, "mrms"): rt_ok}
+            samples_tb = []
+            rows_tb = []
+            for i, gn in enumerate(tb_groups):
+                samples_tb.append(
+                    {
+                        "group": gn,
+                        "kind": "historical",
+                        "t": dt.datetime(2026, 6, 1 + i, 12, 0),
+                        "radar_src": "mrms",
+                        "goes": {o: g_tb for o in tw.HIST_OFFSETS},
+                        "radar": {0: r0_tb, 30: rt_tb, 60: rt_tb},
+                    }
+                )
+                rows_tb.append(
+                    {
+                        "group": gn,
+                        "radar_site_max_t0": 20.0,
+                        "goes_c13_site_t0": 270.0,
+                        "y_refl_30": 26.0,
+                        "y_refl_60": 26.0,
+                    }
+                )
+            df_tb = pd.DataFrame(rows_tb)
+
+            def _tb_radar_of(s, lead):
+                p = s["radar"].get(lead)
+                r = radar_tb.get((p, s["radar_src"])) if p is not None else None
+                return r if tw.is_site_radar_valid(r) else None
+
+            persist_tb = (tw.stage2_persistence_baselines(samples_tb, _tb_radar_of).get("persistence_baseline_refl_p30") or {}).get("rmse")
+            advect_tb = (tw.stage2_advection_baselines(samples_tb, _tb_radar_of).get("advection_baseline_refl_p30") or {}).get("rmse")
+            check(
+                "Track B gate fixtures produce finite advection and persistence RMSE",
+                persist_tb is not None
+                and advect_tb is not None
+                and math.isfinite(float(persist_tb))
+                and math.isfinite(float(advect_tb)),
+                f"persist={persist_tb} advect={advect_tb}",
+            )
+            min_tb = min(float(persist_tb), float(advect_tb))
+            old_limit_tb = min(
+                tw.STAGE2_BOOTSTRAP_MAX_RMSE,
+                max(float(persist_tb), float(advect_tb)) * tw.STAGE2_BOOTSTRAP_PERSIST_FACTOR + tw.STAGE2_BOOTSTRAP_PERSIST_MARGIN,
+            )
+            worse_tb = min_tb + 0.25
+            better_tb = min_tb - 0.50
+            check(
+                "Track B negative fixture is worse than both baselines but inside the old loose Track A ceiling",
+                worse_tb > min_tb and worse_tb <= old_limit_tb,
+                f"worse={worse_tb} min={min_tb} old_limit={old_limit_tb}",
+            )
+
+            class _ZeroBoosterTb:
+                def predict(self, x):
+                    return np.zeros(len(x), dtype=float)
+
+            fake_s1_tb = {
+                "models": {"y_refl_30": _ZeroBoosterTb(), "y_refl_60": _ZeroBoosterTb()},
+                "direct_models": {"y_refl_30": _ZeroBoosterTb(), "y_refl_60": _ZeroBoosterTb()},
+                "feat_cols": ["radar_site_max_t0"],
+                "direct_feat_cols": ["goes_c13_site_t0"],
+                "target_mode": "residual",
+                "prob_models": {},
+                "prob_calibrators": {},
+                "prob_thresholds": {},
+            }
+            inc_s1_tb = tb_dir / "inc_s1"
+            inc_s1_tb.mkdir(parents=True, exist_ok=True)
+            inc_s2_tb = tb_dir / "inc_s2.pt"
+            inc_s2_tb.write_bytes(b"placeholder-legacy-pt")
+            legacy_tb = {
+                "source": "legacy",
+                "run_id": None,
+                "has_split_provenance": False,
+                "train_groups": [],
+                "val_groups": [],
+                "benchmark_groups": [],
+                "stage1_dir": inc_s1_tb,
+                "stage2_best": inc_s2_tb,
+            }
+
+            def _decide_tb(cand_rmse, active, samples=None, radar=None, df=None):
+                return tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle=fake_s1_tb,
+                    cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                    eval_df=df if df is not None else df_tb,
+                    eval_samples=samples if samples is not None else samples_tb,
+                    goes_arr=goes_tb,
+                    radar_arr=radar if radar is not None else radar_tb,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=active,
+                    eval_groups=tb_groups,
+                    eval_split="benchmark",
+                    cand_s2_online_metrics={"finite": True, "refl_p30": {"rmse": float(cand_rmse)}},
+                    eval_online_samples=samples if samples is not None else samples_tb,
+                )
+
+            boot_worse = _decide_tb(worse_tb, legacy_tb)
+            check(
+                "Track B bootstrap rejects RMSE worse than advection/persistence even inside the old loose ceiling",
+                boot_worse.get("stage2_online_bootstrap_trigger") == "initial_stage2_online_bootstrap"
+                and boot_worse.get("stage2_online_gate_passed") is False
+                and boot_worse.get("stage2_online_promoted") is False
+                and any(
+                    ("advection" in r) or ("persistence" in r) or ("min(advection, persistence)" in r)
+                    for r in (boot_worse.get("stage2_online_rejection_reasons") or [])
+                ),
+                str(boot_worse),
+            )
+            boot_better = _decide_tb(better_tb, legacy_tb)
+            check(
+                "Track B bootstrap accepts RMSE that beats both advection and persistence",
+                boot_better.get("stage2_online_bootstrap_trigger") == "initial_stage2_online_bootstrap"
+                and boot_better.get("stage2_online_gate_passed") is True
+                and boot_better.get("stage2_online_rejection_reasons") == [],
+                str(boot_better),
+            )
+
+            r0_bad = {"refl": np.full((tw.OUT_H, tw.OUT_W), np.nan, dtype=np.float32), "site_refl_max": float("nan"), "site_refl_valid": 0.0}
+            radar_bad = {(r0_tb, "mrms"): r0_bad, (rt_tb, "mrms"): r0_bad}
+            boot_miss = tw.decide_promotion(
+                smoke=False,
+                no_promote=False,
+                force_promote=False,
+                cand_s1_bundle=fake_s1_tb,
+                cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_df=df_tb,
+                eval_samples=samples_tb,
+                goes_arr=goes_tb,
+                radar_arr=radar_bad,
+                device=torch.device("cpu"),
+                workers=0,
+                active_info=legacy_tb,
+                eval_groups=tb_groups,
+                eval_split="benchmark",
+                cand_s2_online_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_online_samples=samples_tb,
+            )
+            check(
+                "Track B bootstrap rejects missing advection/persistence baselines",
+                boot_miss.get("stage2_online_gate_passed") is False
+                and any("missing_stage2_online_baseline" in r for r in (boot_miss.get("stage2_online_rejection_reasons") or [])),
+                str(boot_miss),
+            )
+
+            UNetTb = tw.build_unet()
+            m_on_tb = UNetTb(cin=tw.STAGE2_ONLINE_CIN, cout=len(tw.STAGE2_ALL_OUT_CH), base=8)
+            for p in m_on_tb.parameters():
+                p.data.zero_()
+            inc_on_tb = tb_dir / "inc_s2_online.pt"
+            torch.save(
+                {
+                    "model": m_on_tb.state_dict(),
+                    "epoch": 1,
+                    "track": "online_radar_residual",
+                    "target_mode": "advection_residual",
+                    "in_channels": tw.STAGE2_ONLINE_CIN,
+                    "out_channels": list(tw.STAGE2_ALL_OUT_CH),
+                    "base_channels": 8,
+                    "g_mean": np.full(7, 270.0, np.float32),
+                    "g_std": np.full(7, 15.0, np.float32),
+                    "refl_scale": tw.REFL_SCALE,
+                    "prate_scale": tw.PRATE_SCALE,
+                    "run_id": "incumbent_online",
+                },
+                inc_on_tb,
+            )
+            steady_tb = dict(legacy_tb)
+            steady_tb.update(
+                {
+                    "source": "current.json",
+                    "run_id": "incumbent_online",
+                    "has_split_provenance": True,
+                    "stage1_has_split_provenance": True,
+                    "stage2_has_split_provenance": True,
+                    "stage2_online_has_split_provenance": True,
+                    "train_groups": ["tr_tb"],
+                    "val_groups": ["va_tb"],
+                    "benchmark_groups": tb_groups,
+                    "stage1_train_groups": ["tr_tb"],
+                    "stage1_val_groups": ["va_tb"],
+                    "stage2_train_groups": ["tr_tb"],
+                    "stage2_val_groups": ["va_tb"],
+                    "stage2_online_train_groups": ["tr_tb"],
+                    "stage2_online_val_groups": ["va_tb"],
+                    "stage2_online_best": inc_on_tb,
+                    "stage2_online_run_id": "incumbent_online",
+                }
+            )
+            steady_worse = _decide_tb(worse_tb, steady_tb)
+            check(
+                "Track B steady state rejects RMSE worse than advection/persistence even inside the old loose ceiling",
+                steady_worse.get("stage2_online_bootstrap_trigger") is None
+                and steady_worse.get("stage2_online_gate_passed") is False
+                and any(
+                    ("advection" in r) or ("persistence" in r) or ("min(advection, persistence)" in r)
+                    for r in (steady_worse.get("stage2_online_rejection_reasons") or [])
+                )
+                and not any("incumbent_stage2_online_unavailable" in r for r in (steady_worse.get("stage2_online_rejection_reasons") or [])),
+                str(steady_worse),
+            )
+            steady_better = _decide_tb(better_tb, steady_tb)
+            check(
+                "Track B steady state accepts RMSE that beats both baselines and the Track B incumbent",
+                steady_better.get("stage2_online_bootstrap_trigger") is None
+                and steady_better.get("stage2_online_gate_passed") is True
+                and steady_better.get("stage2_online_rejection_reasons") == [],
+                str(steady_better),
+            )
+            steady_miss = tw.decide_promotion(
+                smoke=False,
+                no_promote=False,
+                force_promote=False,
+                cand_s1_bundle=fake_s1_tb,
+                cand_s2_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_df=df_tb,
+                eval_samples=samples_tb,
+                goes_arr=goes_tb,
+                radar_arr=radar_bad,
+                device=torch.device("cpu"),
+                workers=0,
+                active_info=steady_tb,
+                eval_groups=tb_groups,
+                eval_split="benchmark",
+                cand_s2_online_metrics={"finite": True, "refl_p30": {"rmse": 4.0}},
+                eval_online_samples=samples_tb,
+            )
+            check(
+                "Track B steady state rejects missing advection/persistence baselines",
+                steady_miss.get("stage2_online_gate_passed") is False
+                and any("missing_stage2_online_baseline" in r for r in (steady_miss.get("stage2_online_rejection_reasons") or [])),
+                str(steady_miss),
+            )
+            infer_src = Path(inf.__file__).read_text(encoding="utf-8")
+            check(
+                "infer_live logs a skip reason when Track B is loaded without causal radar or offline Stage 2",
+                "stage2_online_loaded_but_no_valid_causal_radar_and_offline_unavailable" in infer_src
+                and 's2_out["skip_reason"]' in infer_src,
+            )
+        except ImportError as exc:
+            skip("Track B promotion gate regression tests", f"missing optional ML package: {exc.name}")
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np

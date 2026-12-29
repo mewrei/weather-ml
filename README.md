@@ -259,7 +259,11 @@ CSV and JSON Lines).
   block-bootstrap 95% CI upper bound `<= 0` on `(RMSE_cand - RMSE_inc)` when
   `>= 4` evaluation groups are available (or point RMSE + wet-only RMSE +
   `CSI35`/`CSI20` non-regression on smaller splits), alongside tightened Stage 2
-  baseline bounds. Independently of whether the bootstrap can run, a Stage 1
+  baseline bounds. Track B (online radar + advection-residual) is held to a
+  stricter bar than Track A: on bootstrap and steady-state paths its +30 min
+  RMSE must be `<=` both the advection and persistence baselines (no added
+  margin) and it must still beat any Track B incumbent. A missing or NaN
+  Track B baseline fails closed. Independently of whether the bootstrap can run, a Stage 1
   candidate must strictly beat both advection and persistence on benchmark RMSE,
   have a Primary Success Metric (mean BSS vs advection) `> 0`, and not trail the
   incumbent's by more than `0.02`. The same baseline and primary BSS checks (plus

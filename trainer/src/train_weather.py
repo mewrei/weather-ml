@@ -4181,6 +4181,40 @@ def stage2_initial_baseline_reasons(cand_rmse, persist_rmse, advect_rmse) -> lis
     return []
 
 
+def stage2_online_baseline_reasons(cand_rmse, persist_rmse, advect_rmse) -> list[str]:
+    """Track B must be at least as good as both advection and persistence, with no added margin.
+
+    Fail closed when the candidate RMSE or either baseline is missing or NaN. Track A keeps
+    the looser satellite-only bootstrap ceiling in `stage2_initial_baseline_reasons`.
+    """
+    reasons: list[str] = []
+    if not _finite(cand_rmse):
+        reasons.append("missing_stage2_online_candidate_rmse_require_force_promote")
+    missing: list[str] = []
+    if not _finite(persist_rmse):
+        missing.append("persistence")
+    if not _finite(advect_rmse):
+        missing.append("advection")
+    if missing:
+        reasons.append("missing_stage2_online_baseline_require_force_promote:" + ",".join(missing))
+        return reasons
+    if reasons:
+        return reasons
+    cand = float(cand_rmse)
+    persist = float(persist_rmse)
+    advect = float(advect_rmse)
+    limit = min(persist, advect)
+    if cand > persist:
+        reasons.append(f"stage2_online_refl_p30_rmse {cand:.3f} > persistence {persist:.3f}")
+    if cand > advect:
+        reasons.append(f"stage2_online_refl_p30_rmse {cand:.3f} > advection {advect:.3f}")
+    if cand > limit and not reasons:
+        reasons.append(
+            f"stage2_online_refl_p30_rmse {cand:.3f} > min(advection, persistence) {limit:.3f}"
+        )
+    return reasons
+
+
 def stage1_primary_stall_note(stage1_info: dict, promotion: dict) -> str | None:
     """Explain a fail-closed Stage 1 stall when the primary-metric classifiers were skipped (so no BSS exists)."""
     reasons = [str(r) for r in (promotion.get("stage1_rejection_reasons") or [])]
@@ -4433,7 +4467,7 @@ def decide_promotion(
         )
         init_s2_reasons = stage2_initial_baseline_reasons(cand_s2_rmse, persist_s2_rmse, advect_s2_rmse)
         init_s2o_reasons = (
-            [f"online:{r}" for r in stage2_initial_baseline_reasons(cand_s2o_rmse, persist_s2_rmse, advect_s2_rmse)]
+            stage2_online_baseline_reasons(cand_s2o_rmse, persist_s2_rmse, advect_s2_rmse)
             if has_online_cand
             else []
         )
@@ -4452,9 +4486,16 @@ def decide_promotion(
             "stage2_rejection_reasons": init_s2_reasons,
             "stage2_online_rejection_reasons": init_s2o_reasons if has_online_cand else [],
             "reason": (
-                "initial_promotion_no_incumbent"
+                (
+                    "initial_promotion_no_incumbent"
+                    + (
+                        f" (stage2_online_held: {'; '.join(init_s2o_reasons)})"
+                        if has_online_cand and not init_s2o_ok
+                        else ""
+                    )
+                )
                 if init_ok
-                else "rejected_initial_no_incumbent: " + "; ".join([*init_s1_reasons, *init_s2_reasons])
+                else "rejected_initial_no_incumbent: " + "; ".join([*init_s1_reasons, *init_s2_reasons, *init_s2o_reasons])
             ),
             **base_metrics,
         }
@@ -4703,33 +4744,23 @@ def decide_promotion(
                     s2_reasons.append(f"stage2_{cand_s2_csi_key} {cand_s2_csi:.3f} < incumbent {float(inc_s2_csi_v):.3f} - 0.010")
 
     # ---- Independent Online Stage 2 Gate (Track B: radar + advection-residual)
+    # Track B is an advection-residual model, so it must be <= both advection and persistence
+    # RMSE (no added margin) on bootstrap and steady-state paths, and still beat any Track B incumbent.
     s2o_reasons: list[str] = []
     s2o_boot_ci: dict = {"available": False, "n_groups": len(eval_group_set)}
     s2o_boot_reason: str | None = None
     if has_online_cand and cand_s2_online_metrics is not None:
-        ref_bars_on = [
-            float(x)
-            for x in (persist_s2_rmse, advect_s2_rmse)
-            if x is not None and math.isfinite(float(x))
-        ]
-        s2o_limit = (
-            min(STAGE2_BOOTSTRAP_MAX_RMSE, max(ref_bars_on) * STAGE2_BOOTSTRAP_PERSIST_FACTOR + STAGE2_BOOTSTRAP_PERSIST_MARGIN)
-            if ref_bars_on
-            else STAGE2_BOOTSTRAP_MAX_RMSE
-        )
         if not has_inc_s2_online:
             s2o_boot_reason = "initial_stage2_online_bootstrap"
         else:
             s2o_boot_reason = _stage_bootstrap_reason("stage2_online")
 
+        s2o_reasons.extend(
+            stage2_online_baseline_reasons(cand_s2o_rmse, persist_s2_rmse, advect_s2_rmse)
+        )
+
         if s2o_boot_reason is not None:
-            if not ref_bars_on:
-                s2o_reasons.append("missing_stage2_online_baseline_require_force_promote")
-            elif float(cand_s2o_rmse) > float(s2o_limit):
-                s2o_reasons.append(
-                    f"stage2_online_refl_p30_rmse {cand_s2o_rmse:.3f} > bootstrap_limit {s2o_limit:.3f}"
-                )
-            elif inc_s2o_rmse is not None and math.isfinite(float(inc_s2o_rmse)) and float(cand_s2o_rmse) > float(inc_s2o_rmse) + 0.05:
+            if inc_s2o_rmse is not None and math.isfinite(float(inc_s2o_rmse)) and float(cand_s2o_rmse) > float(inc_s2o_rmse) + 0.05:
                 s2o_reasons.append(f"stage2_online_refl_p30_rmse {cand_s2o_rmse:.3f} > incumbent {inc_s2o_rmse:.3f} + 0.050")
         else:
             if inc_s2o_rmse is None:
@@ -4745,10 +4776,6 @@ def decide_promotion(
                         )
                 elif float(cand_s2o_rmse) > float(inc_s2o_rmse) + 0.02:
                     s2o_reasons.append(f"stage2_online_refl_p30_rmse {cand_s2o_rmse:.3f} > incumbent {inc_s2o_rmse:.3f}")
-                if ref_bars_on and float(cand_s2o_rmse) > float(s2o_limit):
-                    s2o_reasons.append(
-                        f"stage2_online_refl_p30_rmse {cand_s2o_rmse:.3f} > baseline_limit {s2o_limit:.3f}"
-                    )
                 if (
                     cand_s2o_wet_rmse is not None
                     and inc_s2o_wet_rmse is not None
