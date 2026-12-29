@@ -767,6 +767,269 @@ def test_collector() -> None:
             f"calls={crop_calls_by_day} seasons={disc_seasons} regimes={disc_regimes} sats={sats_by_year} merged={[e['name'] for e in merged_cat]}",
         )
 
+        # Wave 3 (R11 + §6): data contract doc, collector lockfile, hrit_ingest schema_version=2 lossless uint16 + DQF + lon_0 guard,
+        #                    persistent live/_mrms_watermark.json catch-up with 1-LIST/product caching, MQTT field staleness, & clock alignment
+        contract_doc = REPO / "docs" / "data-contract.md"
+        col_lock = REPO / "collector" / "requirements.lock.txt"
+        col_lock_lines = [
+            ln.strip()
+            for ln in (col_lock.read_text(encoding="utf-8").splitlines() if col_lock.is_file() else [])
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        check(
+            "Wave 3 docs/data-contract.md and pinned collector/requirements.lock.txt exist and use strict == pins",
+            contract_doc.is_file()
+            and "schema_version" in contract_doc.read_text(encoding="utf-8")
+            and len(col_lock_lines) >= 25
+            and all("==" in ln for ln in col_lock_lines),
+            f"contract={contract_doc.is_file()} lock_pkgs={len(col_lock_lines)}",
+        )
+
+        import hrit_ingest as hi_mod
+
+        # 1. Lossless uint16 packing preserves sub-0.05 K split-window BTD (erased by float16) and masks DQF >= 2 to NaN
+        raw_7b = np.full((7, 6, 8), 240.0, dtype=np.float32)
+        raw_7b[0] = 0.41234
+        raw_7b[4] = 228.032  # C13
+        raw_7b[6] = 227.994  # C15 -> true BTD = +0.038 K (float16 rounds both 228.032 and 227.994 to 228.0 -> 0.000 K!)
+        dqf_7b = np.zeros((7, 6, 8), dtype=np.uint8)
+        dqf_7b[:, 0, 0] = 1    # conditionally usable -> kept
+        dqf_7b[:, 1, 1] = 3    # invalid -> masked to NaN
+        dqf_7b[:, 2, 2] = 255  # missing DQF sentinel -> kept
+        pk_u16, pk_sc, pk_off, pk_fv, pk_dqf = hi_mod.pack_goes_float_bands(raw_7b, dqf=dqf_7b)
+        unpacked_7b = hi_mod.unpack_goes_npz(
+            {
+                "bands_packed": pk_u16,
+                "band_scales": pk_sc,
+                "band_offsets": pk_off,
+                "band_fill_values": pk_fv,
+                "dqf": pk_dqf,
+            }
+        )
+        fp16_btd = float(np.float16(228.032).astype(np.float32) - np.float16(227.994).astype(np.float32))
+        u16_btd = float(unpacked_7b[4, 3, 3] - unpacked_7b[6, 3, 3])
+        check(
+            "Wave 3 R11 lossless uint16 GOES packing preserves 0.038 K split-window BTD within <=0.006 K (vs 0.000 K in float16) and masks DQF>=2",
+            pk_u16.dtype == np.uint16
+            and pk_dqf.dtype == np.uint8
+            and abs(fp16_btd) < 1e-6
+            and abs(u16_btd - 0.038) <= 0.006
+            and bool(np.isfinite(unpacked_7b[:, 0, 0]).all())
+            and bool(np.isnan(unpacked_7b[:, 1, 1]).all())
+            and bool(np.isfinite(unpacked_7b[:, 2, 2]).all()),
+            f"u16_btd={u16_btd:.4f} fp16_btd={fp16_btd:.4f}",
+        )
+
+        # 2. Geostationary projection origin lon_0 guard rejects pre-operational checkout drift (-89.5 deg vs -75.2 deg)
+        checkout_rejected = False
+        try:
+            hi_mod.validate_goes_projection_origin(
+                {"longitude_of_projection_origin": -89.5},
+                expected_lon0=-75.2,
+                max_drift_deg=2.5,
+                allow_checkout=False,
+            )
+        except ValueError:
+            checkout_rejected = True
+        checkout_allowed = hi_mod.validate_goes_projection_origin(
+            {"longitude_of_projection_origin": -89.5},
+            expected_lon0=-75.2,
+            max_drift_deg=2.5,
+            allow_checkout=True,
+        )
+        check(
+            "Wave 3 R11 validate_goes_projection_origin rejects -89.5 deg checkout scan unless allow_checkout=True",
+            checkout_rejected and abs(checkout_allowed - (-89.5)) < 1e-6,
+        )
+
+        # 3. Metadata-timestamped SatDump HRIT / MCMIPF NetCDF ingest + HRIT-vs-CMI comparison
+        try:
+            import xarray as xr
+
+            w3_nc_dir = tdir / "w3_hrit"
+            w3_nc_dir.mkdir(parents=True, exist_ok=True)
+            proj_def = hi_mod.goes_align.DEFAULT_GOES_EAST_PROJ_ATTRS
+            x0, x1, y0, y1 = hi_mod.domain_abi_xy_bounds(
+                proj_def, (col.LAT_MIN, col.LAT_MAX, col.LON_MIN, col.LON_MAX)
+            )
+            nc_x = np.linspace(x0 - 4e-4, x1 + 4e-4, 32, dtype=np.float32)
+            nc_y = np.linspace(y1 + 4e-4, y0 - 4e-4, 24, dtype=np.float32)
+            data_vars = {
+                "goes_imager_projection": xr.DataArray(np.int32(0), attrs=dict(proj_def)),
+            }
+            for bi_k, (b_nm, d_nm) in enumerate(zip(hi_mod.HRIT_BANDS, hi_mod.DQF_BANDS)):
+                sc_b, off_b = (0.00031746, -0.05) if b_nm == "CMI_C02" else (0.038, 130.0)
+                phys_val = 0.32 if b_nm == "CMI_C02" else (255.0 - 4.0 * bi_k)
+                q_plane = np.full((24, 32), int(round((phys_val - off_b) / sc_b)), dtype=np.uint16)
+                dqf_plane = np.zeros((24, 32), dtype=np.uint8)
+                dqf_plane[0, 0] = 2
+                data_vars[b_nm] = xr.DataArray(
+                    q_plane,
+                    dims=("y", "x"),
+                    attrs={"scale_factor": np.float32(sc_b), "add_offset": np.float32(off_b), "_FillValue": np.uint16(65535)},
+                )
+                data_vars[d_nm] = xr.DataArray(dqf_plane, dims=("y", "x"))
+            ds_synth = xr.Dataset(
+                data_vars=data_vars,
+                coords={"y": ("y", nc_y), "x": ("x", nc_x)},
+                attrs={
+                    "time_coverage_start": "2026-06-15T18:01:22.4Z",
+                    "time_coverage_end": "2026-06-15T18:03:58.9Z",
+                    "platform_ID": "G19",
+                    "scene_id": "Full Disk",
+                },
+            )
+            raw_nc_path = w3_nc_dir / "satdump_unlabeled_capture.nc"
+            ds_synth.to_netcdf(raw_nc_path, engine="h5netcdf")
+            ing_out = hi_mod.ingest_local_goes_file(
+                raw_nc_path,
+                w3_nc_dir / "goes_out",
+                domain_bounds=(col.LAT_MIN, col.LAT_MAX, col.LON_MIN, col.LON_MAX),
+            )
+            with np.load(ing_out) as z_ing:
+                ing_sv = int(z_ing["schema_version"])
+                ing_start = str(z_ing["scan_start_utc"])
+                ing_plat = str(z_ing["platform_id"])
+                ing_unp = hi_mod.unpack_goes_npz(z_ing)
+            # Build simulated 8-bit HRIT companion .npz and verify compare_hrit_vs_cmi_pair
+            sim_8b = hi_mod.simulate_hrit_quantization(np.nan_to_num(ing_unp, nan=240.0), bit_depth=8)
+            p_sim, sc_sim, off_sim, fv_sim, dqf_sim = hi_mod.pack_goes_float_bands(sim_8b)
+            hrit_sim_npz = w3_nc_dir / "goes_out" / "20260615_1800_hrit8.npz"
+            with np.load(ing_out) as z_orig:
+                sim_payload = {k: z_orig[k] for k in z_orig.files}
+            sim_payload.update({"bands_packed": p_sim, "band_scales": sc_sim, "band_offsets": off_sim, "band_fill_values": fv_sim, "dqf": dqf_sim})
+            hi_mod.atomic_save_goes_npz(hrit_sim_npz, sim_payload)
+            cmp_rep = hi_mod.compare_hrit_vs_cmi_pair(hrit_sim_npz, ing_out)
+            check(
+                "Wave 3 R11 ingest_local_goes_file derives 20260615_1800.npz from metadata timestamps (Z-suffixed) and compare_hrit_vs_cmi_pair scores BTDs",
+                ing_out.name == "20260615_1800.npz"
+                and ing_sv == 2
+                and ing_start == "2026-06-15T18:01:22Z"
+                and ing_plat == "G19"
+                and bool(np.isnan(ing_unp[:, 0, 0]).all())
+                and (cmp_rep["btd"]["C13_minus_C15"]["rmse"] is not None)
+                and float(cmp_rep["btd"]["C13_minus_C15"]["rmse"]) < 1.5,
+                f"out={ing_out.name} sv={ing_sv} start={ing_start} btd_rmse={cmp_rep['btd']['C13_minus_C15']['rmse']}",
+            )
+        except ImportError as exc:
+            skip("Wave 3 R11 xarray/h5netcdf NetCDF ingest test", f"missing optional package: {exc.name}")
+
+        # 4. Persistent MRMS watermark >3h catch-up + at most 1 S3 LIST per product/day per cycle
+        old_data_wm = col.DATA
+        old_list_mrms = col.mrms_list_day
+        old_read_mrms = col.read_mrms_crop
+        try:
+            wm_root = tdir / "w3_mrms_wm"
+            col.DATA = wm_root
+            col._mrms_listing_cache.clear()
+            now_wm = dt.datetime(2026, 6, 20, 18, 5, tzinfo=dt.timezone.utc)
+            # Watermark was 6 hours ago (12:00Z on same UTC day -> tests >3h catch-up without daily gap scan)
+            col._save_mrms_watermark(
+                {
+                    "updated_utc": "2026-06-20T12:05:00Z",
+                    "last_complete_slot_utc": "2026-06-20T12:00:00Z",
+                    "last_daily_gap_scan_day": "2026-06-20",
+                }
+            )
+            s3_list_calls: list[tuple[str, str]] = []
+
+            def _mock_list_day(product: str, day_dt, refresh: bool = False):
+                day_str = day_dt.strftime("%Y%m%d") if hasattr(day_dt, "strftime") else str(day_dt)
+                ck = (product, day_str)
+                if refresh or ck not in col._mrms_listing_cache:
+                    s3_list_calls.append(ck)
+                    base_d = dt.datetime.strptime(day_str, "%Y%m%d").replace(tzinfo=dt.timezone.utc)
+                    col._mrms_listing_cache[ck] = [
+                        (base_d + dt.timedelta(minutes=10 * i), f"CONUS/{product}/{day_str}-{10 * i // 60:02d}{10 * i % 60:02d}00.grib2.gz")
+                        for i in range(144)
+                    ]
+                return col._mrms_listing_cache[ck]
+
+            def _mock_read_crop(s3_key: str):
+                la = np.linspace(col.LAT_MAX, col.LAT_MIN, 5, dtype=np.float32)
+                lo = np.linspace(col.LON_MIN, col.LON_MAX, 6, dtype=np.float32)
+                return np.full((5, 6), 12.0, dtype=np.float32), la, lo
+
+            col.mrms_list_day = _mock_list_day
+            col.read_mrms_crop = _mock_read_crop
+            col.live_mrms(now_wm)
+            wm_after = col._load_mrms_watermark()
+            cyc_mrms = dict(col._last_cycle_details.get("mrms") or {})
+        finally:
+            col.DATA = old_data_wm
+            col.mrms_list_day = old_list_mrms
+            col.read_mrms_crop = old_read_mrms
+            col._mrms_listing_cache.clear()
+        check(
+            "Wave 3 §6 live_mrms recovers 6h (37 slots) from persistent _mrms_watermark.json with <=1 S3 LIST per product/day",
+            cyc_mrms.get("window_slots") == 37
+            and cyc_mrms.get("saved") == 37
+            and len(s3_list_calls) == len(col.MRMS_PRODUCTS)
+            and wm_after.get("last_complete_slot_utc") == "2026-06-20T18:00:00Z",
+            f"cyc={cyc_mrms} list_calls={len(s3_list_calls)} wm={wm_after}",
+        )
+
+        # 5. MQTT per-sensor staleness expiry + CallbackAPIVersion.VERSION2 preference + deterministic clock-aligned sleep
+        old_data_mq = col.DATA
+        try:
+            mq_root = tdir / "w3_mqtt"
+            col.DATA = mq_root
+            with col._station_lock:
+                col._station["event"] = "2026-06-20T18:10:00Z"
+                col._station["fields"] = {
+                    "eventDate": "2026-06-20T18:10:00Z",
+                    "windSpeed": 19.5,           # stale (>1800s old)
+                    "temperatureOutdoor": 73.2,  # fresh
+                }
+                col._station["field_ts"] = {
+                    "eventDate": 3000.0,
+                    "windSpeed": 100.0,
+                    "temperatureOutdoor": 2995.0,
+                }
+                col._station["written"] = set()
+            col._station_flush("2026-06-20T18:10:00Z", now_mono=3000.0)
+            st_jsonl = mq_root / "live" / "2026" / "06" / "20" / "local_station.jsonl"
+            st_rec = json.loads(st_jsonl.read_text(encoding="utf-8").splitlines()[-1])
+        finally:
+            col.DATA = old_data_mq
+
+        class _FakeMqttV2:
+            class CallbackAPIVersion:
+                VERSION1 = "v1"
+                VERSION2 = "v2"
+
+            def __init__(self):
+                self.used = None
+
+            def Client(self, api_ver=None, client_id=""):
+                self.used = (api_ver, client_id)
+                return self.used
+
+        fake_mq = _FakeMqttV2()
+        _cli_obj, api_v_num = col._create_mqtt_client(fake_mq, "test-cid")
+        sleep_aligned = col.next_clock_aligned_sleep_sec(
+            dt.datetime(2026, 6, 20, 12, 3, 0, tzinfo=dt.timezone.utc),
+            interval_sec=600,
+            offset_sec=90,
+            min_sleep_sec=5.0,
+        )
+        sleep_near_mark = col.next_clock_aligned_sleep_sec(
+            dt.datetime(2026, 6, 20, 12, 11, 28, tzinfo=dt.timezone.utc),
+            interval_sec=600,
+            offset_sec=90,
+            min_sleep_sec=5.0,
+        )
+        check(
+            "Wave 3 §6 MQTT station expires stale offline sensor fields, prefers paho VERSION2, and aligns live sleep to 10-min UTC marks",
+            "windSpeed" not in st_rec
+            and abs(float(st_rec.get("temperatureOutdoor", 0.0)) - 73.2) < 1e-6
+            and api_v_num == 2
+            and fake_mq.used == ("v2", "test-cid")
+            and abs(sleep_aligned - 510.0) < 1e-3
+            and abs(sleep_near_mark - 602.0) < 1e-3,
+            f"rec={st_rec} api={api_v_num} sleep={(sleep_aligned, sleep_near_mark)}",
+        )
+
 
 def test_acars_wx_logger() -> None:
     """ACARS/VDL2 weather logger: format parsers, schema, daily UTC files, idempotency."""
@@ -3613,7 +3876,11 @@ def test_trainer() -> None:
             tw.FRAME_CACHE = old_fc_23
 
         # 24. Wave 2c (#7 R8 GOES geostationary alignment LUT -> #6 R9 core-preserving MRMS pooling -> #5 Two-Track Stage 2 U-Net)
-        check("Wave 2c R8 GOES cache prefix bumped to v3_", tw.GOES_CACHE_PREFIX.startswith("v3_"), tw.GOES_CACHE_PREFIX)
+        check(
+            "Wave 2c/3 GOES cache prefix bumped to >= v3_",
+            tw.GOES_CACHE_PREFIX.startswith(("v3_", "v4_")),
+            tw.GOES_CACHE_PREFIX,
+        )
         check("Wave 2c R9 radar cache prefix bumped to v7_", tw.RADAR_CACHE_PREFIX.startswith("v7_"), tw.RADAR_CACHE_PREFIX)
 
         # 24a. Geostationary ABI fixed-grid alignment vs naive rectangular resize on an off-nadir convective cloud top
@@ -4101,6 +4368,206 @@ def test_trainer() -> None:
         except ImportError as exc:
             skip("Wave 2c #5 Two-Track Stage 2 unit tests", f"missing optional ML package: {exc.name}")
 
+        # 25. Wave 3 (R12 modular split + R11 schema_version=2 GOES/DQF, radar domain guard, NEXRAD causal/QC/hash, by_radar_source, & JSONL rotation)
+        import wm_data as wmd
+        import wm_features as wmf
+        import wm_stage1 as wms1
+        import wm_stage2 as wms2
+        import wm_promote as wmp
+
+        tw_lines_n = len((TRAINER_SRC / "train_weather.py").read_text(encoding="utf-8").splitlines())
+        old_fc_25 = tw.FRAME_CACHE
+        try:
+            w3_dir = tdir / "wave3_tests"
+            tw.FRAME_CACHE = w3_dir / "fcache"
+            redir_key, _ = wmd.goes_cache_key_for(w3_dir / "dummy.npz", src_size=123)
+            check(
+                "Wave 3 R12 modular split (wm_data/wm_features/wm_stage1/wm_stage2/wm_promote) preserves train_weather re-exports, 180-col schema hash, and tw.FRAME_CACHE monkeypatch",
+                tw_lines_n < 1000
+                and tw.STAGE1_FEATURE_COLUMNS is wmf.STAGE1_FEATURE_COLUMNS
+                and tw.build_unet is wms2.build_unet
+                and tw.decide_promotion is wmp.decide_promotion
+                and tw.evaluate_stage1_split is wms1.evaluate_stage1_split
+                and tw.stage1_schema_hash(tw.STAGE1_FEATURE_COLUMNS) == "5505ca26d7605e09"
+                and str(redir_key).startswith(str(w3_dir / "fcache")),
+                f"tw_lines={tw_lines_n} redir={redir_key}",
+            )
+
+            # 25b. Trainer schema_version=2 GOES unpacking + DQF>=2 masking + goes_slot HRIT YYYYMMDD_HHMM.npz support
+            w3_dir.mkdir(parents=True, exist_ok=True)
+            g_v2_path = w3_dir / "20260615_1810.npz"
+            pk_25 = np.full((7, 16, 24), 28000, dtype=np.uint16)  # 28000 * 0.005 + 100.0 = 240.0 K
+            pk_25[0] = np.uint16(18000)                           # 18000 * 2.136e-5 - 0.05 = ~0.334
+            sc_25 = np.array([1.40 / 65534.0, 0.005, 0.005, 0.005, 0.005, 0.005, 0.005], dtype=np.float32)
+            off_25 = np.array([-0.05, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0], dtype=np.float32)
+            fv_25 = np.full(7, 65535, dtype=np.uint16)
+            dqf_25 = np.zeros((7, 16, 24), dtype=np.uint8)
+            dqf_25[:, :8, :12] = 3  # upper-left quadrant invalid DQF -> must become NaN after cached_goes!
+            np.savez_compressed(
+                g_v2_path,
+                schema_version=np.int32(2),
+                bands_packed=pk_25,
+                band_scales=sc_25,
+                band_offsets=off_25,
+                band_fill_values=fv_25,
+                dqf=dqf_25,
+            )
+            cg_v2 = tw.cached_goes(g_v2_path)
+            check(
+                "Wave 3 R11 trainer GOES v4_ cache unpacks schema_version=2 uint16 bands, masks DQF>=2 quadrant to NaN, and parses YYYYMMDD_HHMM.npz HRIT slot names",
+                tw.GOES_CACHE_PREFIX.startswith("v4_")
+                and tw.goes_slot(g_v2_path.name) == dt.datetime(2026, 6, 15, 18, 10)
+                and cg_v2.shape == (7, tw.OUT_H, tw.OUT_W)
+                and bool(np.isnan(cg_v2[4, 10, 10]))
+                and abs(float(cg_v2[4, -10, -10]) - 240.0) < 0.25,
+                f"prefix={tw.GOES_CACHE_PREFIX} ul={cg_v2[4, 10, 10]} lr={cg_v2[4, -10, -10]}",
+            )
+
+            # 25c. verify_radar_grid_axes & cached_radar domain mismatch rejection + south-to-north axis flip
+            bad_mrms_p = w3_dir / "bad_domain_mrms.npz"
+            np.savez_compressed(
+                bad_mrms_p,
+                lat=np.linspace(cfg.LAT_MAX + 9.0, cfg.LAT_MIN + 9.0, cfg.NLAT, dtype=np.float32),
+                lon=np.linspace(cfg.LON_MIN, cfg.LON_MAX, cfg.NLON, dtype=np.float32),
+                reflectivity=np.zeros((cfg.NLAT, cfg.NLON), dtype=np.float16),
+            )
+            domain_rejected = False
+            try:
+                tw.cached_radar(bad_mrms_p, "mrms")
+            except ValueError:
+                domain_rejected = True
+
+            li_s, lj_s = tw.site_box_indices()
+            refl_ns = np.zeros((cfg.NLAT, cfg.NLON), dtype=np.float32)
+            refl_ns[int(li_s[0]), int(lj_s[0])] = 48.0  # placed strictly inside site box (potentially off-center vertically)
+            refl_ns[0, 0] = 31.0                        # north-west corner marker
+            lat_ns = (cfg.LAT0 - cfg.STEP * np.arange(cfg.NLAT)).astype(np.float32)
+            lon_we = (cfg.LON0 + cfg.STEP * np.arange(cfg.NLON)).astype(np.float32)
+            p_ns = w3_dir / "mrms_ns.npz"
+            p_sn = w3_dir / "mrms_sn.npz"
+            np.savez_compressed(p_ns, lat=lat_ns, lon=lon_we, reflectivity=refl_ns.astype(np.float16))
+            np.savez_compressed(p_sn, lat=lat_ns[::-1], lon=lon_we, reflectivity=refl_ns[::-1, :].astype(np.float16))
+            cr_ns = tw.cached_radar(p_ns, "mrms")
+            cr_sn = tw.cached_radar(p_sn, "mrms")
+            check(
+                "Wave 3 R11 cached_radar rejects mismatched-domain radar .npz and normalizes south-to-north ascending lat identically to north-to-south",
+                domain_rejected
+                and abs(float(cr_ns["site_refl_max"]) - 48.0) < 0.1
+                and abs(float(cr_sn["site_refl_max"]) - 48.0) < 0.1
+                and bool(np.allclose(cr_ns["refl"], cr_sn["refl"], equal_nan=True)),
+                f"rejected={domain_rejected} ns={cr_ns['site_refl_max']} sn={cr_sn['site_refl_max']}",
+            )
+        finally:
+            tw.FRAME_CACHE = old_fc_25
+
+        # 25d. grid_nexrad causal scan selection, dual-pol RHOHV + isolated-speckle QC, and grid_config_hash stale invalidation
+        t_pre = dt.datetime(2019, 5, 10, 11, 57, 30)   # 2.5 min BEFORE 12:00 (strictly causal for 12:00)
+        t_post = dt.datetime(2019, 5, 10, 12, 0, 45)   # 45 s AFTER 12:00 (closer in abs distance, but future relative to 12:00!)
+        scans_25 = [(t_pre, Path("KXXX20190510_115730_V06")), (t_post, Path("KXXX20190510_120045_V06"))]
+        sel_causal = grid.select_scans_by_slot(scans_25, causal=True)
+        sel_nearest = grid.select_scans_by_slot(scans_25, causal=False)
+        slot_1200 = dt.datetime(2019, 5, 10, 12, 0)
+        slot_1210 = dt.datetime(2019, 5, 10, 12, 10)
+
+        ref_gates = np.array([24.0, 52.0, 29.0], dtype=np.float32)
+        rho_gates = np.array([0.45, 0.58, 0.96], dtype=np.float32)  # 24 dBZ @ 0.45 -> clutter; 52 dBZ @ 0.58 -> hail bypass; 29 dBZ @ 0.96 -> rain
+        keep_g, n_rho_sup = grid.filter_dualpol_gates(ref_gates, rho_gates)
+        sp_grid = np.zeros((10, 10), dtype=np.float32)
+        sp_grid[2, 2] = 28.0        # isolated 1-gate speckle -> cleared to 0.0
+        sp_grid[6:8, 6:8] = 32.0    # contiguous 2x2 storm cell -> preserved!
+        desp_grid, n_sp_clr = grid.despeckle_isolated_gates(sp_grid)
+
+        nx_hash = grid.grid_config_hash(causal=True)
+        nx_cache_f = tdir / "wave3_tests" / "nexrad_slot.npz"
+        np.savez_compressed(nx_cache_f, reflectivity=np.zeros((4, 4), dtype=np.float16))
+        fresh_unhashed = grid.nexrad_cache_is_fresh(nx_cache_f, nx_hash)
+        np.savez_compressed(nx_cache_f, reflectivity=np.zeros((4, 4), dtype=np.float16), grid_config_hash=np.array(nx_hash))
+        fresh_matched = grid.nexrad_cache_is_fresh(nx_cache_f, nx_hash)
+        fresh_changed = grid.nexrad_cache_is_fresh(nx_cache_f, grid.grid_config_hash(causal=False))
+        check(
+            "Wave 3 R11 grid_nexrad enforces causal scan selection (zero lookahead), filters low-RHOHV clutter + isolated speckle while preserving hail cores, and invalidates stale grid_config_hash",
+            sel_causal[slot_1200][1] == t_pre
+            and sel_causal[slot_1210][1] == t_post
+            and sel_nearest[slot_1200][1] == t_post
+            and keep_g.tolist() == [False, True, True]
+            and n_rho_sup == 1
+            and n_sp_clr == 1
+            and float(desp_grid[2, 2]) == 0.0
+            and abs(float(desp_grid[6, 6]) - 32.0) < 1e-5
+            and (not fresh_unhashed)
+            and fresh_matched
+            and (not fresh_changed),
+            f"causal_1200={sel_causal.get(slot_1200)} keep_g={keep_g.tolist()} sp={n_sp_clr}",
+        )
+
+        # 25e. evaluate_by_radar_source (mrms vs nexrad_gridded) + infer_live JSONL archive rotation
+        try:
+            import lightgbm as lgb
+            import pandas as pd
+
+            rsrc_dir = tdir / "wave3_tests" / "s1_rsrc"
+            rsrc_dir.mkdir(parents=True, exist_ok=True)
+            fcols_25 = list(tw.STAGE1_FEATURE_COLUMNS)
+            dfcols_25 = list(tw.STAGE1_DIRECT_FEATURE_COLUMNS)
+            X_25 = pd.DataFrame(np.zeros((8, len(fcols_25)), dtype=float), columns=fcols_25)
+            reg_25 = lgb.LGBMRegressor(n_estimators=2, num_leaves=2, min_child_samples=2, random_state=5, verbose=-1)
+            reg_25.fit(X_25, np.array([1.0, 2.0, 1.5, 2.5, 1.0, 2.0, 1.5, 2.5]))
+            tw.atomic_lgb_save(reg_25.booster_, rsrc_dir / "y_refl_30.txt")
+            tw.atomic_write_json(rsrc_dir / "feature_columns.json", fcols_25)
+            tw.atomic_write_json(rsrc_dir / "direct_feature_columns.json", dfcols_25)
+            tw.atomic_write_json(
+                rsrc_dir / "schema_meta.json",
+                {"schema_version": 3, "schema_hash": tw.stage1_schema_hash(fcols_25), "target_mode": "advection_residual"},
+            )
+            b_25 = tw.load_stage1_bundle(rsrc_dir)
+            df_25 = X_25.copy()
+            df_25["radar_site_max_t0"] = 18.0
+            df_25["radar_advect_site_refl_30"] = 19.0
+            df_25["y_refl_30"] = np.array([21.0, 22.0, 20.0, 23.0, 25.0, 24.0, 26.0, 27.0])
+            df_25["group"] = ["ev_mrms", "ev_mrms", "ev_mrms", "ev_mrms", "ev_nex", "ev_nex", "ev_nex", "ev_nex"]
+            df_25["_radar_src"] = ["mrms"] * 4 + ["nexrad_gridded"] * 4
+            by_src_25 = tw.evaluate_by_radar_source(b_25, df_25)
+            check(
+                "Wave 3 R11 evaluate_by_radar_source breaks out Stage 1 evaluation cleanly across mrms and nexrad_gridded",
+                set(by_src_25.keys()) == {"mrms", "nexrad_gridded"}
+                and by_src_25["mrms"]["n_rows"] == 4
+                and by_src_25["nexrad_gridded"]["n_rows"] == 4
+                and by_src_25["nexrad_gridded"]["groups"] == ["ev_nex"]
+                and (by_src_25["mrms"]["targets"]["y_refl_30"]["n"] == 4),
+                str(list(by_src_25.keys())),
+            )
+        except ImportError as exc:
+            skip("Wave 3 R11 evaluate_by_radar_source test", f"missing optional ML package: {exc.name}")
+
+        rot_dir = tdir / "wave3_tests" / "rot_logs"
+        rot_dir.mkdir(parents=True, exist_ok=True)
+        rot_file = rot_dir / "inference_scores.jsonl"
+        now_rot = dt.datetime(2026, 6, 25, 12, 0, tzinfo=dt.timezone.utc)
+        rot_lines = []
+        for i in range(60):
+            ts_old = dt.datetime(2026, 5, 5, 0, 0, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=10 * i)
+            rot_lines.append(json.dumps({"target_utc": ts_old.isoformat(), "seq": i, "pad": "x" * 320}))
+        for j in range(160):
+            ts_new = now_rot - dt.timedelta(minutes=10 * (160 - j))
+            rot_lines.append(json.dumps({"target_utc": ts_new.isoformat(), "seq": 60 + j, "pad": "y" * 320}))
+        rot_file.write_text("\n".join(rot_lines) + "\n", encoding="utf-8")
+        rot_res1 = inf.rotate_jsonl_if_needed(rot_file, now=now_rot, max_bytes=65536, keep_days=30, min_keep_records=144)
+        rot_res2 = inf.rotate_jsonl_if_needed(rot_file, now=now_rot, max_bytes=65536, keep_days=30, min_keep_records=144)
+        arch_may = rot_dir / "archive" / "inference_scores_202605.jsonl"
+        arch_lines = [ln for ln in (arch_may.read_text(encoding="utf-8").splitlines() if arch_may.is_file() else []) if ln.strip()]
+        kept_lines = [ln for ln in rot_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        check(
+            "Wave 3 §6 infer_live.rotate_jsonl_if_needed archives >30d JSONL records to logs/archive/<stem>_YYYYMM.jsonl while retaining active records",
+            rot_res1.get("rotated") is True
+            and rot_res1.get("archived_records") == 60
+            and rot_res1.get("kept_records") == 160
+            and len(arch_lines) == 60
+            and len(kept_lines) == 160
+            and rot_res2.get("rotated") is False,
+            f"r1={rot_res1} r2={rot_res2}",
+        )
+
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
@@ -4110,10 +4577,30 @@ def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: i
     gfile = goes_dir / f"OR_ABI-L2-MCMIPC-M6_G19_s{slot.year:04d}{doy:03d}{slot.hour:02d}{slot.minute:02d}150.npz"
     if not gfile.exists():
         # colder cloud tops when peak_dbz is higher so features have realistic signal
-        ir_temp = 285.0 - 1.2 * peak_dbz
-        bands = np.full((7, 24, 36), ir_temp, dtype=np.float16)
-        bands[0] = np.float16(0.25)
-        np.savez_compressed(gfile, bands=bands)
+        ir_temp = float(285.0 - 1.2 * peak_dbz)
+        if slot.minute % 20 == 0:
+            # Wave 3 schema_version=2 lossless uint16 + uint8 dqf (mixed alongside v1 float16 slots!)
+            scales = np.array([1.40 / 65534.0, 0.005, 0.005, 0.005, 0.005, 0.005, 0.005], dtype=np.float32)
+            offsets = np.array([-0.05, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0], dtype=np.float32)
+            fills = np.full(7, 65535, dtype=np.uint16)
+            q_ir = int(round((ir_temp - 100.0) / 0.005))
+            q_vis = int(round((0.25 - (-0.05)) / float(scales[0])))
+            packed = np.full((7, 24, 36), q_ir, dtype=np.uint16)
+            packed[0] = np.uint16(q_vis)
+            dqf = np.zeros((7, 24, 36), dtype=np.uint8)
+            np.savez_compressed(
+                gfile,
+                schema_version=np.int32(2),
+                bands_packed=packed,
+                band_scales=scales,
+                band_offsets=offsets,
+                band_fill_values=fills,
+                dqf=dqf,
+            )
+        else:
+            bands = np.full((7, 24, 36), ir_temp, dtype=np.float16)
+            bands[0] = np.float16(0.25)
+            np.savez_compressed(gfile, bands=bands)
     mfile = mrms_dir / f"{slot:%Y%m%d_%H%M}.npz"
     if write_mrms and not mfile.exists():
         refl = np.zeros((nlat, nlon), dtype=np.float16)
@@ -4278,10 +4765,11 @@ def test_end_to_end_pipeline() -> None:
         check("e2e schema_meta stores JSON prob_calibrators", "prob_calibrators" in smeta, str(smeta.keys()))
         s2_online_rel = ptr.get("stage2_online_best")
         check(
-            "e2e Wave 2b/2c summary emits primary_scorecard, 4 Stage 1 multiscale_targets, by_regime, and Two-Track Stage 2 (offline + online)",
+            "e2e Wave 2b/2c/3 summary emits primary_scorecard, 4 Stage 1 multiscale_targets, by_regime, by_radar_source, and Two-Track Stage 2 (offline + online)",
             isinstance(summ.get("primary_scorecard"), dict)
             and len(((summ.get("stage1_lgbm") or {}).get("multiscale_targets") or {})) == 4
             and isinstance(((summ.get("stage1_lgbm") or {}).get("by_regime") or {}), dict)
+            and "mrms" in ((((summ.get("stage1_lgbm") or {}).get("by_radar_source") or {}).get("val") or {}))
             and (summ.get("stage2_unet") or {}).get("experimental") is False
             and (((summ.get("stage2_unet") or {}).get("online_track") or {}).get("trained") is True)
             and bool(s2_online_rel)
@@ -4289,6 +4777,7 @@ def test_end_to_end_pipeline() -> None:
             and (s1_promoted / "y_refl_25km_30.txt").is_file(),
             str({
                 "scorecard": list((summ.get("primary_scorecard") or {}).keys()),
+                "by_radar_source": list((((summ.get("stage1_lgbm") or {}).get("by_radar_source") or {}).get("val") or {}).keys()),
                 "s2_online_rel": s2_online_rel,
                 "s2_exp": (summ.get("stage2_unet") or {}).get("experimental"),
             }),
@@ -4318,9 +4807,9 @@ def test_end_to_end_pipeline() -> None:
         check("e2e infer_live exits 0", p_infer.returncode == 0, (p_infer.stdout + p_infer.stderr)[-1200:])
         rollup = json.loads((work_dir / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
         check(
-            "e2e rollup status ok",
-            rollup.get("status") == "ok",
-            f"{rollup.get('status')} reasons={rollup.get('status_reasons')}",
+            "e2e rollup status ok and records Wave 3 log_rotation metadata",
+            rollup.get("status") == "ok" and isinstance(rollup.get("log_rotation"), dict),
+            f"{rollup.get('status')} reasons={rollup.get('status_reasons')} rot={rollup.get('log_rotation')}",
         )
         check("e2e rollup uses current.json", (rollup.get("model") or {}).get("checkpoint_source") == "current.json", str(rollup.get("model")))
         lf = rollup.get("latest_forecast") or {}

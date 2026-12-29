@@ -180,8 +180,15 @@ def fs():
 
 
 import goes_align
+import hrit_ingest
 
 ABI_CROP_MARGIN_RAD = 1.5e-4  # ~2 ABI 2 km pixels of bilinear safety margin around domain perimeter
+LIVE_ALIGN_OFFSET_SEC = int(os.environ.get("LIVE_ALIGN_OFFSET_SEC", "90"))
+MRMS_MAX_CATCHUP_HOURS = max(3, int(os.environ.get("MRMS_MAX_CATCHUP_HOURS", "24")))
+_GOES_EXPECTED_LON0_RAW = os.environ.get("GOES_EXPECTED_LON0", "-75.2").strip()
+GOES_EXPECTED_LON0 = float(_GOES_EXPECTED_LON0_RAW) if _GOES_EXPECTED_LON0_RAW else None
+GOES_LON0_MAX_DRIFT_DEG = max(0.5, float(os.environ.get("GOES_LON0_MAX_DRIFT_DEG", "2.5")))
+GOES_ALLOW_CHECKOUT_LON0 = os.environ.get("GOES_ALLOW_CHECKOUT_LON0", "0").strip().lower() in ("1", "true", "yes")
 
 
 def latlon_to_abi_xy(lat_deg, lon_deg, proj):
@@ -192,6 +199,15 @@ def latlon_to_abi_xy(lat_deg, lon_deg, proj):
 def scan_start(key):
     """Parse the sYYYYJJJHHMMSSs start stamp from an ABI filename -> datetime UTC."""
     m = re.search(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})", key)
+    if not m:
+        return None
+    y, j, hh, mm, ss = map(int, m.groups())
+    return datetime(y, 1, 1, tzinfo=timezone.utc) + timedelta(days=j - 1, hours=hh, minutes=mm, seconds=ss)
+
+
+def scan_end(key):
+    """Parse the eYYYYJJJHHMMSSs end stamp from an ABI filename -> datetime UTC."""
+    m = re.search(r"_e(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})", key)
     if not m:
         return None
     y, j, hh, mm, ss = map(int, m.groups())
@@ -235,68 +251,41 @@ def select_goes_satellite(slot_utc: datetime, *, probe_s3: bool = False, list_ho
 
 def _domain_abi_xy_bounds(proj) -> tuple[float, float, float, float]:
     """Compute ABI `(x_min, x_max, y_min, y_max)` covering the full curved lat/lon domain perimeter."""
-    lats_edge = np.linspace(LAT_MIN, LAT_MAX, 17, dtype=np.float64)
-    lons_edge = np.linspace(LON_MIN, LON_MAX, 17, dtype=np.float64)
-    perim_lats = np.concatenate([
-        lats_edge,
-        lats_edge,
-        np.full_like(lons_edge, LAT_MIN),
-        np.full_like(lons_edge, LAT_MAX),
-    ])
-    perim_lons = np.concatenate([
-        np.full_like(lats_edge, LON_MIN),
-        np.full_like(lats_edge, LON_MAX),
-        lons_edge,
-        lons_edge,
-    ])
-    xs, ys = goes_align.latlon_to_abi_xy_arrays(perim_lats, perim_lons, proj)
-    xs_fin = xs[np.isfinite(xs)]
-    ys_fin = ys[np.isfinite(ys)]
-    if xs_fin.size == 0 or ys_fin.size == 0:
-        raise ValueError("Domain falls outside geostationary ABI Earth disk")
-    return (
-        float(xs_fin.min() - ABI_CROP_MARGIN_RAD),
-        float(xs_fin.max() + ABI_CROP_MARGIN_RAD),
-        float(ys_fin.min() - ABI_CROP_MARGIN_RAD),
-        float(ys_fin.max() + ABI_CROP_MARGIN_RAD),
+    return hrit_ingest.domain_abi_xy_bounds(
+        proj,
+        (LAT_MIN, LAT_MAX, LON_MIN, LON_MAX),
+        margin_rad=ABI_CROP_MARGIN_RAD,
     )
 
 
 def crop_and_save(s3_key, out_file):
     import xarray as xr
 
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
     with fs().open(s3_key, "rb") as f:
         raw = f.read()
-    try:
-        with xr.open_dataset(io.BytesIO(raw), engine="h5netcdf") as ds:
-            proj = ds["goes_imager_projection"]
-            proj_meta = goes_align.extract_proj_attrs(proj)
-            x_min, x_max, y_min, y_max = _domain_abi_xy_bounds(proj_meta)
-            # ABI y runs north->south (descending), x runs west->east (ascending)
-            sub = ds[HRIT_BANDS].sel(x=slice(x_min, x_max), y=slice(y_max, y_min))
-            stack = np.stack([sub[b].values.astype(np.float16) for b in HRIT_BANDS], axis=0)
-            with open(tmp, "wb") as fh:
-                np.savez_compressed(
-                    fh,
-                    bands=stack,  # (7, H, W)
-                    band_names=np.array(HRIT_BANDS),
-                    time_utc=str(ds["t"].values),
-                    x=sub["x"].values,
-                    y=sub["y"].values,
-                    proj_attrs=np.array(json.dumps(proj_meta, sort_keys=True)),
-                    satellite=np.array(s3_key.split("/")[0]),
-                    source=np.array(s3_key),
-                )
-        os.replace(tmp, out_file)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return stack.shape
+    sat_bucket = s3_key.split("/")[0] if "/" in str(s3_key) else "noaa-goes19"
+    plat_guess = "G16" if "16" in sat_bucket else "G19"
+    with xr.open_dataset(io.BytesIO(raw), engine="h5netcdf", mask_and_scale=False) as ds:
+        payload = hrit_ingest.extract_crop_payload_from_dataset(
+            ds,
+            domain_bounds=(LAT_MIN, LAT_MAX, LON_MIN, LON_MAX),
+            source=str(s3_key),
+            satellite_default=sat_bucket,
+            platform_default=plat_guess,
+            scene_default="CONUS",
+            expected_lon0=GOES_EXPECTED_LON0,
+            max_drift_deg=GOES_LON0_MAX_DRIFT_DEG,
+            allow_checkout=GOES_ALLOW_CHECKOUT_LON0,
+        )
+    if not str(payload["scan_start_utc"]):
+        st_dt = scan_start(str(s3_key))
+        if st_dt is not None:
+            payload["scan_start_utc"] = np.array(hrit_ingest.format_utc_z(st_dt))
+    if not str(payload["scan_end_utc"]):
+        en_dt = scan_end(str(s3_key)) or scan_start(str(s3_key))
+        if en_dt is not None:
+            payload["scan_end_utc"] = np.array(hrit_ingest.format_utc_z(en_dt))
+    return hrit_ingest.atomic_save_goes_npz(Path(out_file), payload)
 
 
 # ---------------------------------------------------------------- ASOS
@@ -457,7 +446,9 @@ _last_cycle_details: dict[str, dict] = {}
 def live_goes(now):
     keys = []
     for back in (2, 1, 0):
-        _, ks = list_hour(19, now - timedelta(hours=back), refresh=True)
+        t_hr = now - timedelta(hours=back)
+        sat_hr = select_goes_satellite(t_hr)
+        _, ks = list_hour(sat_hr, t_hr, refresh=True)
         if ks:
             keys += ks
     keys = [k for k in keys if is_ten_minute(k)]
@@ -578,9 +569,10 @@ MQTT_STATION_ID = os.environ.get("MQTT_STATION_ID", "").strip()  # station ID us
 MQTT_TOPIC = os.environ.get("MQTT_TOPIC", "").strip() or (
     f"homeassistant/sensor/{MQTT_STATION_ID}/+/state" if MQTT_STATION_ID else "")
 MQTT_FLUSH_DELAY = float(os.environ.get("MQTT_FLUSH_DELAY", "8"))
+MQTT_FIELD_MAX_AGE_SEC = max(60.0, float(os.environ.get("MQTT_FIELD_MAX_AGE_SEC", "1800")))
 
 _station_lock = __import__("threading").Lock()
-_station = {"event": None, "fields": {}, "timer": None, "written": set()}
+_station = {"event": None, "fields": {}, "field_ts": {}, "timer": None, "written": set()}
 
 
 def _coerce(v):
@@ -591,10 +583,27 @@ def _coerce(v):
         return v
 
 
-def _station_flush(event):
+def _prune_stale_station_fields_unlocked(now_mono: float, max_age_sec: float | None = None) -> list[str]:
+    """Evict MQTT sensor fields whose last update is older than `max_age_sec` (caller holds `_station_lock`)."""
+    limit = MQTT_FIELD_MAX_AGE_SEC if max_age_sec is None else float(max_age_sec)
+    field_ts = _station.setdefault("field_ts", {})
+    stale = [
+        k
+        for k in list(_station["fields"])
+        if k != "eventDate" and (now_mono - float(field_ts.get(k, now_mono))) > limit
+    ]
+    for k in stale:
+        _station["fields"].pop(k, None)
+        field_ts.pop(k, None)
+    return stale
+
+
+def _station_flush(event, *, now_mono: float | None = None):
+    ref_mono = time.monotonic() if now_mono is None else float(now_mono)
     with _station_lock:
         if event in _station["written"] or _station["event"] != event:
             return
+        _prune_stale_station_fields_unlocked(ref_mono)
         fields = dict(_station["fields"])
         _station["written"].add(event)
         if len(_station["written"]) > 500:
@@ -617,13 +626,14 @@ def _station_flush(event):
         log(f"  station write ERROR: {type(e).__name__}: {e}")
 
 
-def _station_on_message(client, userdata, msg):
+def _station_on_message(client, userdata, msg, *, recv_mono: float | None = None):
     import threading
     parts = msg.topic.split("/")
     if len(parts) < 5 or parts[-1] != "state":
         return
     sensor = parts[-2]
     value = msg.payload.decode("utf-8", "replace").strip()
+    ts_mono = time.monotonic() if recv_mono is None else float(recv_mono)
     flush_now = None
     with _station_lock:
         if sensor == "eventDate":
@@ -638,30 +648,38 @@ def _station_on_message(client, userdata, msg):
                 t.daemon = True
                 _station["timer"] = t
                 t.start()
-        # always keep the latest value per sensor (some arrive before eventDate in a batch)
+        # keep latest value + arrival timestamp per sensor so offline sensors expire cleanly
         _station["fields"][sensor] = _coerce(value)
+        _station.setdefault("field_ts", {})[sensor] = ts_mono
     if flush_now:
-        _station_flush(flush_now)
+        _station_flush(flush_now, now_mono=ts_mono)
+
+
+def _create_mqtt_client(mqtt_mod, client_id: str):
+    """Instantiate paho-mqtt Client preferring CallbackAPIVersion.VERSION2 (falling back cleanly if older)."""
+    cb_enum = getattr(mqtt_mod, "CallbackAPIVersion", None)
+    if cb_enum is not None and hasattr(cb_enum, "VERSION2"):
+        return mqtt_mod.Client(cb_enum.VERSION2, client_id=client_id), 2
+    if cb_enum is not None and hasattr(cb_enum, "VERSION1"):
+        return mqtt_mod.Client(cb_enum.VERSION1, client_id=client_id), 1
+    return mqtt_mod.Client(client_id=client_id), 1
 
 
 def _station_thread():
     import paho.mqtt.client as mqtt
     while True:
         try:
-            try:
-                client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id="weather-ml-collector")
-            except (AttributeError, TypeError):
-                client = mqtt.Client(client_id="weather-ml-collector")
+            client, _api_ver = _create_mqtt_client(mqtt, "weather-ml-collector")
             if MQTT_USERNAME:
                 client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
 
-            def on_connect(c, u, flags, rc, *a):
-                ok = (rc == 0) if isinstance(rc, int) else (not rc.is_failure)
+            def on_connect(c, u, flags, reason_code, *a):
+                ok = (reason_code == 0) if isinstance(reason_code, int) else (not bool(getattr(reason_code, "is_failure", False)))
                 if ok:
                     c.subscribe(MQTT_TOPIC, qos=0)
                     log(f"  station MQTT connected to {MQTT_HOST}:{MQTT_PORT}, subscribed {MQTT_TOPIC}")
                 else:
-                    log(f"  station MQTT connect refused rc={rc}")
+                    log(f"  station MQTT connect refused rc={reason_code}")
 
             def on_disconnect(c, u, *a):
                 log("  station MQTT disconnected; paho will reconnect")
@@ -927,6 +945,7 @@ def mrms_slot_save(slot, out_file, refresh=False):
         with open(tmp, "wb") as fh:
             np.savez_compressed(
                 fh,
+                schema_version=np.int32(2),
                 reflectivity=arrays["reflectivity"],
                 precip_rate=arrays["precip_rate"],
                 precip_flag=arrays["precip_flag"],
@@ -963,17 +982,70 @@ def ten_minute_slots(start, end):
         t += timedelta(minutes=10)
 
 
+def mrms_watermark_path() -> Path:
+    return DATA / "live" / "_mrms_watermark.json"
+
+
+def _load_mrms_watermark() -> dict:
+    wp = mrms_watermark_path()
+    if not wp.is_file():
+        return {}
+    try:
+        doc = json.loads(wp.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_mrms_watermark(doc: dict) -> None:
+    try:
+        atomic_write_text(mrms_watermark_path(), json.dumps(doc, indent=2))
+    except Exception as exc:
+        log(f"  MRMS watermark write ERROR: {type(exc).__name__}: {exc}")
+
+
+def _invalidate_mrms_listing_days(day_stamps: set[str]) -> None:
+    for ck in list(_mrms_listing_cache):
+        if len(ck) >= 2 and ck[1] in day_stamps:
+            _mrms_listing_cache.pop(ck, None)
+
+
 def live_mrms(now):
-    # latest completed 10-min slot FIRST, plus up to 3 h catch-up and partial-slot repair
+    # Latest completed 10-min slot FIRST, plus persistent watermark catch-up (up to MRMS_MAX_CATCHUP_HOURS)
+    # and an automatic once-per-UTC-day 24h gap scan, while invalidating _mrms_listing_cache ONCE per cycle
+    # so each MRMS product is listed at most once per day per cycle (instead of ~72-150 S3 LIST calls).
     latest = now.replace(second=0, microsecond=0)
     latest -= timedelta(minutes=latest.minute % 10)
     if now - latest < timedelta(minutes=3):
         latest -= timedelta(minutes=10)  # give MRMS time to land on S3
+
+    wm_doc = _load_mrms_watermark()
+    wm_slot = hrit_ingest.parse_utc_z(wm_doc.get("last_complete_slot_utc"))
+    today_str = f"{now:%Y-%m-%d}"
+    daily_gap_scan = bool(wm_doc) and wm_doc.get("last_daily_gap_scan_day") != today_str
+
+    floor_cap = latest - timedelta(hours=MRMS_MAX_CATCHUP_HOURS)
+    start_slot = latest - timedelta(hours=3)
+    if wm_slot is not None:
+        wm_next = wm_slot.replace(second=0, microsecond=0)
+        wm_next -= timedelta(minutes=wm_next.minute % 10)
+        start_slot = min(start_slot, max(floor_cap, wm_next))
+    if daily_gap_scan:
+        start_slot = min(start_slot, floor_cap)
+
     slots = []
-    s = latest - timedelta(hours=3)
+    s = start_slot
     while s <= latest:
         slots.append(s)
         s += timedelta(minutes=10)
+
+    touched_days = {
+        d.strftime("%Y%m%d")
+        for sl in slots
+        for d in (sl.date(), (sl - MRMS_TOLERANCE).date(), (sl + MRMS_TOLERANCE).date())
+    } if slots else set()
+    _invalidate_mrms_listing_days(touched_days)
+
     latest_out = DATA / "live" / f"{latest:%Y/%m/%d}" / "mrms" / f"{latest:%Y%m%d_%H%M}.npz"
     saved = repaired = already = failed = 0
     latest_failed = False
@@ -985,7 +1057,7 @@ def live_mrms(now):
             continue
         was_partial = out.exists()
         try:
-            res = mrms_slot_save(slot, out, refresh=True)
+            res = mrms_slot_save(slot, out, refresh=False)
             if res and res.get("updated", True):
                 saved += 1
                 if was_partial:
@@ -999,6 +1071,27 @@ def live_mrms(now):
                 latest_failed = True
             last_err = f"{slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}"
             log(f"  MRMS ERROR {slot:%Y%m%d_%H%M}: {type(e).__name__}: {e}")
+
+    # Advance contiguous watermark only up to the first still-incomplete slot
+    new_wm_slot = wm_slot
+    for slot in slots:
+        out_s = DATA / "live" / f"{slot:%Y/%m/%d}" / "mrms" / f"{slot:%Y%m%d_%H%M}.npz"
+        if not mrms_slot_needs_refetch(out_s):
+            if new_wm_slot is None or slot > new_wm_slot:
+                new_wm_slot = slot
+        else:
+            break
+    if new_wm_slot is not None or daily_gap_scan:
+        _save_mrms_watermark({
+            "updated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "last_complete_slot_utc": (
+                new_wm_slot.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if new_wm_slot is not None
+                else wm_doc.get("last_complete_slot_utc")
+            ),
+            "last_daily_gap_scan_day": today_str,
+        })
+
     _last_cycle_details["mrms"] = {
         "saved": saved,
         "repaired": repaired,
@@ -1006,6 +1099,8 @@ def live_mrms(now):
         "failed_slots": failed,
         "latest_failed": latest_failed,
         "last_slot_error": last_err,
+        "window_slots": len(slots),
+        "daily_gap_scan": daily_gap_scan,
     }
     if failed > 0 and (latest_failed or mrms_slot_needs_refetch(latest_out)):
         raise RuntimeError(f"MRMS failed with newest slot {latest:%Y%m%d_%H%M} incomplete ({last_err})")
@@ -1395,8 +1490,30 @@ def run_live():
                 sources_state[s]["status"] == "pending" for s in ("goes", "asos", "mrms")
             ) else None)
         write_status(cycle, publish_hb=True)
-        sleep = max(5, LIVE_INTERVAL - (time.monotonic() - started))
+        sleep = next_clock_aligned_sleep_sec(
+            utcnow(),
+            interval_sec=LIVE_INTERVAL,
+            offset_sec=LIVE_ALIGN_OFFSET_SEC,
+        )
         time.sleep(sleep)
+
+
+def next_clock_aligned_sleep_sec(
+    now_utc: datetime,
+    *,
+    interval_sec: int = LIVE_INTERVAL,
+    offset_sec: int = LIVE_ALIGN_OFFSET_SEC,
+    min_sleep_sec: float = 5.0,
+) -> float:
+    """Compute sleep duration to the next wall-clock mark `(k * interval_sec + offset_sec)` in UTC."""
+    iv = max(10.0, float(interval_sec))
+    off = float(offset_sec) % iv
+    epoch_s = now_utc.timestamp()
+    rem = (epoch_s - off) % iv
+    wait_s = iv - rem
+    if wait_s < float(min_sleep_sec):
+        wait_s += iv
+    return round(wait_s, 3)
 
 
 # ---------------------------------------------------------------- backfill
@@ -1516,6 +1633,10 @@ def run_discover_storms(argv):
     sys.exit(discover_storms.main(argv))
 
 
+def run_hrit_ingest(argv):
+    sys.exit(hrit_ingest.main(argv))
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "live":
@@ -1526,6 +1647,8 @@ if __name__ == "__main__":
         run_mrms_backfill()
     elif mode == "discover-storms":
         run_discover_storms(sys.argv[2:])
+    elif mode == "hrit-ingest":
+        run_hrit_ingest(sys.argv[2:])
     elif mode == "healthcheck":
         run_healthcheck()
     else:
