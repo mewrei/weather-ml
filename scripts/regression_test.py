@@ -1016,6 +1016,129 @@ def test_collector() -> None:
             f"cyc={cyc_mrms} list_calls={len(s3_list_calls)} wm={wm_after}",
         )
 
+        # 4b. Live MRMS must see files published between cycles even when the S3
+        # client caches directory listings unless refresh=True. Status must not
+        # report MRMS ok while recent window slots are missing.
+        class _CachedListingFS:
+            def __init__(self) -> None:
+                self.objects: dict[str, list[str]] = {}
+                self.dircache: dict[str, list[str]] = {}
+                self.list_calls: list[tuple[str, bool]] = []
+
+            def put_slot(self, slot_dt: dt.datetime) -> None:
+                for product in col.MRMS_PRODUCTS.values():
+                    prefix = f"{col.MRMS_BUCKET}/CONUS/{product}/{slot_dt:%Y%m%d}/"
+                    key = f"{prefix}MRMS_{product}_{slot_dt:%Y%m%d}-{slot_dt:%H%M%S}.grib2.gz"
+                    bucket = self.objects.setdefault(prefix, [])
+                    if key not in bucket:
+                        bucket.append(key)
+
+            def ls(self, prefix: str, refresh: bool = False, **_kwargs):
+                pref = prefix if str(prefix).endswith("/") else f"{prefix}/"
+                self.list_calls.append((pref, bool(refresh)))
+                if not refresh and pref in self.dircache:
+                    cached = list(self.dircache[pref])
+                    if not cached:
+                        raise FileNotFoundError(pref)
+                    return cached
+                keys = list(self.objects.get(pref, []))
+                self.dircache[pref] = keys
+                if not keys:
+                    raise FileNotFoundError(pref)
+                return keys
+
+        def _synth_crop(_key: str):
+            la = np.linspace(col.LAT_MAX, col.LAT_MIN, 5, dtype=np.float32)
+            lo = np.linspace(col.LON_MIN, col.LON_MAX, 6, dtype=np.float32)
+            return np.full((5, 6), 8.0, dtype=np.float32), la, lo
+
+        old_data_live = col.DATA
+        old_fs_fn = col.fs
+        old_read_live = col.read_mrms_crop
+        old_log = col.log
+        fake_fs = _CachedListingFS()
+        live_logs: list[str] = []
+        try:
+            live_root = tdir / "mrms_live_listing"
+            col.DATA = live_root
+            col.fs = lambda: fake_fs
+            col.read_mrms_crop = _synth_crop
+            col.log = lambda *a: live_logs.append(" ".join(str(x) for x in a))
+            col._mrms_listing_cache.clear()
+
+            cycle1_now = dt.datetime(2026, 6, 21, 12, 25, tzinfo=dt.timezone.utc)
+            cycle1_latest = dt.datetime(2026, 6, 21, 12, 20, tzinfo=dt.timezone.utc)
+            slot = cycle1_latest - dt.timedelta(hours=3)
+            while slot <= cycle1_latest:
+                fake_fs.put_slot(slot)
+                slot += dt.timedelta(minutes=10)
+            col._save_mrms_watermark(
+                {
+                    "updated_utc": "2026-06-21T12:15:00Z",
+                    "last_complete_slot_utc": "2026-06-21T12:10:00Z",
+                    "last_daily_gap_scan_day": "2026-06-21",
+                }
+            )
+            col.live_mrms(cycle1_now)
+            cycle1_details = dict(col._last_cycle_details.get("mrms") or {})
+            cycle1_lists = len(fake_fs.list_calls)
+            newest_cycle1 = live_root / "live" / "2026" / "06" / "21" / "mrms" / "20260621_1220.npz"
+            check(
+                "live_mrms cycle 1 saves the current complete window",
+                newest_cycle1.is_file() and int(cycle1_details.get("missing_slots", -1)) == 0,
+                f"details={cycle1_details} exists={newest_cycle1.is_file()}",
+            )
+
+            cycle2_now = dt.datetime(2026, 6, 21, 12, 35, tzinfo=dt.timezone.utc)
+            new_slot = dt.datetime(2026, 6, 21, 12, 30, tzinfo=dt.timezone.utc)
+            fake_fs.put_slot(new_slot)
+            live_logs.clear()
+            col.live_mrms(cycle2_now)
+            cycle2_details = dict(col._last_cycle_details.get("mrms") or {})
+            new_out = live_root / "live" / "2026" / "06" / "21" / "mrms" / "20260621_1230.npz"
+            cycle2_lists = fake_fs.list_calls[cycle1_lists:]
+            check(
+                "live_mrms saves a slot published between cycles despite s3fs listing cache",
+                new_out.is_file() and int(cycle2_details.get("saved", 0)) >= 1 and int(cycle2_details.get("missing_slots", -1)) == 0,
+                f"details={cycle2_details} exists={new_out.is_file()} logs={live_logs}",
+            )
+            check(
+                "live_mrms refreshes each MRMS product/day listing at most once per cycle",
+                0 < len(cycle2_lists) <= len(col.MRMS_PRODUCTS) * 2
+                and all(refresh for _pref, refresh in cycle2_lists),
+                f"cycle2_lists={cycle2_lists}",
+            )
+
+            cycle3_now = dt.datetime(2026, 6, 21, 12, 45, tzinfo=dt.timezone.utc)
+            live_logs.clear()
+            col.live_mrms(cycle3_now)
+            cycle3_details = dict(col._last_cycle_details.get("mrms") or {})
+            already_msg = any("already complete" in line for line in live_logs)
+            st_missing, rs_missing = col.evaluate_collector_status({
+                "goes": {"consecutive_errors": 0, "status": "ok"},
+                "mrms": {"consecutive_errors": 0, "status": "degraded", "details": cycle3_details},
+                "asos": {"consecutive_errors": 0, "status": "ok"},
+            })
+            check(
+                "live_mrms does not claim slots are complete when the newest published files are absent",
+                int(cycle3_details.get("missing_slots", 0)) >= 1
+                and bool(cycle3_details.get("latest_missing"))
+                and not already_msg
+                and any("missing or incomplete" in line for line in live_logs),
+                f"details={cycle3_details} logs={live_logs}",
+            )
+            check(
+                "collector status is degraded when recent MRMS slots are missing",
+                st_missing == "degraded" and any("mrms missing slots" in r for r in rs_missing),
+                f"{st_missing}:{rs_missing} details={cycle3_details}",
+            )
+        finally:
+            col.DATA = old_data_live
+            col.fs = old_fs_fn
+            col.read_mrms_crop = old_read_live
+            col.log = old_log
+            col._mrms_listing_cache.clear()
+
         # 5. MQTT per-sensor staleness expiry + CallbackAPIVersion.VERSION2 preference + deterministic clock-aligned sleep
         old_data_mq = col.DATA
         try:
