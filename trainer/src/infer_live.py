@@ -147,6 +147,114 @@ def write_json_atomic(p: Path, obj) -> None:
     tw._os_replace_with_retry(tmp, p)
 
 
+INFER_LOG_MAX_BYTES = max(65536, int(os.environ.get("WEATHER_ML_INFER_LOG_MAX_BYTES", str(10 * 1024 * 1024))))
+INFER_LOG_KEEP_DAYS = max(1, int(os.environ.get("WEATHER_ML_INFER_LOG_KEEP_DAYS", "30")))
+
+
+def _record_timestamp_utc(rec: dict) -> dt.datetime | None:
+    for k in ("target_utc", "t0_utc", "created_utc", "timestamp_utc"):
+        v = rec.get(k)
+        if isinstance(v, str) and v:
+            parsed = parse_iso(v)
+            if parsed is not None:
+                return parsed.astimezone(dt.timezone.utc).replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+    return None
+
+
+def rotate_jsonl_if_needed(
+    path: Path,
+    *,
+    now: dt.datetime | None = None,
+    max_bytes: int = INFER_LOG_MAX_BYTES,
+    keep_days: int = INFER_LOG_KEEP_DAYS,
+    min_keep_records: int = 144,
+) -> dict:
+    """Archive aged JSONL records into `<logs>/archive/<stem>_YYYYMM.jsonl` once `path` exceeds `max_bytes`."""
+    if not path.is_file():
+        return {"rotated": False, "archived_records": 0, "kept_records": 0}
+    try:
+        sz = path.stat().st_size
+    except OSError:
+        return {"rotated": False, "archived_records": 0, "kept_records": 0}
+    if sz <= int(max_bytes):
+        return {"rotated": False, "bytes": sz, "archived_records": 0, "kept_records": None}
+
+    ref_now = now or utcnow()
+    if ref_now.tzinfo is not None:
+        ref_now = ref_now.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    cutoff = ref_now - dt.timedelta(days=max(1, int(keep_days)))
+    raw_lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if len(raw_lines) <= max(1, int(min_keep_records)):
+        return {"rotated": False, "bytes": sz, "archived_records": 0, "kept_records": len(raw_lines)}
+
+    parsed_rows: list[tuple[dt.datetime | None, str]] = []
+    for ln in raw_lines:
+        ts_dt = None
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                ts_dt = _record_timestamp_utc(obj)
+        except Exception:
+            ts_dt = None
+        parsed_rows.append((ts_dt, ln))
+
+    keep_lines: list[str] = []
+    arch_by_month: dict[str, list[str]] = {}
+    for idx, (ts_dt, ln) in enumerate(parsed_rows):
+        remaining = len(parsed_rows) - idx
+        if remaining <= int(min_keep_records) or (ts_dt is not None and ts_dt >= cutoff):
+            keep_lines.append(ln)
+        else:
+            ym = f"{ts_dt:%Y%m}" if ts_dt is not None else f"{ref_now:%Y%m}"
+            arch_by_month.setdefault(ym, []).append(ln)
+
+    # If size exceeded max_bytes purely with recent lines, archive the oldest half while preserving >= min_keep_records
+    if not arch_by_month and len(parsed_rows) > int(min_keep_records) * 2:
+        split_idx = min(len(parsed_rows) // 2, len(parsed_rows) - int(min_keep_records))
+        keep_lines = [ln for _, ln in parsed_rows[split_idx:]]
+        for ts_dt, ln in parsed_rows[:split_idx]:
+            ym = f"{ts_dt:%Y%m}" if ts_dt is not None else f"{ref_now:%Y%m}"
+            arch_by_month.setdefault(ym, []).append(ln)
+
+    archived_count = sum(len(v) for v in arch_by_month.values())
+    if archived_count == 0:
+        return {"rotated": False, "bytes": sz, "archived_records": 0, "kept_records": len(keep_lines)}
+
+    arch_dir = path.parent / "archive"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    archive_files: list[str] = []
+    for ym, lines in sorted(arch_by_month.items()):
+        dest = arch_dir / f"{path.stem}_{ym}.jsonl"
+        existing_txt = dest.read_text(encoding="utf-8", errors="replace") if dest.is_file() else ""
+        if existing_txt and not existing_txt.endswith("\n"):
+            existing_txt += "\n"
+        tmp_a = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        tmp_a.write_text(existing_txt + "\n".join(lines) + "\n", encoding="utf-8")
+        tw._os_replace_with_retry(tmp_a, dest)
+        archive_files.append(dest.name)
+
+    tmp_p = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp_p.write_text(("\n".join(keep_lines) + "\n") if keep_lines else "", encoding="utf-8")
+    tw._os_replace_with_retry(tmp_p, path)
+    return {
+        "rotated": True,
+        "bytes_before": sz,
+        "bytes_after": path.stat().st_size,
+        "archived_records": archived_count,
+        "kept_records": len(keep_lines),
+        "archive_files": archive_files,
+    }
+
+
+def rotate_inference_logs(now: dt.datetime | None = None) -> dict[str, dict]:
+    ref = now or utcnow()
+    return {
+        "forecasts": rotate_jsonl_if_needed(FORECASTS, now=ref),
+        "scores": rotate_jsonl_if_needed(SCORES, now=ref),
+        "anomalies": rotate_jsonl_if_needed(ANOMALIES, now=ref),
+    }
+
+
 # ------------------------------------------------------------------ anomalies
 _EXISTING_ANOMALIES: set[str] | None = None
 
@@ -2442,6 +2550,7 @@ def main() -> int:
         status_reasons = []
         exit_code = 0
 
+    log_rot = rotate_inference_logs(now=now)
     r = rollup(run_status, latest_fc, {
         "status_reasons": status_reasons,
         "elapsed_s": elapsed,
@@ -2454,6 +2563,7 @@ def main() -> int:
         "anomalies_added_this_run": len(_RUN_ANOMALIES),
         "model": models.meta,
         "pred_grids_pruned": pruned,
+        "log_rotation": log_rot,
     })
     _record_inference_heartbeat_and_maybe_alert(
         run_status,

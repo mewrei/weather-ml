@@ -85,13 +85,14 @@ Design principles visible in the code:
 
 ### 1. Collector (`collector/`)
 
-A Python container with four collection/discovery modes plus a container healthcheck mode:
+A Python container (dependencies pinned in `collector/requirements.lock.txt`) with five collection/ingest modes plus a container healthcheck mode:
 
 | Mode | Service | What it collects |
 |------|---------|------------------|
-| `live` | `weather-live` | Every 10 minutes (`LIVE_INTERVAL_SEC`, default 600): GOES-19 ABI CONUS scans at 10-minute cadence (processed newest-first with per-object error isolation and capped retries on bad S3 objects), cropped around the full domain perimeter via shared GOES-R PUG geostationary projection math (`goes_align.py`) with `proj_attrs` metadata and saved atomically as 7-band `.npz` (C02, C07, C08, C09, C13, C14, C15, the bands a GOES HRIT downlink carries); MRMS composite reflectivity, precipitation rate, precipitation flag and MESH for each 10-minute slot (anchoring auxiliary MRMS products within `<= 60 s` of `reflectivity`'s scan timestamp before falling back to `MRMS_TOLERANCE`, recording `anchor_time_utc` and `max_product_skew_s`, catching up to 3 hours back, and automatically repairing partial MRMS slots whose products arrived late); IEM ASOS/AWOS observations for the configured stations (with 5-minute temperature/dewpoint filled from the METAR remark T-group); LibreWXR snapshots. Writes per-source health to `live/_status.json` (with optional MQTT/HTTP alerts). A background thread subscribes to the local station's MQTT topics and appends one JSON record per reading to `local_station.jsonl`. |
+| `live` | `weather-live` | Clock-aligned 10-minute UTC cycles (`LIVE_INTERVAL_SEC`, default 600; `LIVE_ALIGN_OFFSET_SEC`, default 90 s past `:00/:10/...`): GOES ABI CONUS scans (satellite chosen dynamically via `select_goes_satellite()`, processed newest-first with per-object error isolation, capped retries, and a geostationary `lon_0` checkout drift guard), cropped around the full domain perimeter via shared GOES-R PUG projection math (`goes_align.py`) and saved atomically as lossless `schema_version=2` `uint16` 7-band `.npz` (`bands_packed`, `band_scales`, `band_offsets`, `band_fill_values`, `uint8` `dqf`, `proj_attrs`, and `Z`-suffixed `scan_start_utc`/`scan_end_utc` across C02, C07, C08, C09, C13, C14, C15 — the bands a GOES HRIT downlink carries); MRMS composite reflectivity, precipitation rate, precipitation flag and MESH (`schema_version=2`, anchoring auxiliary MRMS products within `<= 60 s` of `reflectivity`'s scan timestamp, persisting `live/_mrms_watermark.json` to catch up up to `MRMS_MAX_CATCHUP_HOURS` = 24 h across restarts plus a once-daily 24 h gap scan while caching S3 listings to at most 1 `LIST` per product/day per cycle); IEM ASOS/AWOS observations (with 5-minute temperature/dewpoint filled from the METAR remark T-group); LibreWXR snapshots. Writes per-source health to `live/_status.json` (with optional MQTT/HTTP alerts). A background MQTT thread (`paho-mqtt` v2 callback API) logs local station readings to `local_station.jsonl`, expiring stale per-sensor fields older than `MQTT_FIELD_MAX_AGE_SEC` (default 1800 s). |
+| `hrit-ingest` | CLI / local SDR | Source-agnostic local SatDump HRIT / full-disk `MCMIPF` NetCDF ingest (`hrit_ingest.py`): derives 10-minute UTC slots strictly from dataset metadata (`time_coverage_start` / `t`), enforces the `lon_0` sub-satellite origin guard, writes `schema_version=2` `<YYYYMMDD_HHMM>.npz` crops, and provides 8-bit/10-bit quantization simulation and paired HRIT-vs-CMI overlap comparison (`compare_hrit_vs_cmi_pair`). |
 | `discover-storms` | `weather-storm-discover` | Two-stage coarse-to-fine MRMS S3 archive scanner (`discover_storms.py`, 2020-10-15 onward, resumable via `historical/storm_discovery_scan.json`): probes coarse reflectivity frames per day, refines active episodes (`>= 25 dBZ` scout / `>= 35 dBZ` storm target) at 30-minute cadence with peak-time `MESH` and `PrecipFlag` enrichment, selects up to `--target-events` (default 100) non-overlapping events stratified across meteorological seasons (`DJF`, `MAM`, `JJA`, `SON`) and storm regimes (`supercell`, `squall_line`, `convective`, `winter`, `stratiform`), verifies GOES-16/19 bucket availability, and writes `historical/discovered_events.json` atomically. |
-| `backfill` | `weather-backfill` | For each event in the merged catalog (`events.json` + non-overlapping `historical/discovered_events.json`): GOES-16 or GOES-19 ABI crops plus ASOS surface data. Writes `metadata.json`; exits non-zero if anything is incomplete so `restart: on-failure` retries gaps. |
+| `backfill` | `weather-backfill` | For each event in the merged catalog (`events.json` + non-overlapping `historical/discovered_events.json`): `schema_version=2` GOES-16 or GOES-19 ABI crops plus ASOS surface data. Writes `metadata.json`; exits non-zero if anything is incomplete so `restart: on-failure` retries gaps. |
 | `mrms-backfill` | `weather-mrms-backfill` | Radar labels for each event in the merged catalog: MRMS crops on 10-minute slots (repairing any partial slots missing `reflectivity` or auxiliary products). Events that start before the MRMS archive begins (2020-10-14) get raw NEXRAD Level II volume scans for `WEATHER_ML_NEXRAD_SITE` instead. |
 | `healthcheck` | Docker `HEALTHCHECK` | Validates `live/_status.json` freshness (`HEALTHCHECK_MAX_AGE_SEC`) and consecutive source error thresholds (`HEALTHCHECK_MAX_CONSECUTIVE_ERRORS`). |
 
@@ -109,7 +110,8 @@ reads the ACARS hub's SQLite database read-only, and appends locally or through
 SSH. It only records the data; the models do not use it yet. See
 [docs/acars-wx-logger.md](docs/acars-wx-logger.md).
 
-Data layout written under the data root:
+Data layout written under the data root (formal schemas and `schema_version`
+rules are documented in [docs/data-contract.md](docs/data-contract.md)):
 
 ```text
 <data root>/
@@ -118,12 +120,13 @@ Data layout written under the data root:
     discovered_events.json     # season/regime-stratified storm catalog from discover-storms
     storm_discovery_scan.json  # resumable MRMS archive scan ledger
     <event>/
-      goes/*.npz
+      goes/*.npz               # schema_version=2 packed uint16 + DQF (or legacy v1 float16)
       mrms/*.npz               # or nexrad/<SITE>...* Level II volumes for pre-MRMS events
       surface_asos.csv
       metadata.json, mrms_metadata.json | nexrad_metadata.json
   live/
     _status.json               # per-source health, last slot timestamps, consecutive error counts
+    _mrms_watermark.json       # persistent MRMS slot watermark & daily gap-scan ledger
     YYYY/MM/DD/
       goes/*.npz
       mrms/YYYYMMDD_HHMM.npz
@@ -136,34 +139,47 @@ Data layout written under the data root:
 There is no database: everything is flat files (compressed NumPy archives,
 CSV and JSON Lines).
 
-### 2. Trainer (`trainer/src/train_weather.py`)
+### 2. Trainer (`trainer/src/train_weather.py` + `wm_*.py`)
 
-- **Discovery, geostationary GOES alignment, core-preserving radar pooling &
-  bounded-RAM frame store.** Finds historical events (`historical/<event>`) and
-  live days (`live/YYYY/MM/DD`) and indexes GOES and radar frames onto 10-minute
+`train_weather.py` is the CLI entrypoint and backwards-compatible re-export hub
+for the modular trainer components (`wm_data.py`, `wm_features.py`,
+`wm_stage1.py`, `wm_stage2.py`, and `wm_promote.py`), preserving the shared
+train/serve import surface used by `infer_live.py`.
+
+- **Discovery, lossless `schema_version=2` GOES unpacking + `DQF` masking,
+  geostationary alignment, core-preserving radar pooling & bounded-RAM frame
+  store.** Finds historical events (`historical/<event>`) and live days
+  (`live/YYYY/MM/DD`) and indexes GOES (`_sYYYYJJJHHMM` AWS names or
+  `YYYYMMDD_HHMM.npz` HRIT metadata-slot names) and radar frames onto 10-minute
   slots (ignoring hidden temp artifacts). Live surface data reads deduplicated
   `surface_asos_daily.csv` once across all live days rather than re-reading
   per-10-minute snapshots. Pre-MRMS events use the Level II grids produced by
-  `grid_nexrad.py`. GOES frames (`v3_` SSD cache) are resampled onto the exact
-  `(232, 368)` MRMS latitude/longitude grid via a memoized GOES-R PUG
-  geostationary fixed-grid `(x, y)` bilinear LUT (`goes_align.py`, supporting
-  both new `proj_attrs` crops and legacy `x`/`y` `.npz` files so GOES site and
-  directional boxes co-register pixel-for-pixel with radar). Radar caching
-  (`cached_radar`, `v7_` SSD cache) uses NaN-aware 2D block **max** pooling for
-  reflectivity (`pool_radar_to_grid(mode="max")`, preserving convective storm
-  cores `>= 35 dBZ` instead of smoothing dBZ linearly) and area-mean pooling for
-  precipitation rate while distinguishing covered clear-air MRMS (`0.0 dBZ`)
-  from missing reflectivity or no-coverage radar outages (`NaN`) and requiring
-  `>= 50%` valid site-box coverage. Local SSD frame caches (`cache/frames/goes/`
-  and `cache/frames/radar/`) encode source file byte size (`_s<bytes>`) and
-  validate source `mtime` so repaired files never read stale cache entries;
-  `LazyGoesFrameStore` warms aligned GOES `.npy` frames onto local SSD and serves
-  Stage 1 featurization and Stage 2 batches through a bounded RAM LRU
-  (`WEATHER_ML_GOES_RAM_CACHE_FRAMES`, default 512 frames ~= 585 MiB, plus
-  two-pass streaming normalization stats and optional quiet-period clear-air
-  training downsampling above `WEATHER_ML_QUIET_DOWNSAMPLE_AFTER_SAMPLES`) so
-  memory stays flat as the archive scales to years of live data and 100+ storm
-  events.
+  `grid_nexrad.py`. GOES frames (`v4_` SSD cache) unpack `schema_version=2`
+  lossless `uint16` `bands_packed` (`~0.005 K` IR step vs `~0.25 K` `float16`
+  quantization, masking fill values and invalid ABI Data Quality Flags `dqf >= 2`
+  to `NaN`, while remaining backwards-compatible with `schema_version=1`
+  `float16` `bands`) and resample onto the exact `(232, 368)` MRMS
+  latitude/longitude grid via a memoized GOES-R PUG geostationary fixed-grid
+  `(x, y)` bilinear LUT (`goes_align.py`, supporting both new `proj_attrs` crops
+  and legacy `x`/`y` `.npz` files so GOES site and directional boxes co-register
+  pixel-for-pixel with radar). Radar caching (`cached_radar`, `v7_` SSD cache)
+  verifies saved `lat`/`lon` axes against configured domain bounds
+  (`verify_radar_grid_axes()`, normalizing south-to-north axes to canonical
+  north-to-south order and rejecting mismatched domains), uses NaN-aware 2D
+  block **max** pooling for reflectivity (`pool_radar_to_grid(mode="max")`,
+  preserving convective storm cores `>= 35 dBZ` instead of smoothing dBZ
+  linearly) and area-mean pooling for precipitation rate while distinguishing
+  covered clear-air MRMS (`0.0 dBZ`) from missing reflectivity or no-coverage
+  radar outages (`NaN`) and requiring `>= 50%` valid site-box coverage. Local
+  SSD frame caches (`cache/frames/goes/` and `cache/frames/radar/`) encode
+  source file byte size (`_s<bytes>`) and validate source `mtime` so repaired
+  files never read stale cache entries; `LazyGoesFrameStore` warms aligned GOES
+  `.npy` frames onto local SSD and serves Stage 1 featurization and Stage 2
+  batches through a bounded RAM LRU (`WEATHER_ML_GOES_RAM_CACHE_FRAMES`, default
+  512 frames ~= 585 MiB, plus two-pass streaming normalization stats and
+  optional quiet-period clear-air training downsampling above
+  `WEATHER_ML_QUIET_DOWNSAMPLE_AFTER_SAMPLES`) so memory stays flat as the
+  archive scales to years of live data and 100+ storm events.
 - **Samples.** A sample is a GOES sequence at t-30, t-20, t-10 and t0 paired
   with valid target radar at t+30 and t+60 (plus causal radar history at
   `-50..0` min when available).
@@ -220,7 +236,8 @@ CSV and JSON Lines).
   motion vector, and semi-Lagrangian advected site projections / deltas
   (simulating live `t0-10m` MRMS lag on 35% of training rows and reporting
   `lag10_benchmark`). Evaluates per storm regime (`by_regime` from
-  `historical/discovered_events.json` / `metadata.json`) and emits a top-level
+  `historical/discovered_events.json` / `metadata.json`) and per radar source
+  (`by_radar_source`: `mrms` vs `nexrad_gridded`), and emits a top-level
   `primary_scorecard` anchored to the locked-in **Primary Success Metric**:
   mean Brier Skill Score of `P(>= 35 dBZ within 25 km)` at +30/+60 min vs
   semi-Lagrangian radar advection (with automatic `20 dBZ` fallback on mild
@@ -292,9 +309,14 @@ CSV and JSON Lines).
 
 ### 3. NEXRAD gridding (`trainer/src/grid_nexrad.py`)
 
-Reads raw Level II volume scans for historical events that predate MRMS and
-bins the column-maximum reflectivity onto the MRMS 0.01-degree grid (within
-300 km of the radar), one scan per 10-minute slot. Idempotent.
+Reads raw Level II volume scans for historical events that predate MRMS,
+selects strictly causal volume scans (`slot - 10m < scan <= slot`, with
+`--allow-nearest-noncausal` override), applies dual-pol clutter/biological
+gate filtering (`RHOHV < 0.70` when reflectivity `< 35 dBZ`) plus 3x3 isolated
+single-gate speckle removal, and bins column-maximum reflectivity onto the MRMS
+0.01-degree grid (within 300 km of the radar, `schema_version=2`). Embeds a
+configuration hash (`grid_config_hash`) so domain, radar-site, or QC changes
+automatically rebuild stale cached grids.
 
 ### 4. Live inference and verification (`trainer/src/infer_live.py`)
 
@@ -352,25 +374,30 @@ Each run:
    sequence, feature-schema mismatch, model errors, non-finite or out-of-range
    predictions, large forecast error (> 15 dBZ), severe false alarms and missed
    storms.
-5. **Verification rollup & run status** to `logs/inference_latest_rollup.json`
-   with `status: "ok" | "degraded" | "failed"` (exiting non-zero on `"failed"`),
-   `primary_metric_spec`, `stage2_experimental` (`false` once `best_online.pt`
-   is active, `true` when serving offline-only Stage 2), 24-hour verification
-   windowed by target valid time (`target_utc`, `window_basis: "target_utc"`) and
-   all-time rollups across overall, wet-only (`>= 20 dBZ`), `by_persistence_lag`
-   (`lag_0m`, `lag_10m`, `no_radar`), `by_forecast_reason` (`realtime`,
-   `catchup`), and per-checkpoint `active_model_scores` /
-   `scores_by_model_version` blocks so promoted model upgrades never blur
-   together. Reports `effective_lead_min` distributions, paired MAE/RMSE skill vs
-   persistence and advection (including `stage1_site_refl_5km` and
-   `stage1_site_refl_25km`), Stage 1 Brier skill vs persistence, advection, and
-   sample climatology (`brier_skill_vs_climatology`, including `25 km`
-   exceedance and `prob_precip_site_60`), pooled site categorical
-   (`stage1_site_categorical`) and grid spatial (`stage2_grid_spatial`: pooled
-   `CSI`/`POD`/`FAR` and `sum(MSE)/sum(MSE_ref)` multi-scale `FSS` at
-   `4`/`20`/`50` km), minimum paired sample skill suppression
-   (`min_n_paired_for_skill = 10`), and autocorrelation-safe UTC day-block
-   bootstrap 95% confidence intervals (`>= 3` UTC day blocks, `500` resamples).
+5. **Verification rollup, JSONL archive rotation & run status** to
+   `logs/inference_latest_rollup.json` with `status: "ok" | "degraded" | "failed"`
+   (exiting non-zero on `"failed"`), `primary_metric_spec`,
+   `stage2_experimental` (`false` once `best_online.pt` is active, `true` when
+   serving offline-only Stage 2), 24-hour verification windowed by target valid
+   time (`target_utc`, `window_basis: "target_utc"`) and all-time rollups across
+   overall, wet-only (`>= 20 dBZ`), `by_persistence_lag` (`lag_0m`, `lag_10m`,
+   `no_radar`), `by_forecast_reason` (`realtime`, `catchup`), and per-checkpoint
+   `active_model_scores` / `scores_by_model_version` blocks so promoted model
+   upgrades never blur together. Reports `effective_lead_min` distributions,
+   paired MAE/RMSE skill vs persistence and advection (including
+   `stage1_site_refl_5km` and `stage1_site_refl_25km`), Stage 1 Brier skill vs
+   persistence, advection, and sample climatology (`brier_skill_vs_climatology`,
+   including `25 km` exceedance and `prob_precip_site_60`), pooled site
+   categorical (`stage1_site_categorical`) and grid spatial
+   (`stage2_grid_spatial`: pooled `CSI`/`POD`/`FAR` and `sum(MSE)/sum(MSE_ref)`
+   multi-scale `FSS` at `4`/`20`/`50` km), minimum paired sample skill
+   suppression (`min_n_paired_for_skill = 10`), and autocorrelation-safe UTC
+   day-block bootstrap 95% confidence intervals (`>= 3` UTC day blocks, `500`
+   resamples). Automatically rotates `inference_forecasts.jsonl`,
+   `inference_scores.jsonl`, and `inference_anomalies.jsonl` into
+   `logs/archive/<stem>_YYYYMM.jsonl` once a file exceeds
+   `WEATHER_ML_INFER_LOG_MAX_BYTES` (default 10 MiB) while retaining recent
+   active records (`WEATHER_ML_INFER_LOG_KEEP_DAYS`, default 30 days).
 
 Feature row construction, Stage 1 bundle prediction and the U-Net architecture
 are imported from `train_weather.py`, so inference cannot drift from training.
@@ -413,17 +440,21 @@ are imported from `train_weather.py`, so inference cannot drift from training.
 |-- .githooks/
 |   `-- pre-commit               # runs scripts/privacy_check.py --staged
 |-- docs/
+|   |-- data-contract.md         # collector <-> trainer file layout & schema_version=1/2 contracts
 |   `-- acars-wx-logger.md       # ACARS/VDL2 weather logger design, schema, setup
 |-- scripts/
 |   |-- regression_test.py       # deterministic unit + synthetic end-to-end tests
 |   |-- test_acars_wx_logger.py  # synthetic tests for the ACARS/VDL2 weather logger
 |   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
-|   |-- collector.py             # live | backfill | mrms-backfill | discover-storms | healthcheck
+|   |-- collector.py             # live | backfill | mrms-backfill | discover-storms | hrit-ingest | healthcheck
+|   |-- hrit_ingest.py           # schema_version=2 lossless GOES packing, SatDump HRIT ingest & CMI comparison
+|   |-- goes_align.py            # GOES-R PUG geostationary projection math (mirrored with trainer)
 |   |-- discover_storms.py       # resumable MRMS storm discovery & season/regime stratification
 |   |-- acars_wx_logger.py       # ACARS/VDL2 weather observations -> live/YYYY/MM/DD/acars_wx.jsonl
 |   |-- systemd/                 # unit template for the ACARS/VDL2 weather logger
 |   |-- gap_backfill.py          # repair live-data gaps & partial MRMS slots for a window
+|   |-- requirements.lock.txt    # pinned Python 3.12 collector dependencies
 |   |-- Dockerfile
 |   |-- docker-compose.yml
 |   |-- events.example.json      # template copied to git-ignored events.json
@@ -433,16 +464,23 @@ are imported from `train_weather.py`, so inference cannot drift from training.
     |-- .env.example
     |-- src/
     |   |-- wm_config.py         # loads .env; paths, site, domain, grid, radar site
+    |   |-- wm_data.py           # discovery, schema_version=2 GOES + radar caches, stratified splits
+    |   |-- wm_features.py       # shared train/serve ASOS, MQTT, GOES ABI & radar/motion features
+    |   |-- wm_stage1.py         # Stage 1 LightGBM models, Platt calibration & regime/source metrics
+    |   |-- wm_stage2.py         # Stage 2 Two-Track 2D U-Net & multi-scale Soft-FSS loss
+    |   |-- wm_promote.py        # primary scorecard, paired bootstrap gate & atomic promotion
+    |   |-- train_weather.py     # CLI entrypoint & backwards-compatible re-export hub
+    |   |-- goes_align.py        # GOES-R PUG geostationary fixed-grid alignment LUT
     |   |-- advection.py         # pure-NumPy semi-Lagrangian radar advection baseline
-    |   |-- train_weather.py     # Stage 1 LightGBM + Stage 2 U-Net + promotion gate
-    |   |-- infer_live.py        # 10-min forecast + catch-up, verification, rollup
-    |   |-- grid_nexrad.py       # Level II -> MRMS grid
+    |   |-- infer_live.py        # 10-min CPU forecast + catch-up, verification, rollup & log rotation
+    |   |-- grid_nexrad.py       # causal Level II -> MRMS grid with dual-pol/speckle QC & config hash
     |   |-- notify.py            # atomic heartbeats + optional HTTP/MQTT failure alerts
     |   |-- verify_env.py        # environment and sample-data check
     |   |-- load_env.ps1         # .env loader + shared lock/LM Studio recovery helpers
     |   |-- run_daily_training.ps1
     |   |-- run_hourly_inference.ps1
     |   `-- watchdog_training_lock.ps1
+    |-- tests/                   # pytest suite for split/benchmark/promotion invariants
     `-- tasks/
         `-- register_tasks.ps1   # Windows scheduled task registration
 ```
@@ -522,13 +560,14 @@ powershell -ExecutionPolicy Bypass -File trainer\tasks\register_tasks.ps1
 
 ## Roadmap
 
-Ideas for improving on persistence and advection, in rough priority order:
+Next milestones for improving skill over persistence and advection:
 
-- GOES-to-MRMS spatial alignment, echo-weighted / FSS-aware losses, and
-  two-track Stage 2 spatial models (preserving an offline satellite-only track).
-- More convective-storm diversity in the historical catalog, with separate
-  evaluation on stormy and dry windows.
-- Offline GOES HRIT ingest so inference can run without internet access.
+- Expanding the historical storm archive (50-100+ discovered and backfilled
+  convective/winter events across all four seasons).
+- Parallel live SatDump HRIT downlink overlap testing against AWS CMI via
+  `hrit_ingest.py` (`compare_hrit_vs_cmi_pair`) ahead of local SDR cutover.
+- Thermodynamic profile features from logged aircraft observations
+  (`acars_wx.jsonl`) and optional environmental instability indices.
 
 ## License
 

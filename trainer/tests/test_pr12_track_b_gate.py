@@ -19,6 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import train_weather as tw  # noqa: E402
 
+try:
+    import wm_promote as wmp  # noqa: E402
+except ImportError:  # Wave 2c monolith keeps decide_promotion in train_weather
+    wmp = None
+
 
 class _ZeroBooster:
     def predict(self, x):
@@ -270,16 +275,13 @@ def test_track_b_bootstrap_rejects_missing_baselines():
 def test_track_b_bootstrap_rejects_nan_baseline(monkeypatch):
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        monkeypatch.setattr(
-            tw,
-            "stage2_persistence_baselines",
-            lambda *a, **k: {"persistence_baseline_refl_p30": {"rmse": float("nan")}},
-        )
-        monkeypatch.setattr(
-            tw,
-            "stage2_advection_baselines",
-            lambda *a, **k: {"advection_baseline_refl_p30": {"rmse": 6.0}},
-        )
+        persist_nan = lambda *a, **k: {"persistence_baseline_refl_p30": {"rmse": float("nan")}}
+        advect_ok = lambda *a, **k: {"advection_baseline_refl_p30": {"rmse": 6.0}}
+        monkeypatch.setattr(tw, "stage2_persistence_baselines", persist_nan)
+        monkeypatch.setattr(tw, "stage2_advection_baselines", advect_ok)
+        if wmp is not None:
+            monkeypatch.setattr(wmp, "stage2_persistence_baselines", persist_nan)
+            monkeypatch.setattr(wmp, "stage2_advection_baselines", advect_ok)
         decision, _, _ = _decide(tmp, cand_s2o_rmse=4.0, active_info=_legacy_active(tmp))
         reasons = decision.get("stage2_online_rejection_reasons") or []
         assert decision.get("stage2_online_gate_passed") is False

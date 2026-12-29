@@ -50,6 +50,58 @@ jobs:
           print(f"py_compile OK ({len(files)} files)")
           PY
 
+      - name: Validate dependency lockfiles
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          pin_re = re.compile(r"^([a-z0-9][a-z0-9._-]*)==[^\s;]+(?:\s*;\s*.+)?$")
+          for rel in ("trainer/requirements.lock.txt", "collector/requirements.lock.txt"):
+              p = Path(rel)
+              assert p.is_file(), f"missing lockfile: {rel}"
+              names = []
+              for lineno, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  m = pin_re.match(line)
+                  assert m, f"{rel}:{lineno}: unpinned or malformed entry: {line!r}"
+                  names.append(m.group(1))
+              assert names, f"{rel}: empty lockfile"
+              assert names == sorted(names), f"{rel}: entries must stay sorted alphabetically"
+              print(f"{rel} OK ({len(names)} pinned packages)")
+          PY
+
+      - name: Verify collector lockfile resolves cleanly
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install --dry-run --ignore-installed --quiet -r collector/requirements.lock.txt
+          echo "collector/requirements.lock.txt dry-run resolution OK"
+
+      - name: Validate PowerShell scripts (AST parser)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path trainer -Recurse -Filter *.ps1 | Sort-Object FullName
+          if (-not $files) { throw "No PowerShell scripts found under trainer/" }
+          $bad = @()
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              foreach ($e in $errors) {
+                $bad += "$($f.FullName):$($e.Extent.StartLineNumber): $($e.Message)"
+              }
+            }
+          }
+          if ($bad.Count -gt 0) {
+            $bad | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "PowerShell AST parse OK ($($files.Count) scripts)"
+
       - name: Validate Docker Compose config
         if: runner.os == 'Linux'
         run: |
@@ -82,7 +134,7 @@ jobs:
 
       - name: Regression & synthetic end-to-end tests
         run: |
-          python -m pip install --quiet numpy pandas scikit-learn lightgbm psutil pytest
+          python -m pip install --quiet numpy pandas scikit-learn lightgbm psutil pytest xarray==2026.12.0 h5netcdf==1.9.0 h5py==3.16.0
           python -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
           python scripts/regression_test.py
 
