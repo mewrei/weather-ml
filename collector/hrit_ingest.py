@@ -148,6 +148,74 @@ def domain_abi_xy_bounds(
     )
 
 
+def abi_attr_is_unsigned(attrs: Mapping | None, encoding: Mapping | None = None) -> bool:
+    """Return True when a NetCDF/xarray variable stores unsigned integers in a signed dtype."""
+    attrs = attrs or {}
+    encoding = encoding or {}
+    raw = attrs.get("_Unsigned", encoding.get("_Unsigned"))
+    if raw is None:
+        return False
+    if isinstance(raw, np.ndarray):
+        if raw.size == 0:
+            return False
+        raw = raw.reshape(-1)[0]
+    if isinstance(raw, (bytes, bytearray, np.bytes_)):
+        raw = raw.decode("ascii", errors="ignore")
+    return str(raw).strip().lower() in {"true", "1", "yes"}
+
+
+def packed_uint16_from_abi_array(arr: np.ndarray, *, unsigned: bool) -> np.ndarray:
+    """Reinterpret ABI packed integers as `uint16`, preserving bits when `_Unsigned` is true."""
+    a = np.ascontiguousarray(arr)
+    if unsigned and np.issubdtype(a.dtype, np.signedinteger):
+        if a.dtype == np.int16:
+            return a.view(np.uint16)
+        bits = int(a.dtype.itemsize) * 8
+        mask = (1 << bits) - 1
+        return (a.astype(np.int64) & mask).astype(np.uint16)
+    if a.dtype == np.uint16:
+        return a
+    return a.astype(np.uint16, copy=False)
+
+
+def fill_value_to_uint16(fv_attr, *, dtype=None, unsigned: bool = False) -> np.uint16:
+    """Convert an ABI `_FillValue` to `uint16` without OverflowError on signed `-1`."""
+    if fv_attr is None:
+        return np.uint16(UINT16_FILL_DEFAULT)
+    fv = np.asarray(fv_attr)
+    if fv.size == 0:
+        return np.uint16(UINT16_FILL_DEFAULT)
+    if unsigned and dtype is not None:
+        packed = packed_uint16_from_abi_array(fv.astype(dtype, copy=False).reshape(-1)[:1], unsigned=True)
+        return np.uint16(packed.reshape(-1)[0])
+    item = fv.reshape(-1)[0]
+    value = int(item.item() if hasattr(item, "item") else item)
+    return np.uint16(value & 0xFFFF)
+
+
+def pack_abi_integer_band(
+    arr: np.ndarray,
+    *,
+    scale_factor,
+    add_offset=None,
+    fill_value=None,
+    unsigned: bool = False,
+) -> tuple[np.ndarray, np.float32, np.float32, np.uint16]:
+    """Pack one integer ABI CMI plane to `uint16` counts plus scale/offset/fill.
+
+    GOES-R L2 CMI is stored as signed `int16` with `_Unsigned="true"` and `_FillValue=-1`.
+    Opening with `mask_and_scale=False` therefore yields negative fill/high counts that must
+    be reinterpreted as unsigned bits before packing.
+    """
+    src = np.asarray(arr)
+    use_unsigned = bool(unsigned) or np.issubdtype(src.dtype, np.signedinteger)
+    packed = packed_uint16_from_abi_array(src, unsigned=use_unsigned)
+    scale = np.float32(np.asarray(scale_factor).item())
+    offset = np.float32(np.asarray(add_offset).item()) if add_offset is not None else np.float32(0.0)
+    fill = fill_value_to_uint16(fill_value, dtype=src.dtype, unsigned=use_unsigned)
+    return packed, scale, offset, fill
+
+
 def pack_goes_float_bands(
     bands_float: np.ndarray,
     *,
@@ -291,10 +359,17 @@ def extract_crop_payload_from_dataset(
         fv_attr = v_attrs.get("_FillValue", v_enc.get("_FillValue"))
 
         if np.issubdtype(arr.dtype, np.integer) and sc_attr is not None:
-            packed[bi] = arr.astype(np.uint16, copy=False)
-            scales[bi] = np.float32(np.asarray(sc_attr).item())
-            offsets[bi] = np.float32(np.asarray(off_attr).item()) if off_attr is not None else np.float32(0.0)
-            fills[bi] = np.uint16(int(np.asarray(fv_attr).item())) if fv_attr is not None else np.uint16(UINT16_FILL_DEFAULT)
+            packed_plane, sc1, off1, fv1 = pack_abi_integer_band(
+                arr,
+                scale_factor=sc_attr,
+                add_offset=off_attr,
+                fill_value=fv_attr,
+                unsigned=abi_attr_is_unsigned(v_attrs, v_enc),
+            )
+            packed[bi] = packed_plane
+            scales[bi] = sc1
+            offsets[bi] = off1
+            fills[bi] = fv1
         else:
             p1, sc1, off1, fv1, _ = pack_goes_float_bands(
                 arr.astype(np.float32)[None, :, :],

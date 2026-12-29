@@ -820,6 +820,44 @@ def test_collector() -> None:
             f"u16_btd={u16_btd:.4f} fp16_btd={fp16_btd:.4f}",
         )
 
+        # 1b. Signed int16 ABI CMI (`_Unsigned=true`, `_FillValue=-1`) must pack without OverflowError
+        signed_plane = np.array(
+            [
+                [28000, -1, 40000 - 65536],
+                [0, 12345, -1],
+            ],
+            dtype=np.int16,
+        )
+        packed_signed, sc_signed, off_signed, fv_signed = hi_mod.pack_abi_integer_band(
+            signed_plane,
+            scale_factor=np.float32(0.005),
+            add_offset=np.float32(100.0),
+            fill_value=np.int16(-1),
+            unsigned=True,
+        )
+        unpacked_signed = hi_mod.unpack_goes_npz(
+            {
+                "bands_packed": np.stack([packed_signed] * 7, axis=0),
+                "band_scales": np.full(7, sc_signed, dtype=np.float32),
+                "band_offsets": np.full(7, off_signed, dtype=np.float32),
+                "band_fill_values": np.full(7, fv_signed, dtype=np.uint16),
+            }
+        )
+        expect_valid = signed_plane.view(np.uint16).astype(np.float32) * np.float32(0.005) + np.float32(100.0)
+        check(
+            "Wave 3 R11 signed int16 ABI _FillValue=-1 packs as uint16 65535, fill pixels unpack to NaN, and valid counts round-trip",
+            packed_signed.dtype == np.uint16
+            and int(fv_signed) == 65535
+            and int(packed_signed[0, 1]) == 65535
+            and int(packed_signed[0, 2]) == 40000
+            and bool(np.isnan(unpacked_signed[0, 0, 1]))
+            and bool(np.isnan(unpacked_signed[0, 1, 2]))
+            and abs(float(unpacked_signed[0, 0, 0]) - float(expect_valid[0, 0])) < 1e-4
+            and abs(float(unpacked_signed[0, 0, 2]) - float(expect_valid[0, 2])) < 1e-4
+            and abs(float(unpacked_signed[0, 1, 1]) - float(expect_valid[1, 1])) < 1e-4,
+            f"fill={int(fv_signed)} packed={packed_signed.tolist()} unpacked={unpacked_signed[0].tolist()}",
+        )
+
         # 2. Geostationary projection origin lon_0 guard rejects pre-operational checkout drift (-89.5 deg vs -75.2 deg)
         checkout_rejected = False
         try:
@@ -860,13 +898,21 @@ def test_collector() -> None:
             for bi_k, (b_nm, d_nm) in enumerate(zip(hi_mod.HRIT_BANDS, hi_mod.DQF_BANDS)):
                 sc_b, off_b = (0.00031746, -0.05) if b_nm == "CMI_C02" else (0.038, 130.0)
                 phys_val = 0.32 if b_nm == "CMI_C02" else (255.0 - 4.0 * bi_k)
-                q_plane = np.full((24, 32), int(round((phys_val - off_b) / sc_b)), dtype=np.uint16)
+                q_u16 = np.full((24, 32), int(round((phys_val - off_b) / sc_b)), dtype=np.uint16)
+                # Domain crop starts near yi=1, xi=5 on this synthetic 24x32 grid.
+                q_u16[2, 6] = np.uint16(65535)  # native ABI fill, stored as signed int16 -1
+                q_plane = np.ascontiguousarray(q_u16).view(np.int16)
                 dqf_plane = np.zeros((24, 32), dtype=np.uint8)
-                dqf_plane[0, 0] = 2
+                dqf_plane[1, 5] = 2
                 data_vars[b_nm] = xr.DataArray(
                     q_plane,
                     dims=("y", "x"),
-                    attrs={"scale_factor": np.float32(sc_b), "add_offset": np.float32(off_b), "_FillValue": np.uint16(65535)},
+                    attrs={
+                        "scale_factor": np.float32(sc_b),
+                        "add_offset": np.float32(off_b),
+                        "_FillValue": np.int16(-1),
+                        "_Unsigned": "true",
+                    },
                 )
                 data_vars[d_nm] = xr.DataArray(dqf_plane, dims=("y", "x"))
             ds_synth = xr.Dataset(
@@ -907,9 +953,10 @@ def test_collector() -> None:
                 and ing_start == "2026-06-15T18:01:22Z"
                 and ing_plat == "G19"
                 and bool(np.isnan(ing_unp[:, 0, 0]).all())
-                and (cmp_rep["btd"]["C13_minus_C15"]["rmse"] is not None)
-                and float(cmp_rep["btd"]["C13_minus_C15"]["rmse"]) < 1.5,
-                f"out={ing_out.name} sv={ing_sv} start={ing_start} btd_rmse={cmp_rep['btd']['C13_minus_C15']['rmse']}",
+                and bool(np.isnan(ing_unp[:, 1, 1]).all())
+                and (cmp_rep["brightness_temp_diffs"]["C13_minus_C15"]["rmse"] is not None)
+                and float(cmp_rep["brightness_temp_diffs"]["C13_minus_C15"]["rmse"]) < 1.5,
+                f"out={ing_out.name} sv={ing_sv} start={ing_start} btd_rmse={cmp_rep['brightness_temp_diffs']['C13_minus_C15']['rmse']}",
             )
         except ImportError as exc:
             skip("Wave 3 R11 xarray/h5netcdf NetCDF ingest test", f"missing optional package: {exc.name}")
