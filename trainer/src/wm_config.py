@@ -135,3 +135,11 @@ FRAME_CACHE_MAX_GIB = float(env("WEATHER_ML_FRAME_CACHE_MAX_GIB", "40"))
 QUIET_TRAIN_STRIDE = max(1, int(env("WEATHER_ML_QUIET_TRAIN_STRIDE", "3")))
 QUIET_DOWNSAMPLE_AFTER_SAMPLES = max(0, int(env("WEATHER_ML_QUIET_DOWNSAMPLE_AFTER_SAMPLES", "8000")))
 
+# ---------------------------------------------------------------- retrain cadence & confirmation split (R6)
+# Scheduled daily task checks these triggers BEFORE unloading LM Studio ('triggered' vs 'always').
+RETRAIN_TRIGGER_MODE = (env("WEATHER_ML_RETRAIN_TRIGGER_MODE", "triggered") or "triggered").lower()
+RETRAIN_MAX_DAYS = float(env("WEATHER_ML_RETRAIN_MAX_DAYS", "7"))
+RETRAIN_MIN_NEW_WET_SAMPLES = max(1, int(env("WEATHER_ML_RETRAIN_MIN_NEW_WET_SAMPLES", "24")))
+RETRAIN_ON_NEW_HIST_EVENT = (env("WEATHER_ML_RETRAIN_ON_NEW_HIST_EVENT", "1") or "1").lower() not in ("0", "false", "no")
+
+

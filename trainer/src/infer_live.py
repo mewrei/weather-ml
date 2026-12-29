@@ -316,14 +316,20 @@ class Models:
             "checkpoint_source": active.get("source"),
             "promoted_run_id": active.get("run_id"),
             "promoted_utc": active.get("promoted_utc"),
+            "stage1_run_id": active.get("stage1_run_id") or active.get("run_id"),
+            "stage2_run_id": active.get("stage2_run_id") or active.get("run_id"),
+            "stage2_experimental": True,
         }
         try:
             bundle = tw.load_stage1_bundle(s1_dir)
             self.s1_bundle = bundle
             self.s1 = bundle["models"]
             self.feat_cols = bundle["feat_cols"]
+            if not self.meta.get("stage1_run_id"):
+                self.meta["stage1_run_id"] = (bundle.get("meta") or {}).get("run_id")
             self.meta["stage1_target_mode"] = bundle.get("target_mode")
             self.meta["stage1_schema_hash"] = bundle.get("schema_hash")
+            self.meta["stage1_multiscale_models"] = sorted(bundle.get("multiscale_models", {}))
             self.meta["stage1_prob_models"] = sorted(bundle.get("prob_models", {}))
             if not self.s1:
                 self.errors.append("no Stage 1 LightGBM models found")
@@ -342,7 +348,7 @@ class Models:
             self.g_std = np.asarray(ck["g_std"], np.float32)
             self.refl_scale = float(ck.get("refl_scale", tw.REFL_SCALE))
             self.prate_scale = float(ck.get("prate_scale", tw.PRATE_SCALE))
-            self.meta["stage2_run_id"] = ck.get("run_id")
+            self.meta["stage2_run_id"] = active.get("stage2_run_id") or ck.get("run_id")
             self.meta["stage2_epoch"] = ck.get("epoch")
             self.meta["stage2_out_channels"] = list(ck.get("out_channels", []))
         except Exception as e:
@@ -370,7 +376,12 @@ class Models:
         s1_files = sorted(s1_dir.glob("y_*.txt")) if s1_dir.is_dir() else []
         if s1_files:
             self.meta["stage1_mtime_utc"] = iso(dt.datetime.fromtimestamp(max(p.stat().st_mtime for p in s1_files), dt.timezone.utc).replace(tzinfo=None))
-        run_tag = self.meta.get("promoted_run_id") or self.meta.get("stage2_run_id") or self.meta.get("summary_run_id") or "legacy"
+        s1_rid = self.meta.get("stage1_run_id")
+        s2_rid = self.meta.get("stage2_run_id")
+        if s1_rid and s2_rid and s1_rid != s2_rid:
+            run_tag = f"s1:{s1_rid}+s2:{s2_rid}"
+        else:
+            run_tag = self.meta.get("promoted_run_id") or s1_rid or s2_rid or self.meta.get("summary_run_id") or "legacy"
         self.meta["model_version"] = f"{run_tag}@{self.meta.get('stage2_best_mtime_utc')}"
 
 
@@ -511,6 +522,10 @@ def forecast_slot(
     adv_fc_for_s1: dict | None = None
     if r0 is not None:
         r0_refl_val = max(0.0, float(r0["site_refl_max"]))
+        r0_5km_raw = tw._radar_box_max_dbz(r0, "5km")
+        r0_5km_val = float(r0_5km_raw) if math.isfinite(r0_5km_raw) else None
+        r0_25km_raw = tw._radar_box_max_dbz(r0, "25km")
+        r0_25km_val = float(r0_25km_raw) if math.isfinite(r0_25km_raw) else None
         r0_prate_raw = float(r0["site_prate_max"]) if "site_prate_max" in r0 else float("nan")
         r0_prate_val = max(0.0, r0_prate_raw) if math.isfinite(r0_prate_raw) else None
         r0_valid_frac = float(r0["site_refl_valid"]) if "site_refl_valid" in r0 else None
@@ -520,12 +535,16 @@ def forecast_slot(
             "slot_utc": iso(r0_slot),
             "lag_min": lag_min,
             "site_refl_max_t0": r0_refl_val,
+            "site_5km_refl_max_t0": r0_5km_val,
+            "site_25km_refl_max_t0": r0_25km_val,
             "site_refl_valid_t0": r0_valid_frac,
             "site_prate_max_t0": r0_prate_val,
             "resized": resized_stats,
         }
         rec["persistence"] = {
             "site_refl_max_t0": r0_refl_val,
+            "site_5km_refl_max_t0": r0_5km_val,
+            "site_25km_refl_max_t0": r0_25km_val,
             "site_prate_max_t0": r0_prate_val,
             "resized": resized_stats,
         }
@@ -542,6 +561,7 @@ def forecast_slot(
                 lag_min=lag_min or 0,
                 horizons=HORIZONS,
                 site_box_slices=site_box_resized(),
+                extra_box_slices=tw.extra_site_box_slices(),
                 km_per_px_y=km_y,
                 km_per_px_x=km_x,
                 refl_max_clip=tw.REFL_MAX_CLIP,
@@ -586,6 +606,8 @@ def forecast_slot(
             "slot_utc": None,
             "lag_min": None,
             "site_refl_max_t0": None,
+            "site_5km_refl_max_t0": None,
+            "site_25km_refl_max_t0": None,
             "site_refl_valid_t0": None,
             "site_prate_max_t0": None,
             "resized": None,
@@ -602,6 +624,7 @@ def forecast_slot(
 
     # ---- Stage 1 (shared row builder + zero-downtime retired-doy shim + strict schema guard)
     s1_out = {}
+    s1_ms_out = {}
     s1_prob_out = {}
     if models.s1_bundle is not None and models.s1:
         try:
@@ -638,11 +661,16 @@ def forecast_slot(
                     t0,
                 )
             else:
-                df_row = pd.DataFrame([row_for_bundle])
+                row_with_anchors = {**row_for_bundle, **tw.build_stage1_anchor_helpers(r0, adv_fc_for_s1)}
+                df_row = pd.DataFrame([row_with_anchors])
                 preds_df, probs_df = tw.predict_stage1_df(models.s1_bundle, df_row)
+                ms_preds_df = tw.predict_stage1_multiscale_df(models.s1_bundle, df_row)
                 for tgt, arr in preds_df.items():
                     if len(arr) and math.isfinite(float(arr[0])):
                         s1_out[tgt] = float(arr[0])
+                for tgt, arr in ms_preds_df.items():
+                    if len(arr) and math.isfinite(float(arr[0])):
+                        s1_ms_out[tgt] = float(arr[0])
                 for pname, arr in probs_df.items():
                     if len(arr) and math.isfinite(float(arr[0])):
                         s1_prob_out[pname] = float(arr[0])
@@ -651,11 +679,13 @@ def forecast_slot(
     else:
         anomaly("model_error", "error", {"stage": "stage1", "error": "Stage 1 bundle not loaded"}, t0)
     rec["stage1"] = s1_out
+    if s1_ms_out:
+        rec["stage1_multiscale"] = s1_ms_out
     if s1_prob_out:
         rec["stage1_prob"] = s1_prob_out
 
-    # ---- Stage 2
-    s2_out = {}
+    # ---- Stage 2 (experimental satellite-only U-Net until Wave 2c online track lands)
+    s2_out = {"experimental": True}
     pred_path = None
     if models.s2 is not None:
         try:
@@ -709,6 +739,8 @@ def forecast_slot(
     vals = {}
     for k, v in s1_out.items():
         vals[f"stage1.{k}"] = v
+    for k, v in s1_ms_out.items():
+        vals[f"stage1_multiscale.{k}"] = v
     for ch in ("refl_p30", "refl_p60"):
         if ch in s2_out:
             vals[f"stage2.{ch}.site_max"] = s2_out[ch]["site_max"]
@@ -903,6 +935,8 @@ def _resolve_issued_persistence(fc: dict) -> dict:
         slot = parse_iso(pai.get("slot_utc")) if avail else None
         lag = pai.get("lag_min") if avail else None
         refl = pai.get("site_refl_max_t0") if avail else None
+        refl_5km = pai.get("site_5km_refl_max_t0") if avail else None
+        refl_25km = pai.get("site_25km_refl_max_t0") if avail else None
         prate = pai.get("site_prate_max_t0") if avail else None
         resized_site_max = ((pai.get("resized") or {}).get("site_max")) if avail else None
     else:
@@ -911,6 +945,8 @@ def _resolve_issued_persistence(fc: dict) -> dict:
         slot = parse_iso(fc.get("mrms_persistence_slot_utc"))
         lag = fc.get("mrms_persistence_lag_min")
         refl = legacy_p.get("site_refl_max_t0")
+        refl_5km = legacy_p.get("site_5km_refl_max_t0")
+        refl_25km = legacy_p.get("site_25km_refl_max_t0")
         prate = legacy_p.get("site_prate_max_t0")
         resized_site_max = (legacy_p.get("resized") or {}).get("site_max")
         avail = (refl is not None and math.isfinite(float(refl))) or (slot is not None)
@@ -922,6 +958,8 @@ def _resolve_issued_persistence(fc: dict) -> dict:
         "slot": slot,
         "lag_min": int(lag) if lag is not None else None,
         "site_refl_max_t0": float(refl) if (refl is not None and math.isfinite(float(refl))) else None,
+        "site_5km_refl_max_t0": float(refl_5km) if (refl_5km is not None and math.isfinite(float(refl_5km))) else None,
+        "site_25km_refl_max_t0": float(refl_25km) if (refl_25km is not None and math.isfinite(float(refl_25km))) else None,
         "site_prate_max_t0": float(prate) if (prate is not None and math.isfinite(float(prate))) else None,
         "resized_site_max": float(resized_site_max) if (resized_site_max is not None and math.isfinite(float(resized_site_max))) else None,
     }
@@ -952,6 +990,21 @@ def _resolve_issued_advection(fc: dict) -> dict:
         "motion": aai.get("motion") if isinstance(aai.get("motion"), dict) else None,
         "site": clean_site,
         "resized": aai.get("resized") if isinstance(aai.get("resized"), dict) else {},
+    }
+
+
+def _prob_brier_entry(pv: float, actual_val: float | None, persist_val: float | None, advect_val: float | None, thr_dbz: float) -> dict | None:
+    if actual_val is None or not math.isfinite(float(actual_val)):
+        return None
+    y_bin = 1.0 if float(actual_val) >= float(thr_dbz) else 0.0
+    p_bin = (1.0 if float(persist_val) >= float(thr_dbz) else 0.0) if (persist_val is not None and math.isfinite(float(persist_val))) else None
+    a_bin = (1.0 if float(advect_val) >= float(thr_dbz) else 0.0) if (advect_val is not None and math.isfinite(float(advect_val))) else None
+    return {
+        "prob": float(pv),
+        "actual_exceeded": bool(y_bin > 0.5),
+        "brier": (float(pv) - y_bin) ** 2,
+        "persist_brier": ((p_bin - y_bin) ** 2) if p_bin is not None else None,
+        "advect_brier": ((a_bin - y_bin) ** 2) if a_bin is not None else None,
     }
 
 
@@ -1006,12 +1059,28 @@ def score_pending(mrms) -> list[dict]:
                 continue
 
             actual = max(0.0, float(rt["site_refl_max"]))
+            act_5km_raw = tw._radar_box_max_dbz(rt, "5km")
+            actual_5km = float(act_5km_raw) if math.isfinite(act_5km_raw) else None
+            act_25km_raw = tw._radar_box_max_dbz(rt, "25km")
+            actual_25km = float(act_25km_raw) if math.isfinite(act_25km_raw) else None
+
             # Score primary skill strictly against persistence_as_issued & advection_as_issued
             # (never substitute fresher mrms[t0] arriving after forecast issue time).
             persist = issued_p["site_refl_max_t0"]
             if persist is None and issued_p["available"] and r_issued is not None:
                 persist = max(0.0, float(r_issued["site_refl_max"]))
+            persist_5km = issued_p["site_5km_refl_max_t0"]
+            if persist_5km is None and issued_p["available"] and r_issued is not None:
+                p5_raw = tw._radar_box_max_dbz(r_issued, "5km")
+                persist_5km = float(p5_raw) if math.isfinite(p5_raw) else None
+            persist_25km = issued_p["site_25km_refl_max_t0"]
+            if persist_25km is None and issued_p["available"] and r_issued is not None:
+                p25_raw = tw._radar_box_max_dbz(r_issued, "25km")
+                persist_25km = float(p25_raw) if math.isfinite(p25_raw) else None
+
             adv_refl = issued_adv["site"].get(f"site_refl_max_{h}") if issued_adv["available"] else None
+            adv_5km = issued_adv["site"].get(f"site_5km_refl_max_{h}") if issued_adv["available"] else None
+            adv_25km = issued_adv["site"].get(f"site_25km_refl_max_{h}") if issued_adv["available"] else None
             adv_prate = issued_adv["site"].get(f"site_prate_max_{h}") if issued_adv["available"] else None
             true_t0_refl = (
                 max(0.0, float(r_true_t0["site_refl_max"]))
@@ -1040,17 +1109,27 @@ def score_pending(mrms) -> list[dict]:
                 "model_version": (fc.get("model") or {}).get("model_version"),
                 "forecast_reason": fc.get("reason"),
                 "actual_site_refl_max": actual,
+                "actual_site_5km_refl_max": actual_5km,
+                "actual_site_25km_refl_max": actual_25km,
                 "persistence_site_refl_max_t0": persist,
+                "persistence_site_5km_refl_max_t0": persist_5km,
+                "persistence_site_25km_refl_max_t0": persist_25km,
                 "persistence_available_at_issue": issued_p["available"],
                 "persistence_slot_utc": iso(issued_p["slot"]),
                 "mrms_persistence_lag_min": issued_p["lag_min"],
                 "advection_site_refl_max": adv_refl,
+                "advection_site_5km_refl_max": adv_5km,
+                "advection_site_25km_refl_max": adv_25km,
                 "advection_available_at_issue": issued_adv["available"],
                 "advection_motion": issued_adv["motion"],
                 "diagnostic_true_t0_site_refl_max": true_t0_refl,
             }
             s1 = fc.get("stage1") or {}
+            s1_ms = fc.get("stage1_multiscale") or {}
             srec["stage1_refl"] = err_block(s1.get(f"y_refl_{h}"), actual, persist, advect=adv_refl)
+            if s1_ms:
+                srec["stage1_refl_5km"] = err_block(s1_ms.get(f"y_refl_5km_{h}"), actual_5km, persist_5km, advect=adv_5km)
+                srec["stage1_refl_25km"] = err_block(s1_ms.get(f"y_refl_25km_{h}"), actual_25km, persist_25km, advect=adv_25km)
             s1p = fc.get("stage1_prob") or {}
             if s1p:
                 prob_blk = {}
@@ -1058,17 +1137,42 @@ def score_pending(mrms) -> list[dict]:
                     pk = f"prob_refl{thr_i}_{h}"
                     pv = s1p.get(pk)
                     if pv is not None and math.isfinite(float(pv)):
-                        y_bin = 1.0 if actual >= float(thr_i) else 0.0
-                        p_bin = (1.0 if float(persist) >= float(thr_i) else 0.0) if (persist is not None and math.isfinite(float(persist))) else None
-                        a_bin = (1.0 if float(adv_refl) >= float(thr_i) else 0.0) if (adv_refl is not None and math.isfinite(float(adv_refl))) else None
-                        entry = {
-                            "prob": float(pv),
-                            "actual_exceeded": bool(y_bin > 0.5),
-                            "brier": (float(pv) - y_bin) ** 2,
-                            "persist_brier": ((p_bin - y_bin) ** 2) if p_bin is not None else None,
-                            "advect_brier": ((a_bin - y_bin) ** 2) if a_bin is not None else None,
-                        }
-                        prob_blk[pk] = entry
+                        entry = _prob_brier_entry(float(pv), actual, persist, adv_refl, float(thr_i))
+                        if entry is not None:
+                            prob_blk[pk] = entry
+                    pk25 = f"prob_refl{thr_i}_25km_{h}"
+                    pv25 = s1p.get(pk25)
+                    if pv25 is not None and math.isfinite(float(pv25)):
+                        entry25 = _prob_brier_entry(float(pv25), actual_25km, persist_25km, adv_25km, float(thr_i))
+                        if entry25 is not None:
+                            prob_blk[pk25] = entry25
+                if h == 60 and "prob_precip_site_60" in s1p and s1p["prob_precip_site_60"] is not None:
+                    pv_p60 = float(s1p["prob_precip_site_60"])
+                    if math.isfinite(pv_p60):
+                        win_5km_vals: list[float] = []
+                        for off_f in tw.RADAR_FWD_OFFSETS:
+                            ts_f = t0 + dt.timedelta(minutes=off_f)
+                            if ts_f in mrms:
+                                try:
+                                    rf = rt if off_f == 60 else tw.cached_radar(mrms[ts_f], "mrms")
+                                    vf = tw._radar_box_max_dbz(rf, "5km")
+                                    if math.isfinite(vf):
+                                        win_5km_vals.append(float(vf))
+                                except Exception:
+                                    pass
+                        act_max60_5km = max(win_5km_vals) if win_5km_vals else actual_5km
+                        adv_5km_cands = [
+                            float(v)
+                            for v in (
+                                issued_adv["site"].get("site_5km_refl_max_30"),
+                                issued_adv["site"].get("site_5km_refl_max_60"),
+                            )
+                            if issued_adv["available"] and v is not None and math.isfinite(float(v))
+                        ]
+                        adv_max60_5km = max(adv_5km_cands) if adv_5km_cands else None
+                        entry_p60 = _prob_brier_entry(pv_p60, act_max60_5km, persist_5km, adv_max60_5km, 20.0)
+                        if entry_p60 is not None:
+                            prob_blk["prob_precip_site_60"] = entry_p60
                 if prob_blk:
                     srec["stage1_prob"] = prob_blk
             if "site_prate_max" in rt and math.isfinite(float(rt["site_prate_max"])):
@@ -1732,6 +1836,39 @@ def rollup(
     a24 = recent(anomalies, "timestamp_utc")
 
     def horizon_metrics(rh: list[dict], h: int, *, include_bootstrap: bool = True) -> dict:
+        prob_map = {
+            f"prob_refl20_{h}": _agg_prob(
+                rh,
+                f"prob_refl20_{h}",
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
+            f"prob_refl35_{h}": _agg_prob(
+                rh,
+                f"prob_refl35_{h}",
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
+            f"prob_refl20_25km_{h}": _agg_prob(
+                rh,
+                f"prob_refl20_25km_{h}",
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
+            f"prob_refl35_25km_{h}": _agg_prob(
+                rh,
+                f"prob_refl35_25km_{h}",
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
+        }
+        if h == 60:
+            prob_map["prob_precip_site_60"] = _agg_prob(
+                rh,
+                "prob_precip_site_60",
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            )
         return {
             "n": len(rh),
             "effective_lead_min": _agg_effective_lead(rh),
@@ -1743,9 +1880,30 @@ def rollup(
                 min_n_paired=min_n_paired_for_skill,
                 include_bootstrap=include_bootstrap,
             ),
+            "stage1_site_refl_5km": _agg(
+                rh,
+                lambda r: (r.get("stage1_refl_5km") or {}).get("abs_err"),
+                lambda r: (r.get("stage1_refl_5km") or {}).get("persist_abs_err"),
+                lambda r: (r.get("stage1_refl_5km") or {}).get("advect_abs_err"),
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
+            "stage1_site_refl_25km": _agg(
+                rh,
+                lambda r: (r.get("stage1_refl_25km") or {}).get("abs_err"),
+                lambda r: (r.get("stage1_refl_25km") or {}).get("persist_abs_err"),
+                lambda r: (r.get("stage1_refl_25km") or {}).get("advect_abs_err"),
+                min_n_paired=min_n_paired_for_skill,
+                include_bootstrap=include_bootstrap,
+            ),
             "stage1_site_categorical": _agg_site_categorical(
                 rh,
                 "stage1_refl",
+                min_n_paired=min_n_paired_for_skill,
+            ),
+            "stage1_site_25km_categorical": _agg_site_categorical(
+                rh,
+                "stage1_refl_25km",
                 min_n_paired=min_n_paired_for_skill,
             ),
             "stage1_site_prate": _agg(
@@ -1756,20 +1914,7 @@ def rollup(
                 min_n_paired=min_n_paired_for_skill,
                 include_bootstrap=include_bootstrap,
             ),
-            "stage1_prob": {
-                f"prob_refl20_{h}": _agg_prob(
-                    rh,
-                    f"prob_refl20_{h}",
-                    min_n_paired=min_n_paired_for_skill,
-                    include_bootstrap=include_bootstrap,
-                ),
-                f"prob_refl35_{h}": _agg_prob(
-                    rh,
-                    f"prob_refl35_{h}",
-                    min_n_paired=min_n_paired_for_skill,
-                    include_bootstrap=include_bootstrap,
-                ),
-            },
+            "stage1_prob": prob_map,
             "stage2_site_refl": _agg(
                 rh,
                 lambda r: (r.get("stage2_refl") or {}).get("abs_err"),
@@ -1853,6 +1998,7 @@ def rollup(
                 "issue_delay_min",
                 "effective_lead_min",
                 "stage1",
+                "stage1_multiscale",
                 "stage1_prob",
                 "stage1_absent_columns",
                 "stage1_nan_columns",
@@ -1866,7 +2012,10 @@ def rollup(
             )
         }
         s2 = latest_forecast.get("stage2") or {}
-        lf["stage2"] = {k: s2.get(k) for k in ("refl_p30", "refl_p60", "prate_p30", "forward_s")}
+        lf["stage2"] = {
+            "experimental": True,
+            **{k: s2.get(k) for k in ("refl_p30", "refl_p60", "prate_p30", "forward_s")},
+        }
     kinds = {}
     for a in anomalies:
         kinds[a.get("kind")] = kinds.get(a.get("kind"), 0) + 1
@@ -1874,6 +2023,8 @@ def rollup(
         "last_run_local": dt.datetime.now().isoformat(timespec="seconds"),
         "last_run_utc": iso(now),
         "status": status,
+        "stage2_experimental": True,
+        "primary_metric_spec": tw.PRIMARY_SUCCESS_METRIC,
         "min_n_paired_for_skill": int(min_n_paired_for_skill),
         **extra,
         "forecasts_total": len(forecasts),

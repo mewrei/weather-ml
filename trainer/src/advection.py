@@ -120,7 +120,14 @@ def _bilinear_sample_with_validity(
         + w10 * clean[y1, x0]
         + w11 * clean[y1, x1]
     )
-    out = np.where(vsum >= 0.5, fsum / np.maximum(vsum, 1e-6), np.nan).astype(np.float32)
+    if oob_mode == "zero":
+        # Smoothly taper partial/outside-coverage departure points toward 0.0 clear air
+        # rather than returning NaN and falling back to unshifted t0 border echoes.
+        # Intentional: unseen inflow is assumed to be clear air (0 dBZ); this biases the advection
+        # baseline low (never fabricates echoes) near coverage edges and is applied only to in-coverage output pixels.
+        out = np.where(vsum >= 0.5, fsum / np.maximum(vsum, 1e-6), fsum).astype(np.float32)
+    else:
+        out = np.where(vsum >= 0.5, fsum / np.maximum(vsum, 1e-6), np.nan).astype(np.float32)
     return out, vsum
 
 
@@ -450,10 +457,10 @@ def advect_grid(
         dep_y = yy - np.float32(dt_f * float(vy_px_per_min))
         dep_x = xx - np.float32(dt_f * float(vx_px_per_min))
 
-    sampled, vsum = _bilinear_sample_with_validity(a, dep_y, dep_x, oob_mode="zero")
-    # Preserve exact finite pixel domain of `field`: out-of-domain inflow uses 0.0 clear air
-    # (`vsum >= 0.5`), while internal uncovered NaN holes (e.g. outside NEXRAD 300 km range) fall back to t0.
-    merged = np.where(cov, np.where(vsum >= 0.5, sampled, a), np.nan).astype(np.float32)
+    sampled, _vsum = _bilinear_sample_with_validity(a, dep_y, dep_x, oob_mode="zero")
+    # Preserve exact finite pixel domain of `field`: out-of-domain and outside-coverage inflow
+    # tapers cleanly to 0.0 clear air without pinning unshifted t0 echoes along NaN range borders.
+    merged = np.where(cov, sampled, np.nan).astype(np.float32)
     if clip_min is not None or clip_max is not None:
         lo = -np.inf if clip_min is None else float(clip_min)
         hi = np.inf if clip_max is None else float(clip_max)
@@ -521,6 +528,7 @@ def forecast_advection_from_radar(
     lag_min: int | float | None = 0,
     horizons: tuple[int, ...] = (30, 60),
     site_box_slices: tuple[slice, slice],
+    extra_box_slices: dict[str, tuple[slice, slice]] | None = None,
     km_per_px_y: float,
     km_per_px_x: float,
     refl_max_clip: float = 85.0,
@@ -558,6 +566,15 @@ def forecast_advection_from_radar(
             site_only[f"site_refl_max_{h}"] = s_refl
             site_only[f"resized_site_prate_max_{h}"] = s_pr
             site_only[f"site_prate_max_{h}"] = s_pr
+            for tag in (extra_box_slices or {}):
+                nat_k = f"site_{tag}_refl_max"
+                sv = (
+                    max(0.0, min(float(refl_max_clip), float(r0[nat_k])))
+                    if (nat_k in r0 and math.isfinite(float(r0[nat_k])))
+                    else s_refl
+                )
+                site_only[f"resized_site_{tag}_refl_max_{h}"] = sv
+                site_only[f"site_{tag}_refl_max_{h}"] = sv
         return {
             "available": s_refl is not None,
             "lag_min": lag_i,
@@ -601,6 +618,17 @@ def forecast_advection_from_radar(
         if ("site_refl_max" in r0 and math.isfinite(float(r0["site_refl_max"])))
         else r0_res_max
     )
+    extra_r0_stats: dict[str, tuple[tuple[slice, slice], float | None, float | None]] = {}
+    for tag, (rs_x, cs_x) in (extra_box_slices or {}).items():
+        xb = r0_refl[rs_x, cs_x]
+        x_res = float(np.nanmax(xb)) if np.isfinite(xb).any() else None
+        nat_k = f"site_{tag}_refl_max"
+        x_nat = (
+            max(0.0, float(r0[nat_k]))
+            if (nat_k in r0 and math.isfinite(float(r0[nat_k])))
+            else x_res
+        )
+        extra_r0_stats[tag] = ((rs_x, cs_x), x_nat, x_res)
 
     has_prate = "prate" in r0
     r0_prate = None
@@ -626,6 +654,13 @@ def forecast_advection_from_radar(
         site[f"site_refl_max_{h}"] = reconcile_site_box_max(
             r0_nat_max, r0_res_max, adv_res_max, clip_min=0.0, clip_max=refl_max_clip
         )
+        for tag, ((rs_x, cs_x), x_nat, x_res) in extra_r0_stats.items():
+            adv_xb = g_refl[rs_x, cs_x]
+            adv_x_res = float(np.nanmax(adv_xb)) if np.isfinite(adv_xb).any() else None
+            site[f"resized_site_{tag}_refl_max_{h}"] = adv_x_res
+            site[f"site_{tag}_refl_max_{h}"] = reconcile_site_box_max(
+                x_nat, x_res, adv_x_res, clip_min=0.0, clip_max=refl_max_clip
+            )
         if r0_prate is not None:
             g_pr = advect_grid(r0_prate, vy, vx, extrap_min, clip_min=0.0, clip_max=None)
             grids[f"prate_p{h}"] = g_pr

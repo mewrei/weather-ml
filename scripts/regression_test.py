@@ -82,6 +82,44 @@ def run_py(args: list[str], env: dict[str, str], cwd: Path | None = None) -> sub
     )
 
 
+def run_baseline_copy_train(extra_args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Train a candidate whose Stage 1 residual is identically 0, so it copies the advection anchor.
+
+    A tie with advection/persistence is a deterministic Stage 1 baseline rejection, independent of OS.
+    """
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(TRAINER_SRC)!r})\n"
+        "import numpy as np\n"
+        "import lightgbm as lgb\n"
+        "_Booster = lgb.Booster\n"
+        "class _ZeroBooster(_Booster):\n"
+        "    def predict(self, data, *a, **kw):\n"
+        "        n = len(data) if hasattr(data, '__len__') else 1\n"
+        "        return np.zeros(n, dtype=float)\n"
+        "lgb.Booster = _ZeroBooster\n"
+        "_R = lgb.LGBMRegressor\n"
+        "class _ZR(_R):\n"
+        "    def predict(self, X, *a, **kw):\n"
+        "        return np.zeros(len(X), dtype=float)\n"
+        "lgb.LGBMRegressor = _ZR\n"
+        "import train_weather as tw\n"
+        f"sys.argv = ['train_weather.py', *{extra_args!r}]\n"
+        "raise SystemExit(tw.main())\n"
+    )
+    return run_py(["-c", code], env)
+
+
+def _rejection_names_baseline_or_bss(prom: dict) -> bool:
+    reasons = [
+        *(prom.get("stage1_rejection_reasons") or []),
+        *(prom.get("stage2_rejection_reasons") or []),
+        str(prom.get("reason") or ""),
+    ]
+    blob = " ".join(str(r) for r in reasons).lower()
+    return any(tok in blob for tok in ("does not beat advection", "does not beat persistence", "primary_bss", "baseline"))
+
+
 # ---------------------------------------------------------------- wm_config
 def test_wm_config() -> None:
     env = apply_synth_env()
@@ -984,6 +1022,108 @@ def test_trainer() -> None:
             str(reseeded_doc),
         )
 
+        # 3c. reseed/prune must not keep incumbent train/val groups, and unknown provenance refuses reseed
+        ckpt_leg = tdir / "ckpts_legacy_reseed"
+        ckpt_leg.mkdir(parents=True, exist_ok=True)
+        (ckpt_leg / "s1").mkdir()
+        (ckpt_leg / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(
+            ckpt_leg / "current.json",
+            {
+                "run_id": "legacy_r1",
+                "stage1_dir": "s1",
+                "stage2_best": "s2.pt",
+                "train_groups": ["ev_storm_a", "ev_storm_b", "live_2026-06-01"],
+                "val_groups": ["ev_storm_c"],
+            },
+        )
+        tw.atomic_write_json(ckpt_leg / "benchmark_groups.json", {"groups": ["ev_storm_a", "live_2026-06-02"]})
+        _trl, _val, bml, _notel, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_leg, persist_benchmark=True, reseed_benchmark=True
+        )
+        bml_g = {s["group"] for s in bml}
+        check(
+            "legacy current.json top-level train/val groups are excluded from --reseed-benchmark",
+            bml_g and not (bml_g & {"ev_storm_a", "ev_storm_b", "ev_storm_c", "live_2026-06-01"}),
+            str(bml_g),
+        )
+
+        ckpt_unk = tdir / "ckpts_unknown_reseed"
+        ckpt_unk.mkdir(parents=True, exist_ok=True)
+        (ckpt_unk / "s1").mkdir()
+        (ckpt_unk / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(ckpt_unk / "current.json", {"run_id": "unk", "stage1_dir": "s1", "stage2_best": "s2.pt"})
+        tw.atomic_write_json(ckpt_unk / "benchmark_groups.json", {"groups": ["live_2026-06-02"]})
+        before_unk = (ckpt_unk / "benchmark_groups.json").read_text(encoding="utf-8")
+        _tru, _vau, bmu, _noteu, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_unk, persist_benchmark=True, reseed_benchmark=True
+        )
+        check(
+            "reseed with unknown incumbent provenance keeps the existing benchmark file",
+            {s["group"] for s in bmu} == {"live_2026-06-02"}
+            and (ckpt_unk / "benchmark_groups.json").read_text(encoding="utf-8") == before_unk,
+            str({s["group"] for s in bmu}),
+        )
+
+        ckpt_fb = tdir / "ckpts_reseed_fallback"
+        ckpt_fb.mkdir(parents=True, exist_ok=True)
+        (ckpt_fb / "s1").mkdir()
+        (ckpt_fb / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(
+            ckpt_fb / "current.json",
+            {
+                "run_id": "fb",
+                "stage1_dir": "s1",
+                "stage2_best": "s2.pt",
+                "train_groups": ["ev_storm_a", "ev_storm_b", "ev_storm_c", "live_2026-06-01", "live_2026-06-02"],
+                "val_groups": ["live_2026-06-03"],
+            },
+        )
+        tw.atomic_write_json(ckpt_fb / "benchmark_groups.json", {"groups": ["ev_storm_a", "ev_storm_d"]})
+        _trf, _vaf, bmf, _notef, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_fb, persist_benchmark=True, reseed_benchmark=True
+        )
+        bmf_g = {s["group"] for s in bmf}
+        saved_fb = __import__("json").loads((ckpt_fb / "benchmark_groups.json").read_text(encoding="utf-8"))
+        check(
+            "reseed fallback drops leaked incumbent training groups instead of preserving them",
+            "ev_storm_a" not in bmf_g and "ev_storm_a" not in (saved_fb.get("groups") or []),
+            str({"bench": sorted(bmf_g), "saved": saved_fb}),
+        )
+
+        ckpt_pr = tdir / "ckpts_prune_all"
+        ckpt_pr.mkdir(parents=True, exist_ok=True)
+        (ckpt_pr / "s1").mkdir()
+        (ckpt_pr / "s2.pt").write_bytes(b"x")
+        tw.atomic_write_json(
+            ckpt_pr / "current.json",
+            {
+                "run_id": "pr",
+                "stage1_dir": "s1",
+                "stage2_best": "s2.pt",
+                "train_groups": ["ev_storm_a", "ev_storm_b"],
+                "val_groups": ["live_2026-06-01"],
+            },
+        )
+        tw.atomic_write_json(ckpt_pr / "benchmark_groups.json", {"groups": ["ev_storm_a", "ev_storm_b"]})
+        _trp2, _vap2, bmp2, notep2, _ = tw.split_samples(
+            fake_samples, radar_arr=fake_radar, ckpt_dir=ckpt_pr, persist_benchmark=True
+        )
+        bmp2_g = {s["group"] for s in bmp2}
+        check(
+            "prune removes an all-leaked benchmark and does not keep those groups beside grown clean ones",
+            "ev_storm_a" not in bmp2_g and "ev_storm_b" not in bmp2_g,
+            str(bmp2_g),
+        )
+        warn_clean = tw.benchmark_bootstrap_warning(bmp2_g or ["only"], set(), min_groups=tw.PROMOTION_BOOTSTRAP_MIN_GROUPS)
+        check(
+            "clean benchmark below the paired-bootstrap minimum is surfaced",
+            (len(bmp2_g) >= tw.PROMOTION_BOOTSTRAP_MIN_GROUPS and warn_clean is None)
+            or (warn_clean is not None and "clean_benchmark_below_bootstrap_min" in warn_clean)
+            or (len(bmp2_g) < tw.PROMOTION_BOOTSTRAP_MIN_GROUPS and "clean_benchmark_below_bootstrap_min" in notep2),
+            str({"bench": sorted(bmp2_g), "note": notep2, "warn": warn_clean}),
+        )
+
         # 4. prune_run_dirs never deletes active or rollback run_ids
         runs_dir = ckpt_tmp / "runs"
         for rid in ("20260101_050000", "20260102_050000", "20260103_050000", "20260104_050000",
@@ -1865,6 +2005,32 @@ def test_trainer() -> None:
                 f"rc={daily_res.returncode} lms={lms_calls_daily!r} err={daily_res.stderr!r}",
             )
 
+            # 17d. Live PowerShell Get-WeatherMlLogDir and watchdog_training_lock.ps1 honor WEATHER_ML_LOGS override (PR #7 nitpick #5)
+            custom_ps_logs = ps_root / "custom_ps_logs_override"
+            ps_env_logs = dict(ps_env)
+            ps_env_logs["WEATHER_ML_LOGS"] = str(custom_ps_logs)
+            pr_logdir = subprocess.run(
+                [
+                    ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                    f". '{load_env_ps1}'; Get-WeatherMlLogDir",
+                ],
+                env=ps_env_logs, capture_output=True, text=True, timeout=30,
+            )
+            resolved_ps_logdir = pr_logdir.stdout.strip().splitlines()[-1].strip() if pr_logdir.returncode == 0 and pr_logdir.stdout.strip() else ""
+            ps_lock.write_text("2147483640\n", encoding="ascii")
+            wd_logs_res = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "watchdog_training_lock.ps1")],
+                env=ps_env_logs, capture_output=True, text=True, timeout=45,
+            )
+            check(
+                "PowerShell Get-WeatherMlLogDir and watchdog_training_lock.ps1 write heartbeats under custom WEATHER_ML_LOGS",
+                pr_logdir.returncode == 0
+                and Path(resolved_ps_logdir).resolve() == custom_ps_logs.resolve()
+                and wd_logs_res.returncode == 0
+                and (custom_ps_logs / "heartbeat_lock_watchdog.json").is_file(),
+                f"resolved={resolved_ps_logdir!r} rc={wd_logs_res.returncode} err={wd_logs_res.stderr!r}",
+            )
+
         # 18. Wave 2a.1 semi-Lagrangian radar advection baseline (motion recovery, lag-10 extrapolation, pixel parity, paired rollup)
         import advection as wm_adv
 
@@ -1952,6 +2118,26 @@ def test_trainer() -> None:
             adv_clear["motion"]["speed_kmh"] == 0.0
             and abs(float(adv_clear["site"]["site_refl_max_30"]) - 3.5) < 1e-5,
             str(adv_clear),
+        )
+
+        # Internal NaN range-hole border test (PR #7 nitpick #6): oob_mode='zero' must NOT pin unshifted t0 echoes along NaN borders
+        g_hole = np.zeros((gh, gw), dtype=np.float32)
+        g_hole[60:80, 70:90] = np.nan
+        g_hole[62:78, 90:97] = 48.0  # convective core immediately downwind (east) of the NaN range hole
+        out_hole = wm_adv.advect_grid(
+            g_hole,
+            np.zeros((gh, gw), dtype=np.float32),
+            np.full((gh, gw), 0.50, dtype=np.float32),  # +15 px east over 30 min -> departure points for cols 90..96 fall inside NaN hole!
+            30.0,
+            clip_min=0.0,
+            clip_max=85.0,
+        )
+        check(
+            "advection oob_mode='zero' tapers departure points entering internal NaN range holes to 0 dBZ instead of pinning t0 ghost echoes",
+            np.array_equal(np.isnan(out_hole), np.isnan(g_hole))
+            and float(np.nanmax(out_hole[62:78, 90:97])) == 0.0
+            and float(np.nanmax(out_hole[62:78, 104:113])) > 40.0,
+            f"border_max={float(np.nanmax(out_hole[62:78, 90:97])):.2f} shifted_max={float(np.nanmax(out_hole[62:78, 104:113])):.2f}",
         )
 
         # Stage 2 nexrad_gridded NaN range-mask pixel parity between persistence and advection baselines
@@ -2859,6 +3045,506 @@ def test_trainer() -> None:
         except ImportError:
             skip("Wave 2a.4 R10 LazyGoesFrameStore & size-cache tests", "torch not installed")
 
+        # 23. Wave 2b (R5 multi-scale targets, primary scorecard & regime eval + R6 decoupled promotion, confirmation split & retrain gate)
+        check("Wave 2b R5 radar cache prefix bumped to v6_", tw.RADAR_CACHE_PREFIX.startswith("v6_"), tw.RADAR_CACHE_PREFIX)
+        li5, lo5 = tw.site_box_indices_km(5.0)
+        li25, lo25 = tw.site_box_indices_km(25.0)
+        li50, lo50 = tw.site_box_indices()
+        rs5, cs5 = tw.resized_box_slices_km(5.0)
+        check(
+            "Wave 2b R5 site_box_indices_km(5.0) and resized_box_slices_km(5.0) guarantee >=1 cell even on coarse grids",
+            len(li5) >= 1
+            and len(lo5) >= 1
+            and ((rs5.stop or 0) - (rs5.start or 0)) >= 1
+            and ((cs5.stop or 0) - (cs5.start or 0)) >= 1,
+            f"li5={len(li5)} lo5={len(lo5)} rs5={rs5} cs5={cs5}",
+        )
+        old_fc_23 = tw.FRAME_CACHE
+        try:
+            w2b_dir = tdir / "wave2b_tests"
+            tw.FRAME_CACHE = w2b_dir / "fcache"
+            ms_mrms_path = w2b_dir / "concentric_mrms.npz"
+            ms_mrms_path.parent.mkdir(parents=True, exist_ok=True)
+            refl_conc = np.full((tw.NLAT, tw.NLON), 5.0, dtype=np.float16)
+            refl_conc[np.ix_(li5, lo5)] = np.float16(15.0)
+            i25_only = [i for i in li25 if i not in set(li5)]
+            i50_only = [i for i in li50 if i not in set(li25)]
+            if i25_only and i50_only:
+                refl_conc[i25_only[0], lo25[len(lo25) // 2]] = np.float16(36.0)
+                refl_conc[i50_only[0], lo50[len(lo50) // 2]] = np.float16(52.0)
+                np.savez_compressed(
+                    ms_mrms_path,
+                    reflectivity=refl_conc,
+                    precip_rate=np.zeros((tw.NLAT, tw.NLON), dtype=np.float16),
+                    missing=np.array([], dtype=str),
+                )
+                r_conc = tw.cached_radar(ms_mrms_path, "mrms")
+                adv_conc = wm_adv.forecast_advection_from_radar(
+                    r_conc,
+                    r_conc,
+                    dt_motion_min=10.0,
+                    lag_min=0,
+                    horizons=(30, 60),
+                    site_box_slices=tw.resized_site_box_slices(),
+                    extra_box_slices=tw.extra_site_box_slices(),
+                    km_per_px_y=2.0,
+                    km_per_px_x=2.0,
+                )
+                check(
+                    "Wave 2b R5 cached_radar(v6_) and forecast_advection_from_radar preserve distinct 5 km, 25 km, and 50 km site maxima",
+                    abs(float(r_conc["site_5km_refl_max"]) - 15.0) < 1e-2
+                    and abs(float(r_conc["site_25km_refl_max"]) - 36.0) < 1e-2
+                    and abs(float(r_conc["site_refl_max"]) - 52.0) < 1e-2
+                    and abs(float(adv_conc["site"]["site_5km_refl_max_30"]) - 15.0) < 1e-2
+                    and abs(float(adv_conc["site"]["site_25km_refl_max_30"]) - 36.0) < 1e-2,
+                    str({k: r_conc.get(k) for k in ("site_5km_refl_max", "site_25km_refl_max", "site_refl_max")}),
+                )
+
+            # 23b. build_primary_scorecard tier selection + load_group_regimes
+            sc_main = tw.build_primary_scorecard({
+                "exceedance": {
+                    "prob_refl35_25km_30": {"positives": 8, "brier": 0.08, "brier_skill_vs_advection": 0.15, "brier_skill_vs_persistence": 0.25},
+                    "prob_refl35_25km_60": {"positives": 7, "brier": 0.10, "brier_skill_vs_advection": 0.20, "brier_skill_vs_persistence": 0.30},
+                    "prob_precip_site_60": {"positives": 12, "brier": 0.11, "brier_skill_vs_advection": 0.18, "brier_skill_vs_persistence": 0.22, "csi": 0.45},
+                },
+                "multiscale_targets": {
+                    "y_refl_25km_30": {"rmse": 6.2, "wet_only": {"rmse": 8.4}, "csi20": {"csi": 0.55}, "csi35": {"csi": 0.40}},
+                },
+            })
+            sc_fb = tw.build_primary_scorecard({
+                "exceedance": {
+                    "prob_refl35_25km_30": {"positives": 0, "brier": 0.01},
+                    "prob_refl35_25km_60": {"positives": 0, "brier": 0.01},
+                    "prob_refl20_25km_30": {"positives": 6, "brier": 0.09, "brier_skill_vs_advection": 0.12},
+                    "prob_refl20_25km_60": {"positives": 5, "brier": 0.11, "brier_skill_vs_advection": 0.16},
+                },
+            })
+            check(
+                "Wave 2b R5 build_primary_scorecard computes locked-in 25 km 35 dBZ BSS vs advection and falls back to 20 dBZ when 35 dBZ has 0 positives",
+                sc_main["active_tier"] == "25km_35dbz"
+                and abs(float(sc_main["primary_bss_vs_advection"]) - 0.175) < 1e-6
+                and sc_main["stage2_experimental"]["experimental"] is True
+                and sc_fb["active_tier"] == "25km_20dbz_fallback"
+                and abs(float(sc_fb["primary_bss_vs_advection"]) - 0.14) < 1e-6,
+                str({"main": sc_main["active_tier"], "fb": sc_fb["active_tier"]}),
+            )
+
+            reg_root = w2b_dir / "reg_root"
+            (reg_root / "historical" / "20240115_win").mkdir(parents=True, exist_ok=True)
+            (reg_root / "historical" / "discovered_events.json").write_text(
+                json.dumps({"events": [{"name": "20240501_sup", "regime": "supercell"}]}),
+                encoding="utf-8",
+            )
+            (reg_root / "historical" / "20240115_win" / "metadata.json").write_text(
+                json.dumps({"regime": "winter"}),
+                encoding="utf-8",
+            )
+            loaded_regs = tw.load_group_regimes(reg_root)
+            check(
+                "Wave 2b R5 load_group_regimes merges discovered_events.json and event metadata.json regimes",
+                loaded_regs == {"20240501_sup": "supercell", "20240115_win": "winter"},
+                str(loaded_regs),
+            )
+
+            # 23c. Expanded split_samples scaling (3-5 storms + 2-3 live days) & disjoint confirmation_groups.json holdout
+            samples_26 = []
+            for hi in range(16):
+                gname = f"202305{hi + 1:02d}_storm"
+                for k in range(3):
+                    samples_26.append({
+                        "group": gname,
+                        "kind": "historical",
+                        "t": dt.datetime(2023, 5, hi + 1, 18, 10 * k),
+                        "radar_src": "mrms",
+                        "goes": {},
+                        "radar": {},
+                    })
+            for li_idx in range(10):
+                gname = f"live_2026-06-{li_idx + 1:02d}"
+                for k in range(3):
+                    samples_26.append({
+                        "group": gname,
+                        "kind": "live",
+                        "t": dt.datetime(2026, 6, li_idx + 1, 12, 10 * k),
+                        "radar_src": "mrms",
+                        "goes": {},
+                        "radar": {},
+                    })
+            sp26_ckpt = w2b_dir / "sp26_ckpt"
+            sp26_ckpt.mkdir(parents=True, exist_ok=True)
+            tr26, va26, bm26, _note26, _kind26 = tw.split_samples(
+                samples_26, radar_arr=None, ckpt_dir=sp26_ckpt, persist_benchmark=True
+            )
+            cf26_doc = json.loads((sp26_ckpt / "confirmation_groups.json").read_text(encoding="utf-8"))
+            bm26_doc = json.loads((sp26_ckpt / "benchmark_groups.json").read_text(encoding="utf-8"))
+            tr26_g = {s["group"] for s in tr26}
+            va26_g = {s["group"] for s in va26}
+            bm26_g = {s["group"] for s in bm26}
+            cf26_g = set(cf26_doc["groups"])
+            check(
+                "Wave 2b R6 split_samples scales benchmark to >=5 groups and isolates a strictly disjoint confirmation_groups.json holdout",
+                len(cf26_g) == 5
+                and len(bm26_g) >= 5
+                and set(bm26_doc["groups"]) == bm26_g
+                and not (tr26_g & va26_g)
+                and not (tr26_g & bm26_g)
+                and not (va26_g & bm26_g)
+                and not ((tr26_g | va26_g | bm26_g) & cf26_g),
+                f"tr={len(tr26_g)} va={len(va26_g)} bm={sorted(bm26_g)} cf={sorted(cf26_g)}",
+            )
+
+            # 23d. paired_group_bootstrap_rmse_ci + decoupled Stage 1 vs Stage 2 promotion, pruning & version tag
+            ci_small = tw.paired_group_bootstrap_rmse_ci(
+                {"g1": 10.0, "g2": 10.0, "g3": 10.0},
+                {"g1": 40.0, "g2": 40.0, "g3": 40.0},
+                {"g1": 90.0, "g2": 90.0, "g3": 90.0},
+            )
+            ci_win = tw.paired_group_bootstrap_rmse_ci(
+                {f"g{i}": 10.0 for i in range(5)},
+                {f"g{i}": 25.0 for i in range(5)},
+                {f"g{i}": 90.0 for i in range(5)},
+            )
+            ci_lose = tw.paired_group_bootstrap_rmse_ci(
+                {f"g{i}": 10.0 for i in range(5)},
+                {f"g{i}": 100.0 for i in range(5)},
+                {f"g{i}": 36.0 for i in range(5)},
+            )
+            check(
+                "Wave 2b R6 paired_group_bootstrap_rmse_ci requires >=4 groups and gates upper 95% CI cleanly",
+                ci_small["available"] is False
+                and ci_win["available"] is True
+                and ci_win["rmse_diff_ci95"][1] < 0.0
+                and ci_lose["available"] is True
+                and ci_lose["rmse_diff_ci95"][1] > 0.0,
+                str({"small": ci_small, "win": ci_win["rmse_diff_ci95"], "lose": ci_lose["rmse_diff_ci95"]}),
+            )
+
+            if lgb is not None and torch is not None and pd is not None:
+                ckpt_dec = w2b_dir / "ckpt_decouple"
+                ckpt_dec.mkdir(parents=True, exist_ok=True)
+                g_names_dec = ["ev_d1", "ev_d2", "ev_d3", "ev_d4", "live_2026-06-05"]
+                gp_dec = w2b_dir / "g_dec.npz"
+                rp_t0_dec = w2b_dir / "r_t0_dec.npz"
+                rp_tg_dec = w2b_dir / "r_tg_dec.npz"
+                g_arr_dec = {gp_dec: np.ones((7, tw.OUT_H, tw.OUT_W), dtype=np.float32) * 240.0}
+                r_arr_dec = {
+                    (rp_t0_dec, "mrms"): {
+                        "refl": np.full((tw.OUT_H, tw.OUT_W), 20.0, dtype=np.float16),
+                        "prate": np.full((tw.OUT_H, tw.OUT_W), 1.0, dtype=np.float16),
+                        "site_refl_max": np.float32(20.0),
+                        "site_prate_max": np.float32(1.0),
+                        "site_refl_valid": np.float32(1.0),
+                    },
+                    (rp_tg_dec, "mrms"): {
+                        "refl": np.full((tw.OUT_H, tw.OUT_W), 26.0, dtype=np.float16),
+                        "prate": np.full((tw.OUT_H, tw.OUT_W), 2.0, dtype=np.float16),
+                        "site_refl_max": np.float32(26.0),
+                        "site_prate_max": np.float32(2.0),
+                        "site_refl_valid": np.float32(1.0),
+                    },
+                }
+                eval_s_dec = []
+                eval_rows_dec = []
+                fcols_dec = list(tw.STAGE1_FEATURE_COLUMNS)
+                dfcols_dec = list(tw.STAGE1_DIRECT_FEATURE_COLUMNS)
+                for gi, gn in enumerate(g_names_dec):
+                    for k in range(3):
+                        eval_s_dec.append({
+                            "group": gn,
+                            "kind": "live" if gn.startswith("live_") else "historical",
+                            "t": dt.datetime(2026, 6, 1 + gi, 12, 10 * k),
+                            "radar_src": "mrms",
+                            "goes": {o: gp_dec for o in tw.HIST_OFFSETS},
+                            "radar": {0: rp_t0_dec, -10: rp_t0_dec, -20: rp_t0_dec, -30: rp_t0_dec, 30: rp_tg_dec, 60: rp_tg_dec},
+                        })
+                        row = {c: float(0.1 * (gi + 1) + 0.01 * k) for c in fcols_dec}
+                        row["radar_site_max_t0"] = 20.0
+                        row["radar_site_prate_max_t0"] = 1.0
+                        # advection sits just below 20 dBZ so its binary P(>=20 dBZ) forecast misses and the
+                        # PR #11 primary-BSS gate (BSS vs advection) is defined and positive for a good candidate
+                        row["radar_advect_site_refl_30"] = 19.0
+                        row["radar_advect_site_refl_60"] = 19.0
+                        row["radar_advect_site_prate_30"] = 1.0
+                        row["radar_advect_site_prate_60"] = 1.0
+                        row["y_refl_30"] = 26.0
+                        row["y_refl_60"] = 26.0
+                        row["y_prate_30"] = 2.0
+                        row["y_prate_60"] = 2.0
+                        row["group"] = gn
+                        eval_rows_dec.append(row)
+                df_eval_dec = pd.DataFrame(eval_rows_dec)
+                g_mean_dec = np.full(7, 240.0, dtype=np.float32)
+                g_std_dec = np.ones(7, dtype=np.float32)
+
+                def _stage_dec_run(rid: str, s1_delta_dbz: float, s2_pred_dbz: float):
+                    rdir = ckpt_dec / "runs" / rid
+                    s1d = rdir / "stage1_lgbm"
+                    s2d = rdir / "stage2_unet"
+                    s1d.mkdir(parents=True, exist_ok=True)
+                    s2d.mkdir(parents=True, exist_ok=True)
+                    rng_d = np.random.default_rng(123)
+                    X_fit = pd.DataFrame(rng_d.normal(size=(24, len(fcols_dec))), columns=fcols_dec)
+                    for tgt in tw.STAGE1_TARGETS:
+                        yv = np.full(24, s1_delta_dbz if "refl" in tgt else 0.5, dtype=float) + rng_d.normal(0.0, 1e-4, size=24)
+                        reg = lgb.LGBMRegressor(n_estimators=4, num_leaves=3, min_child_samples=3, learning_rate=0.5, random_state=7, verbose=-1)
+                        reg.fit(X_fit, yv)
+                        tw.atomic_lgb_save(reg.booster_, s1d / f"{tgt}.txt")
+                    # P(>=20 dBZ) classifiers (~0.83) so the Stage 1 primary BSS vs advection exists (PR #11 gate)
+                    y_cls = np.array([1] * 20 + [0] * 4)
+                    for pname_d in ("prob_refl20_30", "prob_refl20_60"):
+                        clf = lgb.LGBMClassifier(n_estimators=2, num_leaves=2, min_child_samples=30, random_state=7, verbose=-1)
+                        clf.fit(X_fit, y_cls)
+                        tw.atomic_lgb_save(clf.booster_, s1d / f"{pname_d}.txt")
+                    tw.atomic_write_json(s1d / "feature_columns.json", fcols_dec)
+                    tw.atomic_write_json(s1d / "direct_feature_columns.json", dfcols_dec)
+                    tw.atomic_write_json(
+                        s1d / "schema_meta.json",
+                        {
+                            "schema_version": 3,
+                            "schema_hash": tw.stage1_schema_hash(fcols_dec),
+                            "target_mode": "advection_residual",
+                            "direct_feature_columns": dfcols_dec,
+                            "run_id": rid,
+                        },
+                    )
+                    UNetCls = tw.build_unet()
+                    um = UNetCls()
+                    with torch.no_grad():
+                        for p_param in um.parameters():
+                            p_param.zero_()
+                        um.out.bias[0] = float(s2_pred_dbz / tw.REFL_SCALE)
+                        um.out.bias[1] = float(s2_pred_dbz / tw.REFL_SCALE)
+                        um.out.bias[2] = float(math.log1p(2.0) / tw.PRATE_SCALE)
+                    tw.atomic_torch_save(
+                        {
+                            "model": um.state_dict(),
+                            "epoch": 1,
+                            "seed": 7,
+                            "g_mean": g_mean_dec,
+                            "g_std": g_std_dec,
+                            "out_channels": tw.OUT_CH,
+                            "refl_scale": tw.REFL_SCALE,
+                            "prate_scale": tw.PRATE_SCALE,
+                            "run_id": rid,
+                        },
+                        s2d / "best.pt",
+                    )
+                    tw.atomic_write_json(rdir / "summary.json", {"run_id": rid})
+                    s2_ev, _ = tw.evaluate_stage2_model(
+                        um, eval_s_dec, g_arr_dec, r_arr_dec, g_mean_dec, g_std_dec, device=torch.device("cpu"), workers=0
+                    )
+                    return rdir, tw.load_stage1_bundle(s1d), s2_ev
+
+                sp_meta_dec = {
+                    "train_groups": ["tr_only_group"],
+                    "val_groups": ["va_only_group"],
+                    "benchmark_groups": g_names_dec,
+                }
+                # Base incumbent: Stage 1 error = |26 - 22| = 4.0 dBZ (advection base 19 + delta 3); Stage 2 error = |26 - 22| = 4.0 dBZ
+                rdir_base, _b_base, _s2_base = _stage_dec_run("20260601_050000", s1_delta_dbz=3.0, s2_pred_dbz=22.0)
+                tw.promote_staged_run(
+                    "20260601_050000",
+                    rdir_base,
+                    None,
+                    promote_stage1=True,
+                    promote_stage2=True,
+                    active_before=tw.resolve_active_checkpoints(ckpt_dec),
+                    split_info=sp_meta_dec,
+                    summary_obj={"run_id": "20260601_050000", "is_active_production": True},
+                    ckpt_root=ckpt_dec,
+                )
+
+                # Candidate 1: Stage 1 improves to ~1.5 dBZ error (beats advection 7.0 and persistence 6.0), Stage 2 degrades to 8.0 dBZ error -> Stage 1 ONLY promotes!
+                rdir_s1w, b_s1w, s2_s1w = _stage_dec_run("20260602_050000", s1_delta_dbz=5.5, s2_pred_dbz=18.0)
+                act_before_1 = tw.resolve_active_checkpoints(ckpt_dec)
+                dec_s1w = tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle=b_s1w,
+                    cand_s2_metrics=s2_s1w,
+                    eval_df=df_eval_dec,
+                    eval_samples=eval_s_dec,
+                    goes_arr=g_arr_dec,
+                    radar_arr=r_arr_dec,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=act_before_1,
+                    eval_groups=g_names_dec,
+                    eval_split="benchmark",
+                )
+                check(
+                    "Wave 2b R6 decide_promotion promotes Stage 1 independently while holding incumbent Stage 2 on Stage 2 regression",
+                    dec_s1w["promoted"] is True
+                    and dec_s1w["stage1_promoted"] is True
+                    and dec_s1w["stage2_promoted"] is False
+                    and dec_s1w["all_stages_promoted"] is False
+                    and "partial_promotion:stage1_only" in dec_s1w["reason"],
+                    str(dec_s1w),
+                )
+                tw.promote_staged_run(
+                    "20260602_050000",
+                    rdir_s1w,
+                    act_before_1.get("run_id"),
+                    promote_stage1=True,
+                    promote_stage2=False,
+                    active_before=act_before_1,
+                    split_info=sp_meta_dec,
+                    summary_obj={"run_id": "20260602_050000", "is_active_production": True},
+                    ckpt_root=ckpt_dec,
+                )
+                m_dec = inf.Models(ckpt_dec)
+                for zi in range(4):
+                    (ckpt_dec / "runs" / f"2026060{3 + zi}_050000").mkdir(parents=True, exist_ok=True)
+                tw.prune_run_dirs(ckpt_dec, keep_full=2)
+                check(
+                    "Wave 2b R6 decoupled current.json tags live model_version s1:<id>+s2:<id> and protects both run dirs from prune_run_dirs",
+                    str(m_dec.meta.get("model_version") or "").startswith("s1:20260602_050000+s2:20260601_050000@")
+                    and m_dec.meta.get("stage2_experimental") is True
+                    and (ckpt_dec / "runs" / "20260601_050000").is_dir()
+                    and (ckpt_dec / "runs" / "20260602_050000").is_dir(),
+                    str(m_dec.meta),
+                )
+
+                # Candidate 2: Stage 1 regresses (6.0 dBZ error vs 1.5 dBZ; ties persistence), Stage 2 improves (1.0 dBZ error vs 4.0 dBZ) -> Stage 2 ONLY promotes!
+                _rdir_s2w, b_s2w, s2_s2w = _stage_dec_run("20260608_050000", s1_delta_dbz=1.0, s2_pred_dbz=25.0)
+                dec_s2w = tw.decide_promotion(
+                    smoke=False,
+                    no_promote=False,
+                    force_promote=False,
+                    cand_s1_bundle=b_s2w,
+                    cand_s2_metrics=s2_s2w,
+                    eval_df=df_eval_dec,
+                    eval_samples=eval_s_dec,
+                    goes_arr=g_arr_dec,
+                    radar_arr=r_arr_dec,
+                    device=torch.device("cpu"),
+                    workers=0,
+                    active_info=tw.resolve_active_checkpoints(ckpt_dec),
+                    eval_groups=g_names_dec,
+                    eval_split="benchmark",
+                )
+                check(
+                    "Wave 2b R6 decide_promotion promotes Stage 2 independently while holding incumbent Stage 1 on Stage 1 regression",
+                    dec_s2w["promoted"] is True
+                    and dec_s2w["stage1_promoted"] is False
+                    and dec_s2w["stage2_promoted"] is True
+                    and "partial_promotion:stage2_only" in dec_s2w["reason"],
+                    str(dec_s2w),
+                )
+
+                # 23e. check_retrain_needed() pre-unload trigger gate (fresh skip vs max_age vs new storm event vs new wet live samples)
+                rt_data = w2b_dir / "rt_data"
+                base_ev_dir = rt_data / "historical" / "20240501_base"
+                for k in range(5):
+                    _write_synth_slot(
+                        base_ev_dir / "goes",
+                        base_ev_dir / "mrms",
+                        dt.datetime(2024, 5, 1, 18, 10 * k),
+                        tw.NLAT,
+                        tw.NLON,
+                        35.0,
+                        2.0,
+                    )
+                tw.atomic_write_json(
+                    ckpt_dec / "latest_summary.json",
+                    {
+                        "run_id": "20260602_050000",
+                        "smoke_test": False,
+                        "timestamp_utc": "2026-06-10T05:00:00+00:00",
+                        "promotion": {"promoted": True, "reason": "passed_promotion_gate"},
+                        "groups": {"20240501_base": {"kind": "historical"}},
+                    },
+                )
+                old_min_wet = tw.cfg.RETRAIN_MIN_NEW_WET_SAMPLES
+                old_max_days = tw.cfg.RETRAIN_MAX_DAYS
+                old_trig_mode = tw.cfg.RETRAIN_TRIGGER_MODE
+                try:
+                    tw.cfg.RETRAIN_TRIGGER_MODE = "triggered"
+                    tw.cfg.RETRAIN_MAX_DAYS = 7.0
+                    tw.cfg.RETRAIN_MIN_NEW_WET_SAMPLES = 3
+                    rt_skip = tw.check_retrain_needed(
+                        rt_data, ckpt_dec, now_utc=dt.datetime(2026, 6, 11, 5, 0, tzinfo=dt.timezone.utc)
+                    )
+                    rt_age = tw.check_retrain_needed(
+                        rt_data, ckpt_dec, now_utc=dt.datetime(2026, 6, 18, 5, 0, tzinfo=dt.timezone.utc)
+                    )
+                    new_ev_dir = rt_data / "historical" / "20240515_new"
+                    for k in range(5):
+                        _write_synth_slot(
+                            new_ev_dir / "goes",
+                            new_ev_dir / "mrms",
+                            dt.datetime(2024, 5, 15, 18, 10 * k),
+                            tw.NLAT,
+                            tw.NLON,
+                            40.0,
+                            3.0,
+                        )
+                    rt_hist = tw.check_retrain_needed(
+                        rt_data, ckpt_dec, now_utc=dt.datetime(2026, 6, 11, 5, 0, tzinfo=dt.timezone.utc)
+                    )
+                    tw.atomic_write_json(
+                        ckpt_dec / "latest_summary.json",
+                        {
+                            "run_id": "20260602_050000",
+                            "smoke_test": False,
+                            "timestamp_utc": "2026-06-10T05:00:00+00:00",
+                            "promotion": {"promoted": True, "reason": "passed_promotion_gate"},
+                            "groups": {
+                                "20240501_base": {"kind": "historical"},
+                                "20240515_new": {"kind": "historical"},
+                            },
+                        },
+                    )
+                    live_rt_day = rt_data / "live" / "2026" / "06" / "10"
+                    for k in range(8):
+                        _write_synth_slot(
+                            live_rt_day / "goes",
+                            live_rt_day / "mrms",
+                            dt.datetime(2026, 6, 10, 12, 0) + dt.timedelta(minutes=10 * k),
+                            tw.NLAT,
+                            tw.NLON,
+                            32.0,
+                            2.5,
+                        )
+                    rt_wet = tw.check_retrain_needed(
+                        rt_data, ckpt_dec, now_utc=dt.datetime(2026, 6, 11, 5, 0, tzinfo=dt.timezone.utc)
+                    )
+                    check(
+                        "Wave 2b R6 check_retrain_needed skips quiet fresh runs and triggers on max_age, new historical event, or >=N new wet live slots",
+                        rt_skip["needed"] is False
+                        and rt_age["needed"] is True
+                        and any("max_age_exceeded" in r for r in rt_age["reasons"])
+                        and rt_hist["needed"] is True
+                        and "new_historical_events:1" in rt_hist["reasons"]
+                        and rt_wet["needed"] is True
+                        and any("new_wet_samples:" in r for r in rt_wet["reasons"]),
+                        str({"skip": rt_skip, "age": rt_age["reasons"], "hist": rt_hist["reasons"], "wet": rt_wet["reasons"]}),
+                    )
+                finally:
+                    tw.cfg.RETRAIN_MIN_NEW_WET_SAMPLES = old_min_wet
+                    tw.cfg.RETRAIN_MAX_DAYS = old_max_days
+                    tw.cfg.RETRAIN_TRIGGER_MODE = old_trig_mode
+
+            daily_ps1_23 = (TRAINER_SRC / "run_daily_training.ps1").read_text(encoding="utf-8")
+            idx_chk = daily_ps1_23.find("--check-retrain-needed")
+            idx_rest = daily_ps1_23.find("-Destination $RestoreFile")
+            idx_unload = daily_ps1_23.find("& $Lms unload --all")
+            try_body = daily_ps1_23.split("\ntry {", 1)[1].split("\n} finally {", 1)[0] if "\ntry {" in daily_ps1_23 else ""
+            has_return_in_try = any(ln.strip().startswith("return") for ln in try_body.splitlines())
+            check(
+                "Wave 2b R6 run_daily_training.ps1 runs --check-retrain-needed before LM Studio unload with zero early returns inside try",
+                idx_chk > 0
+                and idx_rest > idx_chk
+                and idx_unload > idx_chk
+                and "[switch]$ForceRetrain" in daily_ps1_23
+                and "[switch]$EvalConfirmation" in daily_ps1_23
+                and not has_return_in_try,
+                f"idx_chk={idx_chk} idx_rest={idx_rest} idx_unload={idx_unload} has_return_in_try={has_return_in_try}",
+            )
+        finally:
+            tw.FRAME_CACHE = old_fc_23
+
 
 def _write_synth_slot(goes_dir: Path, mrms_dir: Path, slot: dt.datetime, nlat: int, nlon: int, peak_dbz: float, prate: float, *, write_mrms: bool = True) -> None:
     import numpy as np
@@ -2972,12 +3658,28 @@ def test_end_to_end_pipeline() -> None:
         check("e2e smoke-test does NOT create active_summary.json", not (work_dir / "checkpoints" / "active_summary.json").exists())
         check("e2e smoke-test does NOT touch latest_summary.json", not (work_dir / "checkpoints" / "latest_summary.json").exists())
 
-        # Step B: full training run stages artifacts and promotes current.json + active_summary.json atomically
-        p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7"], e2e_env)
+        # Step B: a baseline-copying candidate must be rejected; then --force-promote installs an active model
+        p_train = run_baseline_copy_train(["--epochs", "1", "--seed", "7"], e2e_env)
         check("e2e full train exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
         ptr_path = work_dir / "checkpoints" / "current.json"
         active_summ_path = work_dir / "checkpoints" / "active_summary.json"
         summ_path = work_dir / "checkpoints" / "latest_summary.json"
+        init_prom = json.loads(summ_path.read_text(encoding="utf-8")).get("promotion") or {}
+        init_s1_r = init_prom.get("stage1_rejection_reasons") or []
+        check(
+            "e2e first promotion without incumbent rejects a baseline-copying candidate",
+            init_prom.get("promoted") is False
+            and not ptr_path.is_file()
+            and str(init_prom.get("reason")).startswith("rejected_initial_no_incumbent:")
+            and _rejection_names_baseline_or_bss(init_prom)
+            and any("does not beat advection" in str(r) or "does not beat persistence" in str(r) or "primary_bss" in str(r) for r in init_s1_r),
+            str(init_prom),
+        )
+        time_wait0 = dt.datetime.now()
+        while (dt.datetime.now() - time_wait0).total_seconds() < 1.1:
+            pass  # distinct run_id (second resolution)
+        p_train = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "7", "--force-promote"], e2e_env)
+        check("e2e forced first promotion exits 0", p_train.returncode == 0, (p_train.stdout + p_train.stderr)[-1200:])
         check("e2e full train writes current.json", ptr_path.is_file())
         check("e2e full train writes active_summary.json", active_summ_path.is_file())
         check("e2e full train writes latest_summary.json", summ_path.is_file())
@@ -3017,6 +3719,24 @@ def test_end_to_end_pipeline() -> None:
               and smeta.get("target_mode") == "advection_residual"
               and "advection_stage1_refl_rmse" in (summ.get("promotion") or {}))
         check("e2e schema_meta stores JSON prob_calibrators", "prob_calibrators" in smeta, str(smeta.keys()))
+        check(
+            "e2e Wave 2b summary emits primary_scorecard, 4 Stage 1 multiscale_targets, by_regime, and experimental Stage 2 flag",
+            isinstance(summ.get("primary_scorecard"), dict)
+            and len(((summ.get("stage1_lgbm") or {}).get("multiscale_targets") or {})) == 4
+            and isinstance(((summ.get("stage1_lgbm") or {}).get("by_regime") or {}), dict)
+            and (summ.get("stage2_unet") or {}).get("experimental") is True
+            and (s1_promoted / "y_refl_25km_30.txt").is_file(),
+            str({
+                "scorecard": list((summ.get("primary_scorecard") or {}).keys()),
+                "ms": list(((summ.get("stage1_lgbm") or {}).get("multiscale_targets") or {}).keys()),
+            }),
+        )
+        p_rt_chk = run_py([str(TRAINER_SRC / "train_weather.py"), "--check-retrain-needed"], e2e_env)
+        check(
+            "e2e Wave 2b --check-retrain-needed exits 10 (skip without LM Studio unload) immediately after fresh training run",
+            p_rt_chk.returncode == 10,
+            f"rc={p_rt_chk.returncode} out={(p_rt_chk.stdout + p_rt_chk.stderr)[-500:]}",
+        )
 
         # Step C: live CPU inference + retrospective scoring (including 10-min lagged MRMS slot)
         lag_slot = now_slot - dt.timedelta(minutes=10)
@@ -3033,6 +3753,15 @@ def test_end_to_end_pipeline() -> None:
         check("e2e latest_forecast records advection_as_issued", isinstance(lf.get("advection_as_issued"), dict))
         s1_vals = list((lf.get("stage1") or {}).values())
         check("e2e stage1 predictions present and >= 0", len(s1_vals) == 4 and all(v >= 0.0 for v in s1_vals), str(s1_vals))
+        s1_ms_vals = list((lf.get("stage1_multiscale") or {}).values())
+        check(
+            "e2e Wave 2b latest_forecast emits 4-key stage1_multiscale alongside canonical 4-key stage1 and rollup marks stage2_experimental",
+            len(s1_ms_vals) == 4
+            and all(v >= 0.0 for v in s1_ms_vals)
+            and rollup.get("stage2_experimental") is True
+            and isinstance(rollup.get("primary_metric_spec"), dict),
+            str({"ms": lf.get("stage1_multiscale"), "exp": rollup.get("stage2_experimental")}),
+        )
         s1_probs = list((lf.get("stage1_prob") or {}).values())
         check("e2e stage1 exceedance probs in [0, 1]", len(s1_probs) >= 2 and all(0.0 <= v <= 1.0 for v in s1_probs), str(s1_probs))
         check("e2e retrospective scores recorded", rollup.get("scores_added_this_run", 0) >= 2, str(rollup.get("scores_added_this_run")))
@@ -3040,6 +3769,13 @@ def test_end_to_end_pipeline() -> None:
         check("e2e wet_only rollup block present", "wet_only" in h30_all)
         check("e2e by_persistence_lag rollup block present", "by_persistence_lag" in h30_all)
         check("e2e stage1_prob Brier rollup block present", "stage1_prob" in h30_all, str(h30_all.keys()))
+        check(
+            "e2e Wave 2b rollup includes hyperlocal stage1_site_refl_5km, stage1_site_refl_25km, and stage1_site_25km_categorical blocks",
+            "stage1_site_refl_5km" in h30_all
+            and "stage1_site_refl_25km" in h30_all
+            and "stage1_site_25km_categorical" in h30_all,
+            str(list(h30_all.keys())),
+        )
         check(
             "e2e rollup pairs Stage 1 and Stage 2 live scores against advection_as_issued",
             ((h30_all.get("stage1_site_refl") or {}).get("n_paired_advection") or 0) >= 1
@@ -3087,19 +3823,33 @@ def test_end_to_end_pipeline() -> None:
         # Step C3: legacy incumbent without current.json split provenance auto-bootstraps instead of deadlocking
         ptr_path.unlink()
         active_summ_path.unlink()
-        p_boot = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "11"], e2e_env)
+        p_boot = run_baseline_copy_train(["--epochs", "1", "--seed", "11"], e2e_env)
         check("e2e legacy bootstrap train exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
         boot_summ = json.loads(summ_path.read_text(encoding="utf-8"))
         boot_prom = boot_summ.get("promotion") or {}
+        boot_s1_r = boot_prom.get("stage1_rejection_reasons") or []
         check(
-            "e2e legacy incumbent without split provenance auto-bootstraps",
-            boot_prom.get("promoted") is True
+            "e2e legacy incumbent without split provenance rejects a baseline-copying candidate",
+            boot_prom.get("promoted") is False
             and boot_prom.get("bootstrap_mode") is True
             and "legacy_incumbent_without_split_provenance" in str(boot_prom.get("reason"))
-            and ptr_path.is_file()
+            and str(boot_prom.get("reason")).startswith("rejected_bootstrap(legacy_incumbent_without_split_provenance)")
+            and not ptr_path.is_file()
+            and _rejection_names_baseline_or_bss(boot_prom)
+            and any("does not beat advection" in str(r) or "does not beat persistence" in str(r) or "primary_bss" in str(r) for r in boot_s1_r),
+            str(boot_prom),
+        )
+        time_wait1 = dt.datetime.now()
+        while (dt.datetime.now() - time_wait1).total_seconds() < 1.1:
+            pass
+        p_boot = run_py([str(TRAINER_SRC / "train_weather.py"), "--epochs", "1", "--seed", "11", "--force-promote"], e2e_env)
+        check("e2e forced legacy bootstrap exits 0", p_boot.returncode == 0, (p_boot.stdout + p_boot.stderr)[-1000:])
+        check(
+            "e2e promotion over a legacy incumbent writes current.json and snapshots legacy weights",
+            ptr_path.is_file()
             and active_summ_path.is_file()
             and (work_dir / "checkpoints" / "legacy_pre_promotion_backup").is_dir(),
-            str(boot_prom),
+            str(json.loads(summ_path.read_text(encoding="utf-8")).get("promotion")),
         )
         ptr_boot = json.loads(ptr_path.read_text(encoding="utf-8"))
         s1_promoted = work_dir / "checkpoints" / ptr_boot["stage1_dir"]
@@ -3123,6 +3873,37 @@ def test_end_to_end_pipeline() -> None:
               (rollup_drift.get("anomaly_counts_by_kind") or {}).get("feature_schema_mismatch", 0) >= 1,
               str(rollup_drift.get("anomaly_counts_by_kind")))
         fc_file.write_text(json.dumps(orig_cols), encoding="utf-8")
+
+        # Step D2 (PR #7 nitpick #2): real Stage 1 + Stage 2 E2E inference survives unexpected advection baseline failure
+        work_adv_err = base / "work_adv_err"
+        shutil.copytree(work_dir / "checkpoints", work_adv_err / "checkpoints")
+        env_adv_err = apply_synth_env({
+            "CUDA_VISIBLE_DEVICES": "",
+            "WEATHER_ML_ROOT": str(work_adv_err),
+            "WEATHER_ML_DATA_ROOT": str(data_dir),
+            "WEATHER_ML_GRID_STEP": str(step_deg),
+        })
+        adv_err_code = (
+            f"import sys; sys.path.insert(0, {str(TRAINER_SRC)!r}); "
+            "import advection as adv, infer_live as inf; "
+            "adv.forecast_advection_from_radar = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('simulated e2e flow crash')); "
+            "sys.argv = ['infer_live.py']; "
+            "sys.exit(inf.main())"
+        )
+        p_adv_err = run_py(["-c", adv_err_code], env_adv_err)
+        rollup_adv_err = json.loads((work_adv_err / "logs" / "inference_latest_rollup.json").read_text(encoding="utf-8"))
+        lf_adv_err = rollup_adv_err.get("latest_forecast") or {}
+        check(
+            "e2e real Stage 1 + Stage 2 inference survives advection failure with valid forecasts and degraded status",
+            p_adv_err.returncode == 0
+            and rollup_adv_err.get("status") == "degraded"
+            and "advection_baseline_error" in (rollup_adv_err.get("status_reasons") or [])
+            and (rollup_adv_err.get("anomaly_counts_by_kind") or {}).get("advection_baseline_error", 0) >= 1
+            and (lf_adv_err.get("advection_as_issued") or {}).get("available") is False
+            and len(lf_adv_err.get("stage1") or {}) == 4
+            and isinstance((lf_adv_err.get("stage2") or {}).get("refl_p30"), dict),
+            f"rc={p_adv_err.returncode} status={rollup_adv_err.get('status')} reasons={rollup_adv_err.get('status_reasons')} lf={lf_adv_err}",
+        )
 
         # Step E: persistence_as_issued integrity, partial target MRMS guard & repair, and hard-failure exit code
         data_e = base / "data_e"
