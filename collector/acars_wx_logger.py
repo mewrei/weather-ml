@@ -129,8 +129,9 @@ def _plausible(o):
 def parse_label15(label, text):
     """Label 15 '(2' position report (fixed width): position, wind dir/speed, flight level, OAT.
 
-    (2 N 36104 W 97057 274 111 389 -49 (Z
-       lat ddmm.m, lon dddmm.m, wind dir (--- if not sent), wind speed, flight level, OAT.
+    (2 N 12207 W 45407 274 111 389 -49 (Z   privacy-check: synthetic
+       lat ddmm.m, lon ddmm.m (5-digit lon field), wind dir (--- if not sent), wind speed, flight level, OAT.
+       Sample position is synthetic.
     """
     t = text.strip()
     if not t.startswith("(2") or len(t) < 27:
@@ -173,7 +174,7 @@ def parse_label21(label, text):
     if not m:
         return None
     lat_s, hemi, lon_s = m.group(1), m.group(2), m.group(3)
-    # 'POSN 35.884W 96.729': the hemisphere letter follows the latitude.
+    # 'POSN 12.345W 45.678': the hemisphere letter follows the latitude. privacy-check: synthetic
     if hemi in ("W", "E"):
         lat, lon = float(lat_s), float(lon_s) * (-1 if hemi == "W" else 1)
     else:

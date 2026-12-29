@@ -445,6 +445,7 @@ are imported from `train_weather.py`, so inference cannot drift from training.
 |-- scripts/
 |   |-- regression_test.py       # deterministic unit + synthetic end-to-end tests
 |   |-- test_acars_wx_logger.py  # synthetic tests for the ACARS/VDL2 weather logger
+|   |-- test_privacy_check.py    # positive/negative tests for the privacy checker
 |   `-- privacy_check.py         # cross-platform privacy & sanitization audit
 |-- collector/
 |   |-- collector.py             # live | backfill | mrms-backfill | discover-storms | hrit-ingest | healthcheck
@@ -507,13 +508,30 @@ fill them in:
   bounds, optional retrain trigger thresholds (`WEATHER_ML_RETRAIN_*`), and
   optional HTTP/MQTT alert & heartbeat settings.
 
-`.env` files and `collector/events.json` are git-ignored. Never commit
-credentials, coordinates, local storm catalogs, internal addresses or hostnames.
+`.env` files, `collector/events.json`, and `.privacy-denylist` are git-ignored.
+Never commit credentials, coordinates, aircraft positions from a local receiver,
+local storm catalogs, internal addresses or hostnames. Test fixtures that need
+coordinates must use invented open-ocean positions and mark those lines with
+`privacy-check: synthetic`.
+
 Enable the pre-commit privacy hook locally with:
 
 ```bash
 git config core.hooksPath .githooks
 python scripts/privacy_check.py
+python scripts/test_privacy_check.py
+```
+
+To catch deployment-specific strings that should never be committed (home
+coordinates, hostnames, addresses), copy extra literals or `re:` patterns into
+a local `.privacy-denylist` file at the repo root. The checker loads that file
+when it is present and ignores it when it is absent. Do not commit the denylist
+or put real values in tracked files. Example of the file format only:
+
+```text
+# one literal or regular expression per line
+example-host.lan
+re:lab-\d+-host
 ```
 
 ## Quick start

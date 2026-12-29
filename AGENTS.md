@@ -37,12 +37,17 @@ Before finishing, audit the tree:
 
 ```bash
 python scripts/privacy_check.py
+python scripts/test_privacy_check.py
 git grep -n -I -E '172\.20\.|192\.168\.|\b10\.[0-9]+\.[0-9]+\.[0-9]+' -- .
 git grep -n -I -E '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' -- .
 git grep -n -I -i -E 'password|token|secret|api_key|bearer ' -- .
 ```
 
 Review every hit; placeholders such as `YOUR_MQTT_PASSWORD` in `.env.example` are fine.
+Coordinate-bearing synthetic fixtures must use invented positions far from any
+deployment site and mark those lines with `privacy-check: synthetic`.
+An optional git-ignored `.privacy-denylist` at the repo root can list extra
+local literals or `re:` patterns; never commit that file or its real values.
 Enable the pre-commit hook with `git config core.hooksPath .githooks`.
 
 ## Checks

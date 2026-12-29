@@ -129,12 +129,12 @@ def test_wm_config() -> None:
             "\n".join(
                 [
                     "# synthetic",
-                    "WEATHER_ML_SITE_LAT=0.25",
-                    'WEATHER_ML_SITE_LON="-0.5"',
-                    "export WEATHER_ML_LAT_MIN=-2.0",
-                    "WEATHER_ML_LAT_MAX=2.0",
-                    "WEATHER_ML_LON_MIN=-3.0",
-                    "WEATHER_ML_LON_MAX=3.0",
+                    "WEATHER_ML_SITE_LAT=0.25",  # privacy-check: synthetic
+                    'WEATHER_ML_SITE_LON="-0.5"',  # privacy-check: synthetic
+                    "export WEATHER_ML_LAT_MIN=-2.0",  # privacy-check: synthetic
+                    "WEATHER_ML_LAT_MAX=2.0",  # privacy-check: synthetic
+                    "WEATHER_ML_LON_MIN=-3.0",  # privacy-check: synthetic
+                    "WEATHER_ML_LON_MAX=3.0",  # privacy-check: synthetic
                     "WEATHER_ML_NEXRAD_SITE=KXXX",
                     "WEATHER_ML_DATA_ROOT=" + SYNTH["WEATHER_ML_DATA_ROOT"],
                 ]
@@ -618,7 +618,7 @@ def test_collector() -> None:
         old_url, old_tok = col.NOTIFY_URL, col.NOTIFY_TOKEN
         try:
             col.NOTIFY_URL = f"http://127.0.0.1:{srv.server_port}/weather-ml"
-            col.NOTIFY_TOKEN = "synth-test-bearer"
+            col.NOTIFY_TOKEN = "YOUR_NOTIFY_TOKEN"
             sent = col.send_collector_alert("Collector degraded", "GOES transient S3 timeout", severity="error")
             thr.join(timeout=3.0)
         finally:
@@ -1205,6 +1205,12 @@ def test_acars_wx_logger() -> None:
     """ACARS/VDL2 weather logger: format parsers, schema, daily UTC files, idempotency."""
     proc = run_py([str(REPO / "scripts" / "test_acars_wx_logger.py")], apply_synth_env())
     check("acars wx logger tests", proc.returncode == 0, (proc.stdout + proc.stderr)[-800:])
+
+
+def test_privacy_check() -> None:
+    """Privacy checker unit tests plus a full-tree audit."""
+    proc = run_py([str(REPO / "scripts" / "test_privacy_check.py")], apply_synth_env())
+    check("privacy checker tests", proc.returncode == 0, (proc.stdout + proc.stderr)[-800:])
 
 
 # ---------------------------------------------------------------- trainer
@@ -5516,6 +5522,7 @@ def main() -> int:
     if not args.trainer_only:
         suites.append(("collector", test_collector))
         suites.append(("acars_wx_logger", test_acars_wx_logger))
+        suites.append(("privacy_check", test_privacy_check))
     if not args.collector_only:
         suites.append(("trainer", test_trainer))
         suites.append(("end_to_end", test_end_to_end_pipeline))
