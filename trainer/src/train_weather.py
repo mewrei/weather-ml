@@ -248,6 +248,7 @@ from wm_promote import (  # noqa: F401
     _stage1_paired_group_bootstrap,
     _stage2_paired_group_bootstrap,
     _stage2_rmse_for_groups,
+    build_merged_active_summary,
     build_primary_scorecard,
     check_retrain_needed,
     decide_promotion,
@@ -665,7 +666,6 @@ def main() -> int:
         )
         promotion["pointer"] = ptr_written
         atomic_write_json(run_dir / "summary.json", summary, default=float)
-        atomic_write_json(ACTIVE_SUMMARY, summary, default=float)
         log(
             f"PROMOTED run {run_id} (stage1={s1_will_promote}, stage2={s2_will_promote}, stage2_online={s2o_will_promote}) "
             f"-> {CURRENT_PTR} & {ACTIVE_SUMMARY.name} ({promotion.get('reason')})"
