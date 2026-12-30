@@ -2,9 +2,12 @@
 import os
 import tempfile
 
+_TEST_ROOT = tempfile.mkdtemp(prefix="wm_test_root_")
+
 for _k, _v in {
+    "WEATHER_ML_ENV_FILE": os.path.join(_TEST_ROOT, ".nonexistent_test.env"),
     "WEATHER_ML_DATA_ROOT": tempfile.gettempdir(),
-    "WEATHER_ML_ROOT": tempfile.mkdtemp(prefix="wm_test_root_"),
+    "WEATHER_ML_ROOT": _TEST_ROOT,
     "WEATHER_ML_SITE_LAT": "1.5",
     "WEATHER_ML_SITE_LON": "1.5",
     "WEATHER_ML_LAT_MIN": "0.0",

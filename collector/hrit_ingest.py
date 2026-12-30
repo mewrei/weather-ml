@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import math
 import os
+import tempfile
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -434,12 +435,33 @@ def extract_crop_payload_from_dataset(
     }
 
 
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
+def _shared_data_file_mode() -> int:
+    raw = os.environ.get("WEATHER_ML_DATA_FILE_MODE", "").strip()
+    if raw:
+        return int(raw, 8) & 0o777
+    return 0o666 & ~_INIT_UMASK
+
+
+def _chmod_shared_data_file(path: Path) -> None:
+    """Restore umask-based read permissions (e.g. 0644 under umask 022) on mkstemp temp files before os.replace."""
+    if os.name != "nt":
+        os.chmod(path, _shared_data_file_mode())
+
+
 def atomic_save_goes_npz(out_file: Path, payload: Mapping[str, np.ndarray]) -> tuple[int, int, int]:
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_file.with_name(f".{out_file.name}.tmp.{os.getpid()}")
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{out_file.name}.tmp.", dir=str(out_file.parent))
+    tmp = Path(tmp_str)
     try:
-        with open(tmp, "wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
             np.savez_compressed(fh, **payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _chmod_shared_data_file(tmp)
         os.replace(tmp, out_file)
     except Exception:
         try:
@@ -591,9 +613,21 @@ def compare_hrit_vs_cmi_pair(
     if out_json is not None:
         out_p = Path(out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        os.replace(tmp, out_p)
+        fd, tmp_str = tempfile.mkstemp(prefix=f".{out_p.name}.tmp.", dir=str(out_p.parent))
+        tmp = Path(tmp_str)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(report, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            _chmod_shared_data_file(tmp)
+            os.replace(tmp, out_p)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return report
 
 

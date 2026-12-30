@@ -55,6 +55,7 @@ from wm_data import (  # noqa: F401
     LOGS,
     LON0,
     LazyGoesFrameStore,
+    LazyRadarFrameStore,
     MIN_PRECIP_WINDOW_60_SLOTS,
     MIN_SITE_REFL_VALID,
     MULTISCALE_BOX_KM,
@@ -91,6 +92,7 @@ from wm_data import (  # noqa: F401
     WET_DBZ_THRESHOLD,
     _CACHE_TAG_BAD,
     _GOES_CFG_HASH,
+    _INIT_UMASK,
     _RADAR_CFG_HASH,
     _SITE_IDX_CACHE,
     _SIZE_SUFFIX_RE,
@@ -98,6 +100,8 @@ from wm_data import (  # noqa: F401
     _active_group_storm_stats,
     _best_effort_atomic_copy,
     _build_goes_cache,
+    _check_safe_npz_file,
+    _chmod_umask_readable,
     _collect_train_val_groups,
     _group_storm_stats,
     _is_completely_quiet_sample,
@@ -127,6 +131,7 @@ from wm_data import (  # noqa: F401
     discover,
     downsample_quiet_train_samples,
     ensure_goes_cached,
+    ensure_radar_cached,
     extra_site_box_slices,
     goes_cache_key_for,
     goes_slot,
@@ -147,6 +152,7 @@ from wm_data import (  # noqa: F401
     resized_site_box_slices,
     resolve_active_checkpoints,
     resolve_confirmation_groups,
+    safe_torch_load,
     select_benchmark_growth,
     select_fresh_benchmark,
     set_seed,
@@ -233,10 +239,12 @@ from wm_promote import (  # noqa: F401
     PROMOTION_BOOTSTRAP_MIN_GROUPS,
     PROMOTION_BOOTSTRAP_SAMPLES,
     PROMOTION_BOOTSTRAP_SEED,
+    STAGE1_COMPOSITE_REFL_SPECS,
     STAGE1_PRIMARY_BSS_TOLERANCE,
     STAGE2_BOOTSTRAP_MAX_RMSE,
     STAGE2_BOOTSTRAP_PERSIST_FACTOR,
     STAGE2_BOOTSTRAP_PERSIST_MARGIN,
+    _available_s1_refl_targets,
     _ckpt_rel_str,
     _composite_s1_advection_rmse,
     _composite_s1_persistence_rmse,
@@ -274,6 +282,8 @@ def main() -> int:
     ap.add_argument("--reseed-benchmark", action="store_true", help="explicitly re-select and overwrite checkpoints/benchmark_groups.json")
     ap.add_argument("--goes-ram-frames", type=int, default=None,
                     help=f"override bounded GOES RAM LRU frame cap (default: {cfg.GOES_RAM_CACHE_FRAMES}; 0 = pure SSD)")
+    ap.add_argument("--radar-ram-frames", type=int, default=None,
+                    help=f"override bounded radar RAM LRU frame cap (default: {cfg.RADAR_RAM_CACHE_FRAMES}; 0 = pure SSD)")
     ap.add_argument("--quiet-stride", type=int, default=None,
                     help="optional stride >=1 to downsample completely quiet clear-air training samples (val/benchmark untouched)")
     ap.add_argument("--check-retrain-needed", action="store_true",
@@ -333,11 +343,10 @@ def main() -> int:
         samples = sorted(sub, key=lambda s: (s["group"], s["t"]))
         log(f"smoke subset: {len(samples)} samples")
 
-    radar_paths = {(p, s["radar_src"]) for s in samples for p in s["radar"].values() if p is not None}
+    radar_paths = sorted({(p, s["radar_src"]) for s in samples for p in s["radar"].values() if p is not None})
     t0 = time.time()
-    rp = list(radar_paths)
-    with ThreadPoolExecutor(8) as ex:
-        radar_arr = dict(zip(rp, ex.map(lambda x: cached_radar(*x), rp)))
+    radar_arr = LazyRadarFrameStore(radar_paths, max_ram_frames=args.radar_ram_frames)
+    radar_arr.warm_ssd(workers=8)
     touch_train_lock()
 
     def _has_valid_target(s: dict) -> bool:
@@ -382,21 +391,51 @@ def main() -> int:
     log(split_note + f" | train={len(train_s)} val={len(val_s)} benchmark={len(bench_s)} confirmation={len(confirm_s)}")
 
     active_samples = [*train_s, *val_s, *bench_s, *(confirm_s if args.eval_confirmation else [])]
+    active_radar_keys = sorted({(p, s["radar_src"]) for s in active_samples for p in s["radar"].values() if p is not None})
+    if len(active_radar_keys) < len(radar_arr):
+        radar_arr = LazyRadarFrameStore(
+            active_radar_keys,
+            max_ram_frames=args.radar_ram_frames,
+            cache_map={k: radar_arr._cache_map[k] for k in active_radar_keys if k in radar_arr._cache_map},
+        )
     goes_paths = sorted({p for s in active_samples for p in s["goes"].values()})
     goes_arr = LazyGoesFrameStore(goes_paths, max_ram_frames=args.goes_ram_frames)
     goes_arr.warm_ssd(workers=8)
     log(
         f"prepared {len(goes_arr)} GOES (SSD-backed LRU cap={goes_arr.max_ram_frames}) "
-        f"+ {len(radar_arr)} radar frames in {time.time() - t0:.1f}s"
+        f"+ {len(radar_arr)} radar frames (SSD-backed LRU cap={radar_arr.max_ram_frames}) in {time.time() - t0:.1f}s"
     )
     touch_train_lock()
+
+    active_group_names = {s["group"] for s in active_samples}
+    active_live_day_tuples: set[tuple[str, str, str]] = set()
+    for s in active_samples:
+        if str(s.get("group", "")).startswith("live_") and isinstance(s.get("t"), dt.datetime):
+            d0 = s["t"].date()
+            for delta_d in (-1, 0, 1):
+                dd = d0 + dt.timedelta(days=delta_d)
+                active_live_day_tuples.add((f"{dd:%Y}", f"{dd:%m}", f"{dd:%d}"))
+
+    def _scope_live_files(files: list[Path]) -> list[Path]:
+        if not active_live_day_tuples or not files:
+            return files
+        scoped = [
+            f for f in files
+            if len(f.parts) >= 4 and (f.parts[-4], f.parts[-3], f.parts[-2]) in active_live_day_tuples
+        ]
+        return scoped if scoped else files
 
     surf_cache: dict[str, tuple] = {}
     shared_live_data: tuple | None = None
     for g in groups:
+        if g.name not in active_group_names:
+            continue
         if g.kind == "live":
             if shared_live_data is None:
-                shared_live_data = (load_surface(g.surface_files), load_local(g.local_files))
+                shared_live_data = (
+                    load_surface(_scope_live_files(g.surface_files)),
+                    load_local(_scope_live_files(g.local_files)),
+                )
             surf_cache[g.name] = shared_live_data
         else:
             surf_cache[g.name] = (load_surface(g.surface_files), load_local(g.local_files))
@@ -559,17 +598,25 @@ def main() -> int:
     goes_store_telemetry = {
         "unique_frames": len(goes_arr),
         "max_ram_frames": goes_arr.max_ram_frames,
-        "resident_frames_peak": goes_arr.resident_frames,
+        "resident_frames_peak": goes_arr.peak_resident_frames,
         "lru_hits": goes_arr.hits,
         "lru_misses": goes_arr.misses,
     }
+    radar_store_telemetry = {
+        "unique_frames": len(radar_arr),
+        "max_ram_frames": radar_arr.max_ram_frames,
+        "resident_frames_peak": radar_arr.peak_resident_frames,
+        "lru_hits": radar_arr.hits,
+        "lru_misses": radar_arr.misses,
+    }
     goes_arr.clear_ram()
+    radar_arr.clear_ram()
 
     cache_cleanup = None
     if not smoke:
         protected_cache_files = (
             goes_arr.active_cache_filenames()
-            | {radar_cache_key_for(p, src)[0].name for p, src in radar_paths}
+            | radar_arr.active_cache_filenames()
         )
         cache_cleanup = prune_stale_frame_cache(
             FRAME_CACHE,
@@ -634,6 +681,7 @@ def main() -> int:
         "samples_used": len(samples),
         "split": split_info,
         "goes_frame_store": goes_store_telemetry,
+        "radar_frame_store": radar_store_telemetry,
         "primary_scorecard": primary_scorecard,
         "stage1_lgbm": stage1,
         "stage2_unet": stage2,

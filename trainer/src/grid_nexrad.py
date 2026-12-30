@@ -27,6 +27,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 import warnings
 from pathlib import Path
@@ -231,12 +232,26 @@ def composite_on_grid(path: Path) -> tuple[np.ndarray, dict]:
     return grid, meta
 
 
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
 def atomic_save(dest: Path, **arrays) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-    with open(tmp, "wb") as fh:
-        np.savez_compressed(fh, **arrays)
-    os.replace(tmp, dest)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    tmp = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.savez_compressed(fh, **arrays)
+        if os.name != "nt":
+            os.chmod(tmp, 0o666 & ~_INIT_UMASK)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def main() -> int:
@@ -349,9 +364,23 @@ def main() -> int:
     summary["elapsed_s"] = round(time.time() - t_start, 1)
     summary["totals"] = {"gridded_now": total_new, "already_present": total_skip, "failed": total_fail}
     CACHE.mkdir(parents=True, exist_ok=True)
-    tmp_sum = CACHE / f".grid_summary.json.tmp.{os.getpid()}"
-    tmp_sum.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    os.replace(tmp_sum, CACHE / "grid_summary.json")
+    sum_dest = CACHE / "grid_summary.json"
+    fd, tmp_str = tempfile.mkstemp(prefix=".grid_summary.json.tmp.", dir=str(CACHE))
+    tmp_sum = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(summary, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_sum, 0o666 & ~_INIT_UMASK)
+        os.replace(tmp_sum, sum_dest)
+    except Exception:
+        try:
+            tmp_sum.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     print(f"grid_nexrad done: new={total_new} skipped={total_skip} failed={total_fail} in {summary['elapsed_s']}s", flush=True)
     return 1 if total_fail and not (total_new or total_skip) else 0
 

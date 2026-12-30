@@ -2488,8 +2488,8 @@ def test_trainer() -> None:
             daily_ps1.index("lmstudio_restore.json") < daily_ps1.index("unload --all"),
         )
         check(
-            "run_daily_training.ps1 restores LM Studio via Repair-WeatherMlOrphanedLock before overwriting orphaned lock",
-            daily_ps1.index("Repair-WeatherMlOrphanedLock") < daily_ps1.index("Set-Content -Path $LockFile"),
+            "run_daily_training.ps1 restores LM Studio via Repair-WeatherMlOrphanedLock before atomically creating lock",
+            daily_ps1.index("Repair-WeatherMlOrphanedLock") < daily_ps1.index("[System.IO.FileMode]::CreateNew"),
         )
         hourly_ps1 = (TRAINER_SRC / "run_hourly_inference.ps1").read_text(encoding="utf-8")
         check(
@@ -3494,13 +3494,13 @@ def test_trainer() -> None:
             }),
         )
 
-        # 21f. register_tasks.ps1 schedules WeatherML-HourlyInfer at 10-minute repetition starting at 00:04
+        # 21f. register_tasks.ps1 schedules WeatherML-HourlyInfer at 10-minute repetition starting at 00:07 (F5)
         reg_ps1_text = (REPO / "trainer" / "tasks" / "register_tasks.ps1").read_text(encoding="utf-8")
         check(
-            "Wave 2a.3 register_tasks.ps1 schedules WeatherML-HourlyInfer every 10 minutes at :04",
+            "Wave 2a.3 / Wave 4 F5 register_tasks.ps1 schedules WeatherML-HourlyInfer every 10 minutes at :07",
             "WeatherML-HourlyInfer" in reg_ps1_text
             and "-RepetitionInterval (New-TimeSpan -Minutes 10)" in reg_ps1_text
-            and "-At '00:04'" in reg_ps1_text,
+            and "-At '00:07'" in reg_ps1_text,
             reg_ps1_text,
         )
 

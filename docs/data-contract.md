@@ -1,6 +1,6 @@
 # Data Root File & Schema Contract (`weather-ml`)
 
-The `collector/` container and the `trainer/` host communicate **exclusively** through flat files under the configured data root (`DATA_DIR` on the collector, `WEATHER_ML_DATA_ROOT` on the trainer). All multi-byte writes use atomic temp files (`*.tmp.*`, starting with a leading `.`) followed by `os.replace`. Readers ignore dotfiles (`name.startswith(".")`) and `.tmp` artifacts.
+The `collector/` container and the `trainer/` host communicate **exclusively** through flat files under the configured data root (`DATA_DIR` on the collector, `WEATHER_ML_DATA_ROOT` on the trainer). All multi-byte writes use atomic temp files (`*.tmp.*`, starting with a leading `.`) followed by `os.replace`, restoring umask-derived read permissions (`0644` under default `umask 022`, overridable via octal `WEATHER_ML_DATA_FILE_MODE`) before replacement so cross-host SMB/NFS readers running under different UIDs retain read access. Readers ignore dotfiles (`name.startswith(".")`) and `.tmp` artifacts.
 
 ---
 

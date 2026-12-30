@@ -24,8 +24,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FORBIDDEN_PATH_PATTERNS = [
     re.compile(r"(^|/)\.env(\..+)?$"),
     re.compile(r"(^|/)\.privacy-denylist$"),
+    re.compile(r"(^|/)(\.netrc|\.pypirc)$"),
+    re.compile(r"(^|/)id_(rsa|ed25519)(\..+)?$"),
+    re.compile(r"(^|/)(acars-wx-logger-state|latest_summary|inference_latest_rollup)\.json$"),
     re.compile(r"^collector/events\.json$"),
-    re.compile(r"\.(npz|npy|grib|grib2|nc|h5|hdf5|csv|jsonl|parquet|pt|pth|ckpt|pkl|pickle|joblib|onnx|safetensors|log|pem|key)$", re.I),
+    re.compile(
+        r"\.(npz|npy|grib|grib2|nc|h5|hdf5|csv|jsonl|parquet|pt|pth|ckpt|pkl|pickle|joblib|onnx|safetensors|log|pem|key|p12|pfx|db|sqlite|sqlite3)$",
+        re.I,
+    ),
     re.compile(r"_V0[0-9](\.gz)?$"),
 ]
 ALLOWED_ENV_EXAMPLES = {".env.example", "collector/.env.example", "trainer/.env.example"}

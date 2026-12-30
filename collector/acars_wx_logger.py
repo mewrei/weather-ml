@@ -37,6 +37,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -501,10 +502,23 @@ _REQUEST_LABELS = {"5U"}
 _WX_KEYS = ("temp_c", "dewpoint_c", "wind_dir_deg", "wind_kt", "turbulence", "icing")
 
 
+def _clean_text(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8", "replace")
+    return str(val)
+
+
+def _opt_str(val: Any) -> str | None:
+    s = _clean_text(val).strip()
+    return s or None
+
+
 def classify(row):
     """Return the JSONL record for a hub row if it carries weather, else None."""
-    label = (row.get("label") or "").strip()
-    text = row.get("msg_text") or ""
+    label = _clean_text(row.get("label")).strip()
+    text = _clean_text(row.get("msg_text"))
     if label in _REQUEST_LABELS or not text.strip():
         return None
     for parser in PARSERS:
@@ -528,7 +542,7 @@ def classify(row):
 
 
 def _source_name(message_type):
-    mt = (message_type or "").upper()
+    mt = _clean_text(message_type).strip().upper()
     if mt.startswith("VDL"):
         return "vdl2"
     if mt.startswith("ACARS"):
@@ -549,24 +563,29 @@ RAW_COLUMNS = (
 
 
 def build_record(row, wx_type, obs):
-    freq = _num(str(row.get("freq") or ""))
-    libacars = row.get("libacars") or ""
+    freq = _num(_clean_text(row.get("freq")))
+    libacars_raw = row.get("libacars")
+    libacars = _clean_text(libacars_raw) if libacars_raw is not None else ""
     try:
         libacars_obj = json.loads(libacars) if libacars else None
     except ValueError:
         libacars_obj = libacars
-    raw = {k: row.get(k) for k in RAW_COLUMNS if k in row}
+    raw = {
+        k: (_clean_text(row.get(k)) if isinstance(row.get(k), (bytes, bytearray)) else row.get(k))
+        for k in RAW_COLUMNS
+        if k in row
+    }
     raw["libacars"] = libacars_obj
     return {
         "ts_utc": _iso_utc(row["msg_time"]),
         "source": _source_name(row.get("message_type")),
         "freq_mhz": freq,
-        "flight": (row.get("flight") or "").strip() or None,
-        "tail": (row.get("tail") or "").strip() or None,
-        "icao_hex": (row.get("icao") or "").strip() or None,
-        "label": (row.get("label") or "").strip() or None,
-        "block_id": (row.get("block_id") or "").strip() or None,
-        "msgno": (row.get("msgno") or "").strip() or None,
+        "flight": _opt_str(row.get("flight")),
+        "tail": _opt_str(row.get("tail")),
+        "icao_hex": _opt_str(row.get("icao")),
+        "label": _opt_str(row.get("label")),
+        "block_id": _opt_str(row.get("block_id")),
+        "msgno": _opt_str(row.get("msgno")),
         "wx_type": wx_type,
         "parsed": obs[0],
         "observations": obs,
@@ -641,29 +660,33 @@ def append_local(root, records):
     return written
 
 
-# The remote side runs this small program through python3 -c. It receives a
-# JSON list of records on stdin and appends them with the same de-duplication.
+# Fallback inline receiver when --remote-command is not set (prefer collector/acars_remote_append.py
+# via SSH authorized_keys command="...",restrict + --remote-command forced).
 REMOTE_APPEND = r'''
 import json, os, sys, datetime as dt
-root = sys.argv[1]
+from pathlib import Path
+live_base = (Path(sys.argv[1]).resolve(strict=False) / "live").resolve(strict=False)
 recs = json.load(sys.stdin)
 written = 0
 groups = {}
 for r in recs:
-    d = dt.datetime.fromisoformat(r["ts_utc"].replace("Z", "+00:00")).astimezone(dt.timezone.utc)
-    groups.setdefault(os.path.join(root, "live", d.strftime("%Y/%m/%d")), []).append(r)
-for d, rs in groups.items():
-    os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, "acars_wx.jsonl")
+    d = dt.datetime.fromisoformat(str(r["ts_utc"]).replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+    dd = (live_base / d.strftime("%Y") / d.strftime("%m") / d.strftime("%d")).resolve(strict=False)
+    if not dd.is_relative_to(live_base):
+        raise ValueError(f"path escapes live root: {dd}")
+    groups.setdefault(dd, []).append(r)
+for dd, rs in groups.items():
+    dd.mkdir(parents=True, exist_ok=True)
+    p = dd / "acars_wx.jsonl"
     seen = set()
-    if os.path.exists(p):
-        with open(p, encoding="utf-8") as fh:
+    if p.exists():
+        with p.open("r", encoding="utf-8") as fh:
             for line in fh:
                 try:
                     seen.add(json.loads(line).get("hub_row_id"))
                 except ValueError:
                     pass
-    with open(p, "a", encoding="utf-8") as fh:
+    with p.open("a", encoding="utf-8") as fh:
         for r in rs:
             if r.get("hub_row_id") is not None and r["hub_row_id"] in seen:
                 continue
@@ -675,12 +698,45 @@ for d, rs in groups.items():
 print(written)
 '''
 
+_VALID_SSH_HOST_KEY_MODES = frozenset({"yes", "accept-new"})
 
-def append_remote(target, root, records, timeout=90):
-    remote_cmd = "python3 -c " + shlex.quote(REMOTE_APPEND) + " " + shlex.quote(root)
+
+def append_remote(
+    target,
+    root,
+    records,
+    timeout=90,
+    *,
+    remote_command="",
+    strict_host_key="yes",
+):
+    tgt = str(target or "").strip()
+    if not tgt or tgt.startswith("-"):
+        raise ValueError(f"invalid SSH target {target!r}")
+    hk_mode = str(strict_host_key or "yes").strip().lower()
+    if hk_mode not in _VALID_SSH_HOST_KEY_MODES:
+        raise ValueError(f"unsupported StrictHostKeyChecking mode {strict_host_key!r} (use 'yes' or 'accept-new')")
+    rcmd_cfg = str(remote_command or "").strip()
+    if rcmd_cfg.lower() == "forced":
+        remote_cmd = "acars-remote-append"
+    elif rcmd_cfg:
+        remote_cmd = "python3 " + shlex.quote(rcmd_cfg) + " " + shlex.quote(str(root))
+    else:
+        remote_cmd = "python3 -c " + shlex.quote(REMOTE_APPEND) + " " + shlex.quote(str(root))
     proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", target, remote_cmd],
-        input=json.dumps(records), text=True, capture_output=True, timeout=timeout,
+        [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", f"StrictHostKeyChecking={hk_mode}",
+            "-o", "ConnectTimeout=15",
+            "--",
+            tgt,
+            remote_cmd,
+        ],
+        input=json.dumps(records),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
     )
     if proc.returncode != 0:
         raise RuntimeError("remote append failed rc=%d: %s" % (proc.returncode, proc.stderr.strip()[:300]))
@@ -699,12 +755,28 @@ def load_state(path):
         return {}
 
 
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
 def save_state(path, state):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.tmp.", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o666 & ~_INIT_UMASK)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def process_once(args, state):
@@ -720,17 +792,35 @@ def process_once(args, state):
         con.close()
     if not rows:
         return 0, 0
-    records = [rec for rec in (classify(row) for row in rows) if rec]
+    records = []
+    malformed = 0
+    for row in rows:
+        try:
+            rec = classify(row)
+        except Exception as exc:
+            malformed += 1
+            log("WARNING: skipping malformed hub row id=%r (%s: %s)" % (row.get("id"), type(exc).__name__, exc))
+            continue
+        if rec:
+            records.append(rec)
     written = 0
     if records:
         if args.ssh_target:
-            written = append_remote(args.ssh_target, args.remote_data_root, records)
+            written = append_remote(
+                args.ssh_target,
+                args.remote_data_root,
+                records,
+                remote_command=getattr(args, "remote_command", ""),
+                strict_host_key=getattr(args, "ssh_strict_host_key", "yes"),
+            )
         else:
             written = append_local(args.data_root, records)
     state["last_id"] = rows[-1]["id"]
     state["updated_utc"] = dt.datetime.now(UTC).isoformat(timespec="seconds")
     state["frames_seen"] = int(state.get("frames_seen", 0)) + len(rows)
     state["weather_written"] = int(state.get("weather_written", 0)) + written
+    if malformed:
+        state["skipped_malformed"] = int(state.get("skipped_malformed", 0)) + malformed
     save_state(args.state, state)
     return len(rows), written
 
@@ -741,7 +831,21 @@ def parse_args(argv=None):
     ap.add_argument("--data-root", default=os.environ.get("ACARS_WX_DATA_ROOT", ""), help="local data root containing live/")
     ap.add_argument("--ssh-target", default=os.environ.get("ACARS_WX_SSH_TARGET", ""), help="SSH target that can write the data root")
     ap.add_argument("--remote-data-root", default=os.environ.get("ACARS_WX_REMOTE_DATA_ROOT", "/mnt/weather-ml"))
-    ap.add_argument("--state", default=os.environ.get("ACARS_WX_STATE", ""), help="state file holding the last processed hub row id")
+    ap.add_argument(
+        "--remote-command",
+        default=os.environ.get("ACARS_WX_REMOTE_COMMAND", ""),
+        help="'forced' when SSH authorized_keys enforces acars_remote_append.py, a remote script path, or empty for inline fallback",
+    )
+    ap.add_argument(
+        "--ssh-strict-host-key",
+        default=os.environ.get("ACARS_WX_SSH_STRICT_HOST_KEY", "yes"),
+        choices=("yes", "accept-new"),
+        help="SSH StrictHostKeyChecking mode (default: yes)",
+    )
+    state_default = os.environ.get("ACARS_WX_STATE", "").strip()
+    if not state_default and os.environ.get("STATE_DIRECTORY", "").strip():
+        state_default = os.path.join(os.environ["STATE_DIRECTORY"].strip().split(os.pathsep)[0], "state.json")
+    ap.add_argument("--state", default=state_default, help="state file holding the last processed hub row id")
     ap.add_argument("--interval", type=float, default=float(os.environ.get("ACARS_WX_INTERVAL", "30")), help="poll interval seconds")
     ap.add_argument("--once", action="store_true", help="process new rows once and exit")
     ap.add_argument("--dry-run", action="store_true", help="print weather records as JSONL without writing or saving state")
@@ -765,7 +869,11 @@ def dry_run(args):
         con.close()
     n = 0
     for row in rows:
-        rec = classify(row)
+        try:
+            rec = classify(row)
+        except Exception as exc:
+            log("WARNING: skipping malformed hub row id=%r (%s: %s)" % (row.get("id"), type(exc).__name__, exc))
+            continue
         if rec:
             print(json.dumps(rec, ensure_ascii=True))
             n += 1

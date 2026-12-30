@@ -6,8 +6,17 @@ services:
     build: .
     image: weather-ml-collector:latest
     container_name: weather-live
+    init: true
     restart: unless-stopped
     mem_limit: 1536m
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     command: ["python", "/app/collector.py", "live"]
     volumes:
       - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
@@ -33,8 +42,17 @@ services:
     image: weather-ml-collector:latest
     container_name: weather-backfill
     profiles: ["backfill"]
-    restart: on-failure
+    init: true
+    restart: on-failure:5
     mem_limit: 1536m
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     command: ["python", "/app/collector.py", "backfill"]
     volumes:
       - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
@@ -56,8 +74,17 @@ services:
     image: weather-ml-collector:latest
     container_name: weather-mrms-backfill
     profiles: ["backfill"]
-    restart: on-failure
+    init: true
+    restart: on-failure:5
     mem_limit: 1024m
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     command: ["python", "/app/collector.py", "mrms-backfill"]
     volumes:
       - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data
@@ -78,8 +105,17 @@ services:
     image: weather-ml-collector:latest
     container_name: weather-storm-discover
     profiles: ["backfill"]
-    restart: on-failure
+    init: true
+    restart: on-failure:5
     mem_limit: 1536m
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     command: ["python", "/app/collector.py", "discover-storms"]
     volumes:
       - ${WEATHER_ML_HOST_DATA_DIR:-/mnt/weather-ml}:/data

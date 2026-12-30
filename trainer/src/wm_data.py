@@ -8,13 +8,16 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import random
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import warnings
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -129,6 +132,28 @@ def set_seed(seed: int) -> None:
 
 
 # ---------------------------------------------------------------- atomic IO & checkpoint pointers
+# Sample process umask once at import time so thread-safe mkstemp writes restore standard 0644
+# (or custom WEATHER_ML_DATA_FILE_MODE) permissions instead of mkstemp's hardcoded 0600.
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
+def _chmod_umask_readable(path: Path) -> None:
+    raw = os.environ.get("WEATHER_ML_DATA_FILE_MODE", "").strip()
+    mode = (0o666 & ~_INIT_UMASK)
+    if raw:
+        try:
+            parsed = int(raw, 8)
+            if 0 < parsed <= 0o777:
+                mode = parsed
+        except ValueError:
+            pass
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def _os_replace_with_retry(src: Path, dst: Path, retries: int = 5, delay_s: float = 0.05) -> None:
     """Replace dst with src atomically, retrying brief transient Windows file-lock sharing violations."""
     last_err: Exception | None = None
@@ -150,9 +175,21 @@ def _os_replace_with_retry(src: Path, dst: Path, retries: int = 5, delay_s: floa
 
 def atomic_write_text(path: Path, text: str, retries: int = 5, delay_s: float = 0.05) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    _os_replace_with_retry(tmp, path, retries=retries, delay_s=delay_s)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    tmp = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _chmod_umask_readable(tmp)
+        _os_replace_with_retry(tmp, path, retries=retries, delay_s=delay_s)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_json(path: Path, obj, **json_kw) -> None:
@@ -163,9 +200,19 @@ def atomic_write_json(path: Path, obj, **json_kw) -> None:
 
 def atomic_copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
-    shutil.copy2(src, tmp)
-    _os_replace_with_retry(tmp, dst)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+    os.close(fd)
+    tmp = Path(tmp_str)
+    try:
+        shutil.copy2(src, tmp)
+        _chmod_umask_readable(tmp)
+        _os_replace_with_retry(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _best_effort_atomic_copy(src: Path, dst: Path, retries: int = 5, delay_s: float = 0.10) -> str | None:
@@ -173,9 +220,12 @@ def _best_effort_atomic_copy(src: Path, dst: Path, retries: int = 5, delay_s: fl
     dst.parent.mkdir(parents=True, exist_ok=True)
     last_err: Exception | None = None
     for attempt in range(max(1, retries)):
-        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{attempt}")
+        fd, tmp_str = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+        os.close(fd)
+        tmp = Path(tmp_str)
         try:
             shutil.copy2(src, tmp)
+            _chmod_umask_readable(tmp)
             os.replace(tmp, dst)
             return None
         except OSError as exc:
@@ -192,16 +242,83 @@ def _best_effort_atomic_copy(src: Path, dst: Path, retries: int = 5, delay_s: fl
 def atomic_torch_save(obj, path: Path) -> None:
     import torch
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    torch.save(obj, tmp)
-    _os_replace_with_retry(tmp, path)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    os.close(fd)
+    tmp = Path(tmp_str)
+    try:
+        torch.save(obj, tmp)
+        _chmod_umask_readable(tmp)
+        _os_replace_with_retry(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_numpy_torch_globals() -> list:
+    """Minimal NumPy array/scalar reconstruction globals for legacy `.pt` checkpoints (`weights_only=True`)."""
+    allowed: list = [np.ndarray, np.dtype]
+    for mod_name in ("numpy._core.multiarray", "numpy.core.multiarray"):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            try:
+                mod = __import__(mod_name, fromlist=["_reconstruct", "scalar"])
+            except ImportError:
+                continue
+        for attr in ("_reconstruct", "scalar"):
+            fn = getattr(mod, attr, None)
+            if fn is not None and fn not in allowed:
+                allowed.append(fn)
+    dtypes_mod = getattr(np, "dtypes", None)
+    if dtypes_mod is not None:
+        for name in dir(dtypes_mod):
+            if name.endswith("DType"):
+                cls = getattr(dtypes_mod, name, None)
+                if isinstance(cls, type) and cls not in allowed:
+                    allowed.append(cls)
+    return allowed
+
+
+def safe_torch_load(path: Path | str, map_location="cpu"):
+    """Load a Stage 2 `.pt` checkpoint strictly with `weights_only=True` (never arbitrary pickle execution).
+
+    New checkpoints store `g_mean`/`g_std` as plain Python float lists and load on the first pass.
+    Pre-existing checkpoints containing 7-element `float32` NumPy arrays fall back to `weights_only=True`
+    scoped to `_safe_numpy_torch_globals()`.
+    """
+    import torch
+
+    p = Path(path)
+    try:
+        return torch.load(p, map_location=map_location, weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError) as exc:
+        msg = str(exc)
+        if not isinstance(exc, pickle.UnpicklingError) and "weights_only" not in msg and "Unsupported global" not in msg:
+            raise
+        safe_fn = getattr(getattr(torch, "serialization", None), "safe_globals", None)
+        if safe_fn is None:
+            raise
+        with safe_fn(_safe_numpy_torch_globals()):
+            return torch.load(p, map_location=map_location, weights_only=True)
 
 
 def atomic_lgb_save(booster, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    booster.save_model(str(tmp))
-    _os_replace_with_retry(tmp, path)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    os.close(fd)
+    tmp = Path(tmp_str)
+    try:
+        booster.save_model(str(tmp))
+        _chmod_umask_readable(tmp)
+        _os_replace_with_retry(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def touch_train_lock(lock_path: Path | None = None) -> None:
@@ -215,10 +332,20 @@ def touch_train_lock(lock_path: Path | None = None) -> None:
 
 
 def _resolve_ckpt_rel(ckpt_root: Path, rel_or_abs: str | None) -> Path | None:
-    if not rel_or_abs:
+    """Resolve a relative checkpoint pointer strictly inside `ckpt_root` (rejecting absolute, UNC, and `..` paths)."""
+    if not rel_or_abs or not isinstance(rel_or_abs, str):
         return None
-    p = Path(rel_or_abs)
-    return p if p.is_absolute() else (ckpt_root / p)
+    raw = rel_or_abs.strip()
+    if not raw or raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+        return None
+    p = Path(raw.replace("\\", "/"))
+    if p.is_absolute() or ".." in p.parts:
+        return None
+    base_res = Path(ckpt_root).resolve(strict=False)
+    cand_res = (base_res / p).resolve(strict=False)
+    if cand_res == base_res or not cand_res.is_relative_to(base_res):
+        return None
+    return Path(ckpt_root) / p
 
 
 def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
@@ -234,9 +361,16 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
     if ptr_file.is_file():
         try:
             ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
+            if not isinstance(ptr, dict):
+                raise ValueError("current.json root must be a JSON object")
             s1 = _resolve_ckpt_rel(base, ptr.get("stage1_dir"))
             s2 = _resolve_ckpt_rel(base, ptr.get("stage2_best"))
             s2_on_raw = _resolve_ckpt_rel(base, ptr.get("stage2_online_best"))
+            if ptr.get("stage2_online_best") and s2_on_raw is None:
+                log(
+                    f"WARNING: current.json stage2_online_best={ptr.get('stage2_online_best')!r} "
+                    f"rejected outside {base}; ignoring online Stage 2 pointer"
+                )
             s2_on = s2_on_raw if (s2_on_raw is not None and s2_on_raw.is_file()) else None
             summ = _resolve_ckpt_rel(base, ptr.get("summary"))
             if s1 is not None and s2 is not None and s1.is_dir() and s2.is_file():
@@ -306,8 +440,21 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
                     "stage2_online_has_split_provenance": bool(s2o_tr or s2o_va or s2o_bm),
                     "legacy_backup_dir": ptr.get("legacy_backup_dir"),
                 }
-        except Exception:
-            pass
+            reasons: list[str] = []
+            if s1 is None:
+                reasons.append(f"stage1_dir={ptr.get('stage1_dir')!r} rejected")
+            elif not s1.is_dir():
+                reasons.append(f"stage1_dir={s1} missing")
+            if s2 is None:
+                reasons.append(f"stage2_best={ptr.get('stage2_best')!r} rejected")
+            elif not s2.is_file():
+                reasons.append(f"stage2_best={s2} missing")
+            log(
+                f"WARNING: {ptr_file} invalid or incomplete ({', '.join(reasons) or 'unresolved pointers'}); "
+                "falling back to legacy checkpoint mirrors"
+            )
+        except Exception as exc:
+            log(f"WARNING: failed to parse {ptr_file} ({exc!r}); falling back to legacy checkpoint mirrors")
     s1_legacy = base / "stage1_lgbm"
     s2_legacy = base / "stage2_unet" / "best.pt"
     s2_on_legacy = base / "stage2_unet" / "best_online.pt"
@@ -482,14 +629,55 @@ def _resize(a: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
 
 
 _GOES_CFG_HASH = hashlib.sha1(
-    f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{cfg.LAT_MIN:.4f},{cfg.LAT_MAX:.4f},{cfg.LON_MIN:.4f},{cfg.LON_MAX:.4f}|lut_v1".encode()
+    f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{cfg.LAT_MIN:.4f},{cfg.LAT_MAX:.4f},{cfg.LON_MIN:.4f},{cfg.LON_MAX:.4f}|lut_v1".encode(),
+    usedforsecurity=False,
 ).hexdigest()[:8]
 _RADAR_CFG_HASH = hashlib.sha1(
-    f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{SITE_LAT:.4f},{SITE_LON:.4f},{BOX_KM:.3f}|5km,25km|maxpool_v1".encode()
+    f"{OUT_H}x{OUT_W}|{NLAT}x{NLON}|{LAT0:.5f},{LON0:.5f},{STEP:.5f}|{SITE_LAT:.4f},{SITE_LON:.4f},{BOX_KM:.3f}|5km,25km|maxpool_v1".encode(),
+    usedforsecurity=False,
 ).hexdigest()[:8]
 GOES_CACHE_PREFIX = f"v4_{_GOES_CFG_HASH}_"
 RADAR_CACHE_PREFIX = f"v7_{_RADAR_CFG_HASH}_"
 MIN_SITE_REFL_VALID = 0.5
+MAX_NPZ_COMPRESSED_BYTES = max(
+    1024 * 1024,
+    int(os.environ.get("WEATHER_ML_MAX_NPZ_COMPRESSED_BYTES", str(64 * 1024 * 1024))),
+)
+MAX_NPZ_UNCOMPRESSED_BYTES = max(
+    4 * 1024 * 1024,
+    int(os.environ.get("WEATHER_ML_MAX_NPZ_UNCOMPRESSED_BYTES", str(256 * 1024 * 1024))),
+)
+MAX_NPZ_MEMBERS = 64
+
+
+def _check_safe_npz_file(
+    path: Path,
+    *,
+    max_compressed_bytes: int | None = None,
+    max_uncompressed_bytes: int | None = None,
+    max_members: int = MAX_NPZ_MEMBERS,
+) -> None:
+    """Reject oversized or zip-bomb `.npz` archives before `np.load(..., allow_pickle=False)`."""
+    cap_comp = MAX_NPZ_COMPRESSED_BYTES if max_compressed_bytes is None else int(max_compressed_bytes)
+    cap_uncomp = MAX_NPZ_UNCOMPRESSED_BYTES if max_uncompressed_bytes is None else int(max_uncompressed_bytes)
+    p = Path(path)
+    st = p.stat()
+    if st.st_size > cap_comp:
+        raise ValueError(f".npz file {p.name} exceeds compressed cap ({st.st_size} > {cap_comp} bytes)")
+    if zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > int(max_members):
+                raise ValueError(f".npz file {p.name} has too many archive members ({len(infos)} > {int(max_members)})")
+            total_uncompressed = 0
+            for info in infos:
+                if info.filename.endswith((".pkl", ".pickle")):
+                    raise ValueError(f".npz file {p.name} contains disallowed pickle member {info.filename!r}")
+                total_uncompressed += int(info.file_size)
+                if total_uncompressed > cap_uncomp:
+                    raise ValueError(
+                        f".npz file {p.name} exceeds uncompressed cap ({total_uncompressed} > {cap_uncomp} bytes)"
+                    )
 
 
 def is_site_radar_valid(r: dict | None) -> bool:
@@ -652,7 +840,8 @@ def unpack_goes_npz(z, *, max_valid_dqf: int = GOES_MAX_VALID_DQF) -> np.ndarray
 
 
 def _build_goes_cache(path: Path, key: Path, base_stem: str) -> np.ndarray:
-    with np.load(path) as z:
+    _check_safe_npz_file(path)
+    with np.load(path, allow_pickle=False) as z:
         files = set(z.files)
         bands = unpack_goes_npz(z)
         x_1d = z["x"] if "x" in files else None
@@ -660,10 +849,20 @@ def _build_goes_cache(path: Path, key: Path, base_stem: str) -> np.ndarray:
         proj_attrs = z["proj_attrs"] if "proj_attrs" in files else None
     out = resample_goes_to_target_grid(bands, x_1d=x_1d, y_1d=y_1d, proj_attrs=proj_attrs).astype(np.float16)
     key.parent.mkdir(parents=True, exist_ok=True)
-    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    with open(tmp, "wb") as fh:
-        np.save(fh, out)
-    _os_replace_with_retry(tmp, key)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{key.name}.tmp.", dir=str(key.parent))
+    tmp = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.save(fh, out)
+            fh.flush()
+        _chmod_umask_readable(tmp)
+        _os_replace_with_retry(tmp, key)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     _unlink_superseded_cache_siblings(key, base_stem, ".npy")
     return out
 
@@ -723,6 +922,7 @@ class LazyGoesFrameStore(collections.abc.Mapping):
         self._lock = threading.Lock()
         self.hits: int = 0
         self.misses: int = 0
+        self.peak_resident_frames: int = 0
 
     def warm_ssd(self, workers: int = 8) -> dict[Path, Path]:
         if not self._paths:
@@ -770,19 +970,18 @@ class LazyGoesFrameStore(collections.abc.Mapping):
 
         arr: np.ndarray | None = None
         ck = self._cache_map.get(path)
-        st = _source_stat(path)
-        if ck is not None and st is not None and ck.name.endswith(f"_s{st[1]}.npy") and ck.is_file():
+        if ck is not None and ck.is_file():
             try:
-                kst = ck.stat()
-                if kst.st_size > 0 and kst.st_mtime >= st[0]:
+                if ck.stat().st_size > 0:
                     arr = np.load(ck)
             except Exception:
                 arr = None
         if arr is None:
+            st = _source_stat(path)
             if path not in self._path_set and path not in self._cache_map and st is None:
                 raise KeyError(path)
             arr = cached_goes(path)
-            new_ck, _ = goes_cache_key_for(path)
+            new_ck, _ = goes_cache_key_for(path, st[1] if st is not None else None)
             with self._lock:
                 self._cache_map[path] = new_ck
                 self._path_set.add(path)
@@ -794,6 +993,8 @@ class LazyGoesFrameStore(collections.abc.Mapping):
                 self._lru.move_to_end(path)
                 while len(self._lru) > self.max_ram_frames:
                     self._lru.popitem(last=False)
+                if len(self._lru) > self.peak_resident_frames:
+                    self.peak_resident_frames = len(self._lru)
         return arr
 
     def __getstate__(self) -> dict:
@@ -814,6 +1015,7 @@ class LazyGoesFrameStore(collections.abc.Mapping):
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
+        self.peak_resident_frames = 0
 
 
 def compute_goes_norm_stats(
@@ -1028,15 +1230,18 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
         try:
             kst = key.stat()
             if kst.st_size > 0 and kst.st_mtime >= st[0]:
-                with np.load(key) as z:
-                    return {k: z[k] for k in z.files}
+                with np.load(key, allow_pickle=False) as z:
+                    loaded = {k: z[k] for k in z.files}
+                loaded["_cache_key"] = np.str_(str(key))
+                return loaded
         except Exception:
             try:
                 key.unlink(missing_ok=True)
             except OSError:
                 pass
+    _check_safe_npz_file(path)
     out: dict[str, np.ndarray] = {}
-    with np.load(path) as z:
+    with np.load(path, allow_pickle=False) as z:
         files = set(z.files)
         missing = {str(x) for x in z["missing"]} if "missing" in files else set()
         refl_missing = ("reflectivity" not in files) or ("reflectivity" in missing)
@@ -1123,12 +1328,166 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
             raw_pr_max = float(np.nanmax(pb)) if np.isfinite(pb).any() else 0.0
             out["site_prate_max"] = np.float32(max(0.0, raw_pr_max))
     key.parent.mkdir(parents=True, exist_ok=True)
-    tmp = key.with_name(f".{key.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    with open(tmp, "wb") as fh:
-        np.savez(fh, **out)
-    _os_replace_with_retry(tmp, key)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{key.name}.tmp.", dir=str(key.parent))
+    tmp = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.savez(fh, **out)
+            fh.flush()
+        _chmod_umask_readable(tmp)
+        _os_replace_with_retry(tmp, key)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     _unlink_superseded_cache_siblings(key, base_stem, ".npz")
-    return out
+    ret = dict(out)
+    ret["_cache_key"] = np.str_(str(key))
+    return ret
+
+
+def ensure_radar_cached(path: Path, src: str) -> Path:
+    """Ensure pooled fp16 radar `.npz` cache exists on local SSD without keeping the frame dict in RAM."""
+    st = _source_stat(path)
+    key, _base_stem = radar_cache_key_for(path, src, st[1] if st is not None else None)
+    if st is not None and key.is_file():
+        try:
+            kst = key.stat()
+            if kst.st_size > 0 and kst.st_mtime >= st[0]:
+                return key
+        except OSError:
+            pass
+    cached_radar(path, src)
+    return key
+
+
+class LazyRadarFrameStore(collections.abc.Mapping):
+    """Bounded-RAM LRU store backed by local-SSD radar `.npz` frame caches (`F4`).
+
+    Eliminates unbounded in-memory `dict[(Path, str), dict]` growth across multi-year live + storm archives
+    while remaining a drop-in picklable `Mapping[tuple[Path, str], dict[str, np.ndarray]]` for sample validation,
+    split stratification, Stage 1 featurization, Stage 2 datasets, and Windows `spawn` DataLoader workers.
+    """
+
+    def __init__(
+        self,
+        keys: list[tuple[Path, str]] | set[tuple[Path, str]] | tuple[tuple[Path, str], ...],
+        *,
+        max_ram_frames: int | None = None,
+        cache_map: dict[tuple[Path, str], Path] | None = None,
+    ):
+        norm_keys = [(Path(p), str(s)) for p, s in keys]
+        self._keys: tuple[tuple[Path, str], ...] = tuple(dict.fromkeys(norm_keys))
+        self._key_set: set[tuple[Path, str]] = set(self._keys)
+        cap = cfg.RADAR_RAM_CACHE_FRAMES if max_ram_frames is None else int(max_ram_frames)
+        self.max_ram_frames: int = max(0, cap)
+        self._cache_map: dict[tuple[Path, str], Path] = dict(cache_map) if cache_map is not None else {}
+        self._lru: collections.OrderedDict[tuple[Path, str], dict[str, np.ndarray]] = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self.hits: int = 0
+        self.misses: int = 0
+        self.peak_resident_frames: int = 0
+
+    def warm_ssd(self, workers: int = 8) -> dict[tuple[Path, str], Path]:
+        if not self._keys:
+            return self._cache_map
+        n_w = max(1, int(workers))
+        if n_w == 1 or len(self._keys) <= 2:
+            ckeys = [ensure_radar_cached(p, src) for p, src in self._keys]
+        else:
+            with ThreadPoolExecutor(n_w) as ex:
+                ckeys = list(ex.map(lambda ps: ensure_radar_cached(ps[0], ps[1]), self._keys))
+        self._cache_map = dict(zip(self._keys, ckeys))
+        return self._cache_map
+
+    def active_cache_filenames(self) -> set[str]:
+        return {ck.name for ck in self._cache_map.values()}
+
+    @property
+    def resident_frames(self) -> int:
+        with self._lock:
+            return len(self._lru)
+
+    def clear_ram(self) -> None:
+        with self._lock:
+            self._lru.clear()
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __contains__(self, item: object) -> bool:
+        if not (isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], Path)):
+            return False
+        norm = (item[0], str(item[1]))
+        return norm in self._key_set or norm in self._cache_map
+
+    def __getitem__(self, item: tuple[Path, str]) -> dict[str, np.ndarray]:
+        if not (isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], Path)):
+            raise KeyError(item)
+        norm = (item[0], str(item[1]))
+        path, src = norm
+        if self.max_ram_frames > 0:
+            with self._lock:
+                cached_obj = self._lru.get(norm)
+                if cached_obj is not None:
+                    self._lru.move_to_end(norm)
+                    self.hits += 1
+                    return cached_obj
+
+        frame_dict: dict[str, np.ndarray] | None = None
+        ck = self._cache_map.get(norm)
+        if ck is not None and ck.is_file():
+            try:
+                if ck.stat().st_size > 0:
+                    with np.load(ck, allow_pickle=False) as z:
+                        frame_dict = {k: z[k] for k in z.files}
+                    frame_dict["_cache_key"] = np.str_(str(ck))
+            except Exception:
+                frame_dict = None
+        if frame_dict is None:
+            st = _source_stat(path)
+            if norm not in self._key_set and norm not in self._cache_map and st is None:
+                raise KeyError(item)
+            frame_dict = cached_radar(path, src)
+            new_ck, _ = radar_cache_key_for(path, src, st[1] if st is not None else None)
+            with self._lock:
+                self._cache_map[norm] = new_ck
+                self._key_set.add(norm)
+
+        with self._lock:
+            self.misses += 1
+            if self.max_ram_frames > 0:
+                self._lru[norm] = frame_dict
+                self._lru.move_to_end(norm)
+                while len(self._lru) > self.max_ram_frames:
+                    self._lru.popitem(last=False)
+                if len(self._lru) > self.peak_resident_frames:
+                    self.peak_resident_frames = len(self._lru)
+        return frame_dict
+
+    def __getstate__(self) -> dict:
+        worker_cap = min(self.max_ram_frames, max(64, self.max_ram_frames // 4)) if self.max_ram_frames > 0 else 0
+        return {
+            "_keys": self._keys,
+            "max_ram_frames": worker_cap,
+            "_cache_map": self._cache_map,
+        }
+
+    def __setstate__(self, state: dict) -> None:
+        self._keys = tuple(state.get("_keys", ()))
+        self._key_set = set(self._keys)
+        self.max_ram_frames = int(state.get("max_ram_frames", 0))
+        self._cache_map = dict(state.get("_cache_map", {}))
+        self._lru = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+        self.peak_resident_frames = 0
 
 
 _SIZE_SUFFIX_RE = re.compile(r"_s\d+$")

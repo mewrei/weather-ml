@@ -13,6 +13,20 @@ ExecStart=/usr/bin/python3 REPO_DIR/collector/acars_wx_logger.py
 Restart=always
 RestartSec=15
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StateDirectory=acars-wx-logger
+# Grant write access to the state directory and optional local data roots (- prefix ignores missing paths).
+# For custom ACARS_WX_STATE / ACARS_WX_DATA_ROOT paths outside these defaults, add a systemd drop-in:
+#   sudo systemctl edit acars-wx-logger   ->   [Service] / ReadWritePaths=/your/custom/path
+ReadWritePaths=/var/lib/acars-wx-logger -/mnt/weather-ml -/data
 
 [Install]
 WantedBy=multi-user.target

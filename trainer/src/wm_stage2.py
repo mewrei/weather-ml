@@ -37,6 +37,7 @@ from wm_data import (
     normalize_goes_stack,
     radar_km_per_pixel,
     resized_site_box_slices,
+    safe_torch_load,
     touch_train_lock,
 )
 from wm_features import select_persistence_radar
@@ -995,8 +996,8 @@ def train_two_track_stage2(
             "in_channels": STAGE2_OFFLINE_CIN,
             "out_channels": list(STAGE2_ALL_OUT_CH),
             "base_channels": unet_base,
-            "g_mean": g_mean,
-            "g_std": g_std,
+            "g_mean": [float(x) for x in np.asarray(g_mean, dtype=np.float32).ravel()],
+            "g_std": [float(x) for x in np.asarray(g_std, dtype=np.float32).ravel()],
             "input": "4 GOES frames (t-30,-20,-10,0) x 7 bands, geostationary-aligned to (232,368)",
             "refl_scale": REFL_SCALE,
             "prate_scale": PRATE_SCALE,
@@ -1016,7 +1017,7 @@ def train_two_track_stage2(
         atomic_copy(best_path, best_offline_alias)
         best_val_eval = last_val_eval
     if best_path.exists():
-        best_ck = torch.load(best_path, map_location=device, weights_only=False)
+        best_ck = safe_torch_load(best_path, map_location=device)
         model.load_state_dict(best_ck["model"])
         best_epoch = int(best_ck.get("epoch", epochs))
 
@@ -1160,8 +1161,8 @@ def train_two_track_stage2(
                 "out_channels": list(STAGE2_ALL_OUT_CH),
                 "base_channels": unet_base,
                 "online_extra_channels": list(STAGE2_ONLINE_EXTRA_CH),
-                "g_mean": g_mean,
-                "g_std": g_std,
+                "g_mean": [float(x) for x in np.asarray(g_mean, dtype=np.float32).ravel()],
+                "g_std": [float(x) for x in np.asarray(g_std, dtype=np.float32).ravel()],
                 "input": "28 GOES aligned channels + 8 causal radar/advection/motion channels (residual over advection)",
                 "refl_scale": REFL_SCALE,
                 "prate_scale": PRATE_SCALE,
@@ -1179,7 +1180,7 @@ def train_two_track_stage2(
             atomic_copy(s2_dir / "last_online.pt", best_online_path)
             best_on_val_eval = last_on_val_eval
         if best_online_path.is_file():
-            best_on_ck = torch.load(best_online_path, map_location=device, weights_only=False)
+            best_on_ck = safe_torch_load(best_online_path, map_location=device)
             online_model.load_state_dict(best_on_ck["model"])
             best_online_epoch = int(best_on_ck.get("epoch", epochs))
             online_track_trained = True
