@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fill gaps in the live dataset after a collector outage.
 
-Re-downloads missing GOES-19 and MRMS 10-minute slots for live/YYYY/MM/DD between
+Re-downloads missing GOES-16/19 and MRMS 10-minute slots for live/YYYY/MM/DD between
 --start and --end (UTC), repairs partial MRMS slots whose products arrived late,
 and recreates missing 10-minute ASOS snapshots (surface_asos_HHMM.csv) on the live
 cadence, then rebuilds each day's deduplicated surface_asos_daily.csv. Existing

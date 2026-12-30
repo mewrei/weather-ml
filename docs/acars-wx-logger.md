@@ -57,17 +57,16 @@ partial failure never duplicates a line.
 - The SDR stack configuration is not part of this repository and is not a git
   repository; the logger does not modify it.
 
-### Exact SDR feed configuration
+### Example SDR feed configuration
 
-The SDR stack directory (`sdr-stack`) is not a git repository, so its compose
-file is recorded here. The logger did not change that file. The ACARS compose
-project lives in `sdr-stack/acars/docker-compose.yml` and runs three containers:
+An external SDR compose stack (for example `sdr-stack/acars/docker-compose.yml`)
+typically runs three containers:
 
 | Container | Image | Role |
 |-----------|-------|------|
-| `acarshub` | `ghcr.io/sdr-enthusiasts/docker-acarshub:latest` | Web UI on host port 8088. Data volume `./acars_data` mounted at `/run/acars`, which holds `messages.db`. |
-| `acarsdec` | `ghcr.io/sdr-enthusiasts/docker-acarsdec:latest` | VHF ACARS decoder on the indoor RTL-SDR, serial `31337`. |
-| `dumpvdl2` | `ghcr.io/sdr-enthusiasts/docker-dumpvdl2:latest` | VDL Mode 2 decoder on the NESDR SMArt, serial `DISCONE1`, outdoor discone. |
+| `acarshub` | `ghcr.io/sdr-enthusiasts/docker-acarshub:latest` | Web UI on `YOUR_ACARSHUB_PORT`. Data volume `./acars_data` mounted at `/run/acars`, which holds `messages.db`. |
+| `acarsdec` | `ghcr.io/sdr-enthusiasts/docker-acarsdec:latest` | VHF ACARS decoder on an RTL-SDR (`YOUR_ACARS_RTL_SERIAL`). |
+| `dumpvdl2` | `ghcr.io/sdr-enthusiasts/docker-dumpvdl2:latest` | VDL Mode 2 decoder on a second RTL-SDR (`YOUR_VDL2_RTL_SERIAL`). |
 
 Hub environment in that compose file:
 
@@ -78,14 +77,13 @@ VDLM_CONNECTIONS=udp
 ACARS_CONNECTIONS=udp
 ```
 
-`DB_SAVEALL=true` is set in the running hub container. It is not written in the
-compose file, so it is the image default. Every stored frame is kept in the
-`messages` table.
+`DB_SAVEALL=true` is set in the running hub container (the image default), so
+every stored frame is kept in the `messages` table.
 
-`acarsdec` environment:
+`acarsdec` environment example:
 
 ```text
-RTL_SERIAL=31337
+RTL_SERIAL=YOUR_ACARS_RTL_SERIAL
 FREQUENCIES=130.025;130.450;131.125;131.550;131.725
 GAIN=-10
 PPM=0
@@ -95,10 +93,10 @@ OUTPUT_SERVER_MODE=udp
 MODE=J
 ```
 
-`dumpvdl2` environment:
+`dumpvdl2` environment example:
 
 ```text
-RTL_SERIAL=DISCONE1
+RTL_SERIAL=YOUR_VDL2_RTL_SERIAL
 FREQUENCIES=136.650 136.725 136.775 136.800 136.975
 GAIN=29.7
 PPM=0
@@ -107,34 +105,25 @@ AB_DESTINATION_PORT=5555
 AB_DESTINATION_PROTOCOL=udp
 ```
 
-The hub database path used by the logger is
-`sdr-stack/acars/acars_data/messages.db` on the SDR host. The installed service
-reads `/etc/default/acars-wx-logger` and runs
-`collector/acars_wx_logger.py` from the SDR host checkout of this repository.
+Point `--db` (or `ACARS_WX_DB` in `/etc/default/acars-wx-logger`) at the hub's
+`messages.db` file and run `collector/acars_wx_logger.py` from the SDR host
+checkout of this repository.
 
 ### Why this is not a collector compose service
 
 `collector/docker-compose.yml` only runs `weather-live` (plus optional backfill
-profiles). The hub database is on the SDR host, and the collector host cannot
-open an SSH session back to the SDR host, so a container on the collector host
-could not read new frames. The pull-based collector deploy also resets that
-checkout and starts only `weather-live`. The logger is therefore a systemd
-service on the SDR host. It is versioned in this repository, and the SDR host
-checkout is fast-forwarded by the same deploy.
+profiles). When the hub database lives on a separate SDR host and the collector
+host does not initiate inbound SSH to the SDR host, a container on the collector
+host cannot read new frames directly. Running the logger as a `systemd` service
+on the SDR host lets it read `messages.db` locally and write either to a local
+mount or over outbound SSH.
 
-The collector deployment script on the SDR host is not checked into this
-repository. After it fast-forwards the SDR host checkout, it compares the
+If you use an automated pull-based deploy script on the SDR host, compare the
 content hashes of `collector/acars_wx_logger.py` and
-`collector/systemd/acars-wx-logger.service` with the hashes recorded the last
-time the logger was applied. If the logger script changed, it runs
-`sudo -n systemctl restart acars-wx-logger.service`. If the unit template
-changed, it renders `SDR_USER` and `REPO_DIR`, installs the unit when the
-installed unit differs, runs `systemctl daemon-reload`, and restarts the
-service. The comparison is by file content, so a checkout that was
-fast-forwarded on an earlier run is still applied later. A dirty checkout is
-skipped. The first observation only records the hashes and does not restart.
-A failed restart is logged and retried on the next deploy; it does not fail
-the collector deploy.
+`collector/systemd/acars-wx-logger.service` after fast-forwarding the checkout:
+re-render `SDR_USER` and `REPO_DIR` (`systemctl daemon-reload`) when the unit
+template changes, and restart `acars-wx-logger.service` when either file
+changes.
 
 ## Running
 

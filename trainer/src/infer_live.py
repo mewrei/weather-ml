@@ -4,24 +4,25 @@ r"""10-minute live inference + retrospective verification for the weather-ML mod
 Runs entirely on CPU (CUDA is hidden before torch is imported) so LM Studio keeps the RTX 3080.
 
 Each run:
-  1. Forecast: newest live GOES-19 4-frame sequence (t-30,-20,-10,t0) as 'realtime' plus bounded
-     catch-up of any missed recent 10-minute slots as 'catchup' -> Stage 1 LightGBM (site max
-     refl / precip rate at +30/+60 + exceedance probabilities) and Stage 2 U-Net (+30/+60
-     reflectivity maps, +30 precip map), recording issue_delay_min and effective_lead_min.
-     Appended to logs\inference_forecasts.jsonl once per unique t0 slot; predicted grids cached
-     in cache\live_preds\.
+  1. Forecast: newest live GOES-16/19 or SatDump HRIT 4-frame sequence (t-30,-20,-10,t0) as 'realtime'
+     plus bounded catch-up of any missed recent 10-minute slots as 'catchup' -> Stage 1 LightGBM
+     (50 km, 25 km, and 5 km site max refl / precip rate at +30/+60 + 9 exceedance probabilities) and
+     Two-Track Stage 2 U-Net (Online Radar + Advection-Residual best_online.pt when causal radar is
+     valid, falling back to Offline Satellite-Only best.pt), recording issue_delay_min and
+     effective_lead_min. Appended to logs\inference_forecasts.jsonl once per unique t0 slot; predicted
+     grids cached in cache\live_preds\.
   2. Score: for every forecast whose t0+30 / t0+60 MRMS frame now exists with valid coverage,
      append paired scores (model vs actual vs persistence_as_issued vs advection_as_issued,
      plus grid contingency counts and multi-scale Fractions Skill Score) to
      logs\inference_scores.jsonl, keyed by (t0, horizon).
   3. Anomalies -> logs\inference_anomalies.jsonl (deduplicated).
-  4. Rollup -> logs\inference_latest_rollup.json (target-time-windowed 24h, all-time, and
-     per-model_version aggregates with live CSI/POD/FAR, multi-scale FSS, Brier skill vs
-     climatology/persistence/advection, min_n_paired skill suppression, and day-block
-     bootstrap 95% confidence intervals).
+  4. Rollup -> logs\inference_latest_rollup.json (target-time-windowed 24h, all-time across active +
+     rotated logs\archive\ shards, and per-model_version aggregates with live CSI/POD/FAR, multi-scale
+     FSS, Brier skill vs climatology/persistence/advection, min_n_paired skill suppression, and
+     day-block bootstrap 95% confidence intervals).
 
-Active checkpoints are resolved from checkpoints\current.json (falling back to legacy
-checkpoints\stage1_lgbm and checkpoints\stage2_unet\best.pt). Feature construction,
+Active checkpoints are resolved per stage and track from checkpoints\current.json (falling back to
+legacy checkpoints\stage1_lgbm and checkpoints\stage2_unet\best.pt). Feature construction,
 schema checks, Stage 1 prediction, radar caching, site box and the U-Net architecture
 are imported directly from train_weather.py so inference cannot drift from training.
 
@@ -37,6 +38,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import re
 import sys
 import time
 import traceback
@@ -134,6 +136,56 @@ def read_jsonl(p: Path) -> list[dict]:
         except Exception:
             pass
     return out
+
+
+def archived_jsonl_files(p: Path) -> list[Path]:
+    """Return sorted `<parent>/archive/<stem>_YYYYMM.jsonl` rotation shards for `p`."""
+    arch_dir = p.parent / "archive"
+    if not arch_dir.is_dir():
+        return []
+    pat = re.compile(rf"^{re.escape(p.stem)}_\d{{6}}\.jsonl$")
+    try:
+        return sorted((f for f in arch_dir.iterdir() if f.is_file() and pat.match(f.name)), key=lambda f: f.name)
+    except OSError:
+        return []
+
+
+def iter_jsonl_with_archives(p: Path):
+    """Stream JSON objects from chronological `<parent>/archive/<stem>_YYYYMM.jsonl` shards followed by active `p`."""
+    for src in (*archived_jsonl_files(p), p):
+        if not src.is_file():
+            continue
+        try:
+            with open(src, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            yield obj
+                    except Exception:
+                        pass
+        except OSError:
+            continue
+
+
+def read_jsonl_with_archives(p: Path, *, dedup_keys: tuple[str, ...] | None = None) -> list[dict]:
+    """Load all archived shards plus active `p`, optionally deduplicating on `dedup_keys` (latest record wins)."""
+    if not dedup_keys:
+        return list(iter_jsonl_with_archives(p))
+    deduped: dict[tuple, dict] = {}
+    passthrough: list[dict] = []
+    for rec in iter_jsonl_with_archives(p):
+        key = tuple(rec.get(k) for k in dedup_keys)
+        if any(v is not None for v in key):
+            if key in deduped:
+                del deduped[key]
+            deduped[key] = rec
+        else:
+            passthrough.append(rec)
+    return [*passthrough, *deduped.values()]
 
 
 def append_jsonl(p: Path, rec: dict) -> None:
@@ -276,7 +328,7 @@ def anomaly(kind: str, severity: str, details: dict, t0: dt.datetime | None = No
     now = utcnow()
     key = anomaly_key(kind, t0=t0, horizon=horizon, now=now)
     if _EXISTING_ANOMALIES is None:
-        _EXISTING_ANOMALIES = {k for a in read_jsonl(ANOMALIES) if (k := a.get("key"))}
+        _EXISTING_ANOMALIES = {k for a in iter_jsonl_with_archives(ANOMALIES) if (k := a.get("key"))}
     if key in _EXISTING_ANOMALIES:
         return
     rec = {"timestamp_utc": iso(now), "t0_utc": iso(t0), "horizon_min": horizon, "severity": severity,
@@ -449,6 +501,7 @@ class Models:
             self.meta["stage1_schema_hash"] = bundle.get("schema_hash")
             self.meta["stage1_multiscale_models"] = sorted(bundle.get("multiscale_models", {}))
             self.meta["stage1_prob_models"] = sorted(bundle.get("prob_models", {}))
+            self.meta["stage1_direct_prob_models"] = sorted(bundle.get("direct_prob_models", {}))
             if not self.s1:
                 self.errors.append("no Stage 1 LightGBM models found")
         except Exception as e:
@@ -1246,12 +1299,15 @@ def _prob_brier_entry(pv: float, actual_val: float | None, persist_val: float | 
 
 
 def score_pending(mrms) -> list[dict]:
-    forecasts = read_jsonl(FORECASTS)
-    scored = {(s.get("t0_utc"), s.get("horizon_min")) for s in read_jsonl(SCORES)}
+    forecasts = read_jsonl_with_archives(FORECASTS)
+    scored = {(s.get("t0_utc"), s.get("horizon_min")) for s in iter_jsonl_with_archives(SCORES)}
     now = utcnow()
     new_scores = []
     for fc in forecasts:
-        t0 = parse_iso(fc.get("t0_utc"))
+        t0_key = fc.get("t0_utc")
+        if not t0_key or all((t0_key, h) in scored for h in HORIZONS):
+            continue
+        t0 = parse_iso(t0_key)
         if t0 is None:
             continue
         created_dt = parse_iso(fc.get("created_utc"))
@@ -2082,9 +2138,9 @@ def rollup(
     min_n_paired_for_skill: int = MIN_N_PAIRED_FOR_SKILL,
     now_override: dt.datetime | None = None,
 ) -> dict:
-    scores = read_jsonl(SCORES)
-    forecasts = read_jsonl(FORECASTS)
-    anomalies = read_jsonl(ANOMALIES)
+    scores = read_jsonl_with_archives(SCORES)
+    forecasts = read_jsonl_with_archives(FORECASTS)
+    anomalies = read_jsonl_with_archives(ANOMALIES)
     now = now_override or utcnow()
     cut = now - dt.timedelta(hours=24)
     recent = lambda rows, key: [r for r in rows if (parse_iso(r.get(key)) or dt.datetime.min) >= cut]
@@ -2466,7 +2522,7 @@ def main() -> int:
     surf = tw.load_surface(surf_files)
     local = tw.load_local(local_files)
 
-    existing = {f.get("t0_utc") for f in read_jsonl(FORECASTS) if f.get("t0_utc")}
+    existing = {f.get("t0_utc") for f in iter_jsonl_with_archives(FORECASTS) if f.get("t0_utc")}
     targets: list[tuple[dt.datetime, str]] = []
     if latest_goes is not None:
         targets = select_forecast_targets(

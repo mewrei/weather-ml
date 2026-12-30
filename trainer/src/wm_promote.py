@@ -1,6 +1,7 @@
 """Primary scorecard, paired group bootstrap gating, atomic checkpoint promotion, and run-dir pruning (`Wave 3` `R12`)."""
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import math
@@ -1175,6 +1176,153 @@ def _ckpt_rel_str(base: Path, p: Path) -> str:
             return str(p)
 
 
+def _load_json_dict_safe(p: Path | None) -> dict | None:
+    if not isinstance(p, Path) or not p.is_file():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _load_component_summary_for_merge(
+    base: Path,
+    comp_run_id: str | None,
+    fallback_summary: dict | None,
+) -> dict | None:
+    if comp_run_id:
+        doc = _load_json_dict_safe(base / "runs" / str(comp_run_id) / "summary.json")
+        if doc is not None:
+            return doc
+    if fallback_summary is not None:
+        return fallback_summary
+    return _load_json_dict_safe(base / "legacy_pre_promotion_backup" / "latest_summary.json")
+
+
+def build_merged_active_summary(
+    candidate_summary: dict,
+    *,
+    ckpt_root: Path | None = None,
+    promote_stage1: bool = True,
+    promote_stage2: bool = True,
+    promote_stage2_online: bool = False,
+    s1_rid: str | None = None,
+    s2_rid: str | None = None,
+    s2o_rid: str | None = None,
+    s2o_active: bool | None = None,
+    prev_active_summary: dict | None = None,
+    pointer: dict | None = None,
+) -> dict:
+    """Assemble `checkpoints/active_summary.json` so held incumbent stages keep their own metrics on partial promotion."""
+    base = ckpt_root or CKPT
+    merged = copy.deepcopy(candidate_summary)
+    if pointer is not None and isinstance(merged.get("promotion"), dict):
+        merged["promotion"] = {**merged["promotion"], "pointer": copy.deepcopy(pointer)}
+    merged["active_component_run_ids"] = {
+        "stage1": s1_rid,
+        "stage2": s2_rid,
+        "stage2_online": s2o_rid,
+    }
+
+    if not promote_stage1:
+        inc_s1_doc = _load_component_summary_for_merge(base, s1_rid, prev_active_summary)
+        if isinstance(inc_s1_doc, dict):
+            if "stage1_lgbm" in inc_s1_doc:
+                merged["stage1_lgbm"] = copy.deepcopy(inc_s1_doc["stage1_lgbm"])
+            inc_bc = inc_s1_doc.get("best_checkpoints")
+            if isinstance(merged.get("best_checkpoints"), dict) and isinstance(inc_bc, dict) and "stage1" in inc_bc:
+                merged["best_checkpoints"]["stage1"] = copy.deepcopy(inc_bc["stage1"])
+            inc_sc = inc_s1_doc.get("primary_scorecard")
+            if isinstance(merged.get("primary_scorecard"), dict) and isinstance(inc_sc, dict):
+                for sc_key in (
+                    "spec",
+                    "active_tier",
+                    "active_probability_keys",
+                    "primary_bss_vs_advection",
+                    "primary_bss_vs_persistence",
+                    "primary_mean_brier",
+                    "prob_precip_site_60",
+                    "site_25km_p30",
+                    "site_25km_p60",
+                    "site_5km_p30",
+                ):
+                    if sc_key in inc_sc:
+                        merged["primary_scorecard"][sc_key] = copy.deepcopy(inc_sc[sc_key])
+
+    has_s2_section = isinstance(candidate_summary.get("stage2_unet"), dict) or not promote_stage2
+    cand_s2 = copy.deepcopy(candidate_summary.get("stage2_unet") or {})
+    merged_s2 = copy.deepcopy(cand_s2)
+    if not promote_stage2:
+        inc_s2_doc = _load_component_summary_for_merge(base, s2_rid, prev_active_summary)
+        if isinstance(inc_s2_doc, dict) and isinstance(inc_s2_doc.get("stage2_unet"), dict):
+            merged_s2 = copy.deepcopy(inc_s2_doc["stage2_unet"])
+            has_s2_section = True
+            inc_bc = inc_s2_doc.get("best_checkpoints")
+            if isinstance(merged.get("best_checkpoints"), dict):
+                if isinstance(inc_bc, dict) and "stage2" in inc_bc:
+                    merged["best_checkpoints"]["stage2"] = copy.deepcopy(inc_bc["stage2"])
+                elif "best_checkpoint" in merged_s2:
+                    merged["best_checkpoints"]["stage2"] = merged_s2.get("best_checkpoint")
+            inc_sc = inc_s2_doc.get("primary_scorecard")
+            if isinstance(merged.get("primary_scorecard"), dict) and isinstance(inc_sc, dict) and "stage2_experimental" in inc_sc:
+                merged["primary_scorecard"]["stage2_experimental"] = copy.deepcopy(inc_sc["stage2_experimental"])
+
+    online_is_active = (
+        bool(s2o_active)
+        if s2o_active is not None
+        else bool(s2o_rid or (pointer or {}).get("stage2_online_best"))
+    )
+    if promote_stage2_online and online_is_active:
+        for k in ("online_track", "online_params", "best_online_epoch", "best_online_checkpoint"):
+            if k in cand_s2:
+                merged_s2[k] = copy.deepcopy(cand_s2[k])
+        if merged_s2:
+            merged_s2["experimental"] = not bool((merged_s2.get("online_track") or {}).get("trained"))
+        cand_sc = candidate_summary.get("primary_scorecard")
+        if isinstance(merged.get("primary_scorecard"), dict) and isinstance(cand_sc, dict):
+            merged["primary_scorecard"]["stage2_online"] = copy.deepcopy(cand_sc.get("stage2_online"))
+        cand_bc = candidate_summary.get("best_checkpoints")
+        if isinstance(merged.get("best_checkpoints"), dict) and isinstance(cand_bc, dict):
+            merged["best_checkpoints"]["stage2_online"] = copy.deepcopy(cand_bc.get("stage2_online"))
+    elif online_is_active:
+        inc_s2o_doc = _load_component_summary_for_merge(base, s2o_rid, prev_active_summary)
+        if isinstance(inc_s2o_doc, dict) and isinstance(inc_s2o_doc.get("stage2_unet"), dict):
+            inc_s2o = inc_s2o_doc["stage2_unet"]
+            for k in ("online_track", "online_params", "best_online_epoch", "best_online_checkpoint"):
+                if k in inc_s2o:
+                    merged_s2[k] = copy.deepcopy(inc_s2o[k])
+            if merged_s2:
+                merged_s2["experimental"] = not bool((merged_s2.get("online_track") or {}).get("trained"))
+            inc_sc = inc_s2o_doc.get("primary_scorecard")
+            if isinstance(merged.get("primary_scorecard"), dict) and isinstance(inc_sc, dict):
+                merged["primary_scorecard"]["stage2_online"] = copy.deepcopy(inc_sc.get("stage2_online"))
+            inc_bc = inc_s2o_doc.get("best_checkpoints")
+            if isinstance(merged.get("best_checkpoints"), dict):
+                if isinstance(inc_bc, dict) and "stage2_online" in inc_bc:
+                    merged["best_checkpoints"]["stage2_online"] = copy.deepcopy(inc_bc["stage2_online"])
+                else:
+                    merged["best_checkpoints"]["stage2_online"] = inc_s2o.get("best_online_checkpoint")
+    else:
+        if merged_s2:
+            merged_s2["best_online_checkpoint"] = None
+            merged_s2["experimental"] = True
+            if isinstance(merged_s2.get("online_track"), dict) and merged_s2["online_track"].get("trained"):
+                merged_s2["online_track"] = {
+                    "trained": False,
+                    "track": "online_radar_residual",
+                    "skipped_reason": "candidate_online_track_not_promoted",
+                }
+        if isinstance(merged.get("primary_scorecard"), dict) and "stage2_online" in merged["primary_scorecard"]:
+            merged["primary_scorecard"]["stage2_online"] = None
+        if isinstance(merged.get("best_checkpoints"), dict) and "stage2_online" in merged["best_checkpoints"]:
+            merged["best_checkpoints"]["stage2_online"] = None
+
+    if has_s2_section and ("stage2_unet" in merged or merged_s2):
+        merged["stage2_unet"] = merged_s2
+    return merged
+
+
 def promote_staged_run(
     run_id: str,
     run_dir: Path,
@@ -1198,6 +1346,9 @@ def promote_staged_run(
     s2_legacy = base / "stage2_unet"
     sp = split_info or {}
     prev_act = active_before if active_before is not None else resolve_active_checkpoints(base)
+    prev_active_summary = _load_json_dict_safe(active_summ_path)
+    if prev_active_summary is None and prev_act.get("source") == "legacy":
+        prev_active_summary = _load_json_dict_safe(base / "latest_summary.json")
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     tw_mod = sys.modules.get("train_weather")
     be_copy = getattr(tw_mod, "_best_effort_atomic_copy", _best_effort_atomic_copy) if tw_mod is not None else _best_effort_atomic_copy
@@ -1340,7 +1491,8 @@ def promote_staged_run(
     s2o_tr: list[str] = []
     s2o_va: list[str] = []
     s2o_bm: list[str] = []
-    if promote_stage2_online and (s2_src / "best_online.pt").is_file():
+    s2o_promoted_effective = bool(promote_stage2_online and (s2_src / "best_online.pt").is_file())
+    if s2o_promoted_effective:
         s2o_rel = f"runs/{run_id}/stage2_unet/best_online.pt"
         s2o_rid = run_id
         s2o_prev_rid = prev_s2o_rid if prev_s2o_rid != run_id else None
@@ -1393,13 +1545,31 @@ def promote_staged_run(
         ptr["stage2_online_benchmark_groups"] = s2o_bm
     if legacy_backup_rel:
         ptr["legacy_backup_dir"] = legacy_backup_rel
-    if summary_obj is not None:
-        atomic_write_json(run_dir / "summary.json", summary_obj, default=float)
 
-    # 1. Flip current.json and active_summary.json FIRST (staged run_dir is already complete and immutable)
-    atomic_write_json(ptr_path, ptr)
+    cand_summary_doc = summary_obj if summary_obj is not None else _load_json_dict_safe(run_dir / "summary.json")
     if summary_obj is not None:
-        atomic_write_json(active_summ_path, summary_obj, default=float)
+        cand_to_write = dict(summary_obj)
+        if isinstance(cand_to_write.get("promotion"), dict):
+            cand_to_write["promotion"] = {**cand_to_write["promotion"], "pointer": ptr}
+        atomic_write_json(run_dir / "summary.json", cand_to_write, default=float)
+
+    # 1. Flip current.json and component-merged active_summary.json FIRST (staged run_dir is already complete and immutable)
+    atomic_write_json(ptr_path, ptr)
+    if cand_summary_doc is not None:
+        merged_active = build_merged_active_summary(
+            cand_summary_doc,
+            ckpt_root=base,
+            promote_stage1=promote_stage1,
+            promote_stage2=promote_stage2,
+            promote_stage2_online=s2o_promoted_effective,
+            s1_rid=s1_rid,
+            s2_rid=s2_rid,
+            s2o_rid=s2o_rid,
+            s2o_active=(s2o_rel is not None),
+            prev_active_summary=prev_active_summary,
+            pointer=ptr,
+        )
+        atomic_write_json(active_summ_path, merged_active, default=float)
     elif (run_dir / "summary.json").is_file():
         be_copy(run_dir / "summary.json", active_summ_path)
 
@@ -1442,6 +1612,22 @@ def promote_staged_run(
     if mirror_warnings:
         log(f"WARNING: legacy checkpoint mirror had lock/copy warnings (current.json is active): {mirror_warnings}")
         ptr["mirror_warnings"] = mirror_warnings
+        atomic_write_json(ptr_path, ptr)
+        if cand_summary_doc is not None:
+            merged_active = build_merged_active_summary(
+                cand_summary_doc,
+                ckpt_root=base,
+                promote_stage1=promote_stage1,
+                promote_stage2=promote_stage2,
+                promote_stage2_online=s2o_promoted_effective,
+                s1_rid=s1_rid,
+                s2_rid=s2_rid,
+                s2o_rid=s2o_rid,
+                s2o_active=(s2o_rel is not None),
+                prev_active_summary=prev_active_summary,
+                pointer=ptr,
+            )
+            atomic_write_json(active_summ_path, merged_active, default=float)
     return ptr
 
 

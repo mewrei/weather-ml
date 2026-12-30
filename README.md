@@ -90,7 +90,7 @@ A Python container (dependencies pinned in `collector/requirements.lock.txt`) wi
 
 | Mode | Service | What it collects |
 |------|---------|------------------|
-| `live` | `weather-live` | Clock-aligned 10-minute UTC cycles (`LIVE_INTERVAL_SEC`, default 600; `LIVE_ALIGN_OFFSET_SEC`, default 90 s past `:00/:10/...`): GOES ABI CONUS scans (satellite chosen dynamically via `select_goes_satellite()`, processed newest-first with per-object error isolation, capped retries, and a geostationary `lon_0` checkout drift guard), cropped around the full domain perimeter via shared GOES-R PUG projection math (`goes_align.py`) and saved atomically as lossless `schema_version=2` `uint16` 7-band `.npz` (`bands_packed`, `band_scales`, `band_offsets`, `band_fill_values`, `uint8` `dqf`, `proj_attrs`, and `Z`-suffixed `scan_start_utc`/`scan_end_utc` across C02, C07, C08, C09, C13, C14, C15 — the bands a GOES HRIT downlink carries); MRMS composite reflectivity, precipitation rate, precipitation flag and MESH (`schema_version=2`, anchoring auxiliary MRMS products within `<= 60 s` of `reflectivity`'s scan timestamp, persisting `live/_mrms_watermark.json` to catch up up to `MRMS_MAX_CATCHUP_HOURS` = 24 h across restarts plus a once-daily 24 h gap scan while refreshing S3 listings at most once per product/day per cycle so newly published slots appear, and reporting MRMS as degraded in `live/_status.json` when window slots are missing or stale); IEM ASOS/AWOS observations (with 5-minute temperature/dewpoint filled from the METAR remark T-group); LibreWXR snapshots. Writes per-source health to `live/_status.json` (with optional MQTT/HTTP alerts). A background MQTT thread (`paho-mqtt` v2 callback API) logs local station readings to `local_station.jsonl`, expiring stale per-sensor fields older than `MQTT_FIELD_MAX_AGE_SEC` (default 1800 s). |
+| `live` | `weather-live` | Clock-aligned 10-minute UTC cycles (`LIVE_INTERVAL_SEC`, default 600; `LIVE_ALIGN_OFFSET_SEC`, default 90 s past `:00/:10/...`): GOES ABI CONUS scans (satellite chosen dynamically via `select_goes_satellite()`, processed newest-first with per-object error isolation, capped retries, and a geostationary `lon_0` checkout drift guard), cropped around the full domain perimeter via shared GOES-R PUG projection math (`goes_align.py`) and saved atomically as lossless `schema_version=2` `uint16` 7-band `.npz` (`bands_packed`, `band_scales`, `band_offsets`, `band_fill_values`, `uint8` `dqf`, `proj_attrs`, and `Z`-suffixed `scan_start_utc`/`scan_end_utc` across C02, C07, C08, C09, C13, C14, C15 — the bands a GOES HRIT downlink carries); MRMS composite reflectivity, precipitation rate, precipitation flag and MESH (`schema_version=2`, anchoring auxiliary MRMS products within `<= 60 s` of `reflectivity`'s scan timestamp, persisting `live/_mrms_watermark.json` to catch up up to `MRMS_MAX_CATCHUP_HOURS` = 24 h across restarts plus a once-daily 24 h gap scan while refreshing S3 listings at most once per product/day per cycle so newly published slots appear, aging out missing auxiliary-only GRIBs after `MRMS_AUX_RETRY_MINUTES` = 90 min once primary `reflectivity` is valid so upstream auxiliary dropouts do not pin the watermark for 24 h, and reporting MRMS as degraded in `live/_status.json` when window slots are missing or stale); IEM ASOS/AWOS observations (with 5-minute temperature/dewpoint filled from the METAR remark T-group); LibreWXR snapshots. Writes per-source health to `live/_status.json` (with optional HTTP alerts and persistent background MQTT heartbeat/alert publishing). A background MQTT subscriber thread (`paho-mqtt` v2 callback API) logs local station readings to `local_station.jsonl`, expiring stale per-sensor fields older than `MQTT_FIELD_MAX_AGE_SEC` (default 1800 s). |
 | `hrit-ingest` | CLI / local SDR | Source-agnostic local SatDump HRIT / full-disk `MCMIPF` NetCDF ingest (`hrit_ingest.py`): derives 10-minute UTC slots strictly from dataset metadata (`time_coverage_start` / `t`), enforces the `lon_0` sub-satellite origin guard, writes `schema_version=2` `<YYYYMMDD_HHMM>.npz` crops, and provides 8-bit/10-bit quantization simulation and paired HRIT-vs-CMI overlap comparison (`compare_hrit_vs_cmi_pair`). |
 | `discover-storms` | `weather-storm-discover` | Two-stage coarse-to-fine MRMS S3 archive scanner (`discover_storms.py`, 2020-10-15 onward, resumable via `historical/storm_discovery_scan.json`): probes coarse reflectivity frames per day, refines active episodes (`>= 25 dBZ` scout / `>= 35 dBZ` storm target) at 30-minute cadence with peak-time `MESH` and `PrecipFlag` enrichment, selects up to `--target-events` (default 100) non-overlapping events stratified across meteorological seasons (`DJF`, `MAM`, `JJA`, `SON`) and storm regimes (`supercell`, `squall_line`, `convective`, `winter`, `stratiform`), verifies GOES-16/19 bucket availability, and writes `historical/discovered_events.json` atomically. |
 | `backfill` | `weather-backfill` | For each event in the merged catalog (`events.json` + non-overlapping `historical/discovered_events.json`): `schema_version=2` GOES-16 or GOES-19 ABI crops plus ASOS surface data. Writes `metadata.json`; exits non-zero if anything is incomplete so `restart: on-failure` retries gaps. |
@@ -220,7 +220,9 @@ train/serve import surface used by `infer_live.py`.
   canonical 50 km site-box maximum reflectivity and precipitation rate at
   +30/+60 min (`stage1`) plus hyperlocal 5 km and 25 km site-box reflectivity at
   +30/+60 min (`stage1_multiscale`), paired with satellite/surface-only direct
-  fallback regressors (when `t0` radar is unavailable) and 9 calibrated binary
+  fallback regressors and `direct_prob_*` fallback exceedance classifiers (used
+  automatically when causal `t0`/`t0-10m` radar is unavailable, while remaining
+  backwards-compatible with checkpoints predating `direct_prob_*.txt`) and 9 calibrated binary
   exceedance classifiers: `P(>= 20 dBZ)` and `P(>= 35 dBZ)` at +30/+60 min over
   50 km and 25 km site boxes, plus `prob_precip_site_60` (despite its name, this
   is `P(5 km max reflectivity >= 20 dBZ at any time in [t0+10m..t0+60m])`,
@@ -297,9 +299,13 @@ train/serve import surface used by `infer_live.py`.
   `--no-promote` stages without promoting). On first bootstrap from legacy
   unsplit checkpoints, pre-`current.json` weights are snapshotted into
   `checkpoints/legacy_pre_promotion_backup/` (marked with
-  `_backup_complete.json`). Rejected runs update
-  `checkpoints/latest_summary.json` (`is_active_production: false`) without
-  overwriting `checkpoints/active_summary.json`. Non-smoke runs prune stale
+  `_backup_complete.json`). Partial promotions assemble a component-merged
+  `checkpoints/active_summary.json` (retaining held incumbent stage/track
+  metrics and recording `active_component_run_ids`) while keeping the candidate
+  run's unmerged evaluation in `checkpoints/runs/<run_id>/summary.json`.
+  Rejected runs update `checkpoints/latest_summary.json`
+  (`is_active_production: false`) without overwriting
+  `checkpoints/active_summary.json`. Non-smoke runs prune stale
   frame-cache entries and old staged run dirs while protecting active and
   rollback run dirs for *all* promoted stages and tracks.
 - **`--check-retrain-needed` & `--smoke-test`.** `--check-retrain-needed` runs a
@@ -406,7 +412,10 @@ Each run:
    `inference_scores.jsonl`, and `inference_anomalies.jsonl` into
    `logs/archive/<stem>_YYYYMM.jsonl` once a file exceeds
    `WEATHER_ML_INFER_LOG_MAX_BYTES` (default 10 MiB) while retaining recent
-   active records (`WEATHER_ML_INFER_LOG_KEEP_DAYS`, default 30 days).
+   active records (`WEATHER_ML_INFER_LOG_KEEP_DAYS`, default 30 days), and reads
+   both archived monthly shards and active JSONL files across `rollup()`,
+   `score_pending()`, forecast watermarks, and anomaly deduplication so all-time
+   rollups and scored-slot tracking never lose rotated history.
 
 Feature row construction, Stage 1 bundle prediction and the U-Net architecture
 are imported from `train_weather.py`, so inference cannot drift from training.
@@ -600,6 +609,7 @@ python scripts/privacy_check.py
 python scripts/test_privacy_check.py
 python scripts/test_acars_wx_logger.py
 python scripts/regression_test.py
+python scripts/run_regression_without_git.py
 python -m pytest trainer/tests -q
 ```
 

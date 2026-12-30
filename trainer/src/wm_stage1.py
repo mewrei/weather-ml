@@ -64,6 +64,7 @@ def load_stage1_bundle(s1_dir: Path) -> dict:
     multiscale_models = {}
     direct_multiscale_models = {}
     prob_models = {}
+    direct_prob_models = {}
     for tgt in STAGE1_TARGETS:
         p = s1_dir / f"{tgt}.txt"
         if p.is_file():
@@ -82,6 +83,9 @@ def load_stage1_bundle(s1_dir: Path) -> dict:
         pp = s1_dir / f"{pname}.txt"
         if pp.is_file():
             prob_models[pname] = lgb.Booster(model_file=str(pp))
+        dpp = s1_dir / f"direct_{pname}.txt"
+        if dpp.is_file():
+            direct_prob_models[pname] = lgb.Booster(model_file=str(dpp))
     return {
         "dir": s1_dir,
         "feat_cols": feat_cols,
@@ -90,11 +94,14 @@ def load_stage1_bundle(s1_dir: Path) -> dict:
         "target_mode": meta.get("target_mode", "direct"),
         "prob_thresholds": meta.get("prob_thresholds", {}),
         "prob_calibrators": meta.get("prob_calibrators", {}),
+        "direct_prob_thresholds": meta.get("direct_prob_thresholds", {}),
+        "direct_prob_calibrators": meta.get("direct_prob_calibrators", {}),
         "models": models,
         "direct_models": direct_models,
         "multiscale_models": multiscale_models,
         "direct_multiscale_models": direct_multiscale_models,
         "prob_models": prob_models,
+        "direct_prob_models": direct_prob_models,
         "meta": meta,
     }
 
@@ -196,9 +203,32 @@ def predict_stage1_df(bundle: dict, df) -> tuple[dict[str, np.ndarray], dict[str
 
     probs: dict[str, np.ndarray] = {}
     calibrators = bundle.get("prob_calibrators") or {}
+    direct_prob_models = bundle.get("direct_prob_models") or {}
+    direct_calibrators = bundle.get("direct_prob_calibrators") or {}
+    prob_tgt_map = {pname: tgt for pname, tgt, _thr in STAGE1_PROB_SPECS}
     for pname, pbooster in bundle["prob_models"].items():
-        raw_p = np.asarray(pbooster.predict(X), dtype=float)
-        probs[pname] = apply_platt_calibration(raw_p, calibrators.get(pname))
+        ptgt = prob_tgt_map.get(pname)
+        if ptgt is not None:
+            anchor = (
+                _stage1_anchor_series(df_prep, ptgt, tmode)
+                if tmode in ("residual", "advection_residual")
+                else _persist_series_for_target(df_prep, ptgt)
+            )
+            miss = ~np.isfinite(anchor)
+        else:
+            miss = np.zeros(len(df_prep), dtype=bool)
+        if miss.any() and pname in direct_prob_models and Xd is not None:
+            p_out = np.empty(len(df_prep), dtype=float)
+            have = ~miss
+            if have.any():
+                raw_have = np.asarray(pbooster.predict(X.loc[have]), dtype=float)
+                p_out[have] = apply_platt_calibration(raw_have, calibrators.get(pname))
+            raw_miss = np.asarray(direct_prob_models[pname].predict(Xd.loc[miss]), dtype=float)
+            p_out[miss] = apply_platt_calibration(raw_miss, direct_calibrators.get(pname))
+            probs[pname] = p_out
+        else:
+            raw_p = np.asarray(pbooster.predict(X), dtype=float)
+            probs[pname] = apply_platt_calibration(raw_p, calibrators.get(pname))
     return preds, probs
 
 
@@ -681,6 +711,8 @@ def train_stage1_models(
 
     # 3. Binary storm-exceedance classifiers: 50 km, 25 km, and 5 km 60-min site precipitation window (`R5`)
     prob_calibrators: dict[str, dict] = {}
+    direct_prob_thresholds: dict[str, float] = {}
+    direct_prob_calibrators: dict[str, dict] = {}
     lgb_clf_kw = dict(
         objective="binary",
         n_estimators=60 if smoke else 400,
@@ -711,6 +743,7 @@ def train_stage1_models(
         clf = lgb.LGBMClassifier(**lgb_clf_kw)
         va_c = df_va[np.isfinite(df_va[tgt])] if len(df_va) else df_va
         cfit_kw = {}
+        yv_bin = None
         if len(va_c) >= 5 and not smoke:
             yv_bin = (va_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(int)
             if 0 < int(yv_bin.sum()) < len(yv_bin):
@@ -732,7 +765,8 @@ def train_stage1_models(
             pthr = best_prob_threshold((va_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(float), pv_cal)
             thr_source = "val_fallback"
         prob_thresholds[pname] = pthr
-        stage1["exceedance_classifiers"][pname] = {
+
+        clf_summary = {
             "target": tgt,
             "threshold_dbz": thr_dbz,
             "train_rows": int(len(tr_c)),
@@ -740,7 +774,44 @@ def train_stage1_models(
             "calibration": cal_info,
             "prob_threshold": pthr,
             "prob_threshold_source": thr_source,
+            "has_direct_fallback": False,
         }
+        if direct_feat_cols:
+            d_cal_info, d_oof_cal = _fit_oof_platt_calibrator(
+                tr_c[direct_feat_cols], y_bin, tr_c["group"].to_numpy(dtype=str), lgb_clf_kw, smoke=smoke
+            )
+            direct_prob_calibrators[pname] = d_cal_info
+
+            dclf = lgb.LGBMClassifier(**lgb_clf_kw)
+            dcfit_kw = {}
+            if yv_bin is not None and 0 < int(yv_bin.sum()) < len(yv_bin):
+                dcfit_kw = {
+                    "eval_set": [(va_c[direct_feat_cols], yv_bin)],
+                    "callbacks": [lgb.early_stopping(50, verbose=False)],
+                }
+            dclf.fit(tr_c[direct_feat_cols], y_bin, **dcfit_kw)
+            atomic_lgb_save(dclf.booster_, s1_dir / f"direct_{pname}.txt")
+
+            dpthr = 0.5
+            d_thr_source = "default"
+            if d_oof_cal is not None and np.isfinite(d_oof_cal).any():
+                dpthr = best_prob_threshold(y_bin.astype(float), d_oof_cal)
+                d_thr_source = "train_group_oof"
+            elif len(va_c):
+                dpv_raw = np.asarray(dclf.booster_.predict(va_c[direct_feat_cols].astype(float)), dtype=float)
+                dpv_cal = apply_platt_calibration(dpv_raw, d_cal_info)
+                dpthr = best_prob_threshold((va_c[tgt].to_numpy(dtype=float) >= thr_dbz).astype(float), dpv_cal)
+                d_thr_source = "val_fallback"
+            direct_prob_thresholds[pname] = dpthr
+            clf_summary.update(
+                {
+                    "has_direct_fallback": True,
+                    "direct_calibration": d_cal_info,
+                    "direct_prob_threshold": dpthr,
+                    "direct_prob_threshold_source": d_thr_source,
+                }
+            )
+        stage1["exceedance_classifiers"][pname] = clf_summary
 
     schema_meta = {
         "schema_version": 3,
@@ -753,6 +824,8 @@ def train_stage1_models(
         "multiscale_targets": list(STAGE1_MULTISCALE_TARGETS),
         "prob_thresholds": prob_thresholds,
         "prob_calibrators": prob_calibrators,
+        "direct_prob_thresholds": direct_prob_thresholds,
+        "direct_prob_calibrators": direct_prob_calibrators,
         "run_id": run_id,
     }
     atomic_write_json(s1_dir / "feature_columns.json", feat_cols)

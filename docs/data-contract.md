@@ -15,7 +15,7 @@ The `collector/` container and the `trainer/` host communicate **exclusively** t
     backfill_summary.json              # Latest GOES + ASOS historical backfill summary
     mrms_backfill_summary.json         # Latest MRMS / Level II radar historical backfill summary
     <event_name>/
-      metadata.json                    # GOES + ASOS event backfill metadata (+ optional regime tag)
+      metadata.json                    # GOES + ASOS event backfill metadata (with nested `event.label` / `event.regime` / `event.discovery.regime`)
       mrms_metadata.json               # MRMS event backfill metadata
       nexrad_metadata.json             # Pre-MRMS NEXRAD Level II volume backfill metadata
       surface_asos.csv                 # Enriched IEM ASOS/AWOS observations covering [start-2h, end+1h]
@@ -33,6 +33,7 @@ The `collector/` container and the `trainer/` host communicate **exclusively** t
       surface_asos_HHMM.csv            # 10-minute IEM ASOS snapshot
       surface_asos_daily.csv           # Deduplicated daily ASOS table keyed by (station, valid)
       local_station.jsonl              # Append-only local MQTT weather-station records (fresh fields only)
+      acars_wx.jsonl                   # Optional append-only ACARS/VDL2 aircraft weather observations
       librewxr/YYYYMMDD_HHMM.json      # Optional regional storm-cell / alert / lightning snapshots
 ```
 
@@ -93,7 +94,8 @@ Older `.npz` files omit `schema_version` (treated as `1`) and store `bands` (`fl
 | `anchor_time_utc` | `str` scalar | Reflectivity scan timestamp (`...Z`) used to anchor auxiliary products within `<= 60 s`. |
 | `max_product_skew_s` | `float32` scalar | Maximum timestamp spread in seconds across present MRMS products in the slot. |
 | `products` | `str (<=4,)` | `<field>=<MRMSProduct>@YYYYMMDD-HHMMSS` provenance entries. |
-| `missing` | `str (K,)` | Names of any MRMS products unavailable when the slot was written (triggers partial-slot repair on subsequent cycles). |
+| `missing` | `str (K,)` | Names of any MRMS products unavailable when the slot was written. Live cycles retry partial slots until complete, aging out missing auxiliary-only products after `MRMS_AUX_RETRY_MINUTES` (default `90` min) once primary `reflectivity` is valid; `gap_backfill.py` and `mrms-backfill` still repair any remaining missing products if present on S3. |
+| `missing_values` | `str` scalar | Human-readable legend documenting missing/no-coverage sentinels (`NaN` for `float16` arrays, `-3` for `int8` `precip_flag`). |
 
 ---
 
@@ -108,10 +110,13 @@ Older `.npz` files omit `schema_version` (treated as `1`) and store `bands` (`fl
 | `scan_time_utc` | `str` scalar | Volume scan start timestamp (`YYYY-MM-DDTHH:MM:SSZ`), selected causally from `(slot - 10 min, slot]`. |
 | `grid_config_hash` | `str` scalar | SHA-256 digest of `(SITE, LAT0, LON0, NLAT, NLON, STEP, MAX_RANGE_KM, causal_mode, qc_version)` used to invalidate stale gridded caches automatically. |
 | `qc_applied` | `str` scalar (JSON) | Summary of dual-pol `RHOHV` and speckle QC gates filtered. |
+| `source` | `str` scalar | Raw NEXRAD Level II volume scan filename selected for the slot. |
+| `product` | `str` scalar | Human-readable description of the `<SITE>` Level II composite reflectivity grid and QC pass. |
 
 ---
 
-## 5. Surface Observations (`surface_asos*.csv`, `local_station.jsonl`)
+## 5. Surface & Aircraft Observations (`surface_asos*.csv`, `local_station.jsonl`, `acars_wx.jsonl`)
 
 - **ASOS/AWOS (`surface_asos.csv`, `surface_asos_daily.csv`):** Comma-separated table from IEM (`station,valid,lat,lon,tmpf,dwpf,relh,drct,sknt,gust,alti,mslp,p01i,vsby,wxcodes,ice_accretion_1hr,metar`) in UTC (`valid` formatted `YYYY-MM-DD HH:MM`), with missing 5-minute HFMETAR `tmpf`/`dwpf` enriched from the raw METAR `RMK T-group`. Trainer enforces strict causal `valid <= t0` lookback (`[t0 - 180 min, t0]`).
 - **Local MQTT Weather Station (`local_station.jsonl`):** One JSON object per station `eventDate` (`received_utc`, `eventDate`, `station_id`, plus numeric sensor fields such as `temperatureOutdoor`, `dewpoint`, `humidityOutdoor`, `barometricPressureRelative`, `windSpeed`, `windGust`, `rainHourly`, `solarRadiation`). The collector tracks per-sensor arrival timestamps and expires any sensor field older than `MQTT_FIELD_MAX_AGE_SEC` (default `1800 s`) before flushing so offline sensors are omitted rather than repeated stale. Trainer enforces strict causal `ts <= t0` lookback.
+- **ACARS / VDL Mode 2 Aircraft Weather (`acars_wx.jsonl`, optional):** One JSON object per decoded aircraft weather downlink (`ts_utc`, `source`, `freq_mhz`, `wx_type`, `parsed`, `observations`, `hub_row_id`, `raw`), logged by `collector/acars_wx_logger.py`. Recorded for future thermodynamic/wind-shear feature engineering; see [docs/acars-wx-logger.md](acars-wx-logger.md) for the full field specification.

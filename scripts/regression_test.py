@@ -1200,6 +1200,118 @@ def test_collector() -> None:
             f"rec={st_rec} api={api_v_num} sleep={(sleep_aligned, sleep_near_mark)}",
         )
 
+        # 5b. Wave 4 P2 F6 (MRMS auxiliary product aging) & F10 (persistent background MQTT publisher + topic opt-out)
+        aux_p = tdir / "w4_mrms_aux" / "20260620_1000.npz"
+        aux_p.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            aux_p,
+            schema_version=np.int32(2),
+            reflectivity=np.full((4, 4), 19.0, dtype=np.float16),
+            precip_rate=np.zeros((4, 4), dtype=np.float16),
+            precip_flag=np.zeros((4, 4), dtype=np.int8),
+            mesh=np.full((4, 4), np.nan, dtype=np.float16),
+            lat=np.linspace(col.LAT_MAX, col.LAT_MIN, 4, dtype=np.float32),
+            lon=np.linspace(col.LON_MIN, col.LON_MAX, 4, dtype=np.float32),
+            missing=np.array(["mesh"], dtype=str),
+        )
+        refl_miss_p = tdir / "w4_mrms_aux" / "20260620_1010.npz"
+        np.savez_compressed(
+            refl_miss_p,
+            schema_version=np.int32(2),
+            reflectivity=np.full((4, 4), np.nan, dtype=np.float16),
+            precip_rate=np.zeros((4, 4), dtype=np.float16),
+            precip_flag=np.zeros((4, 4), dtype=np.int8),
+            mesh=np.zeros((4, 4), dtype=np.float16),
+            lat=np.linspace(col.LAT_MAX, col.LAT_MIN, 4, dtype=np.float32),
+            lon=np.linspace(col.LON_MIN, col.LON_MAX, 4, dtype=np.float32),
+            missing=np.array(["reflectivity"], dtype=str),
+        )
+        sl_f6 = dt.datetime(2026, 6, 20, 10, 0, tzinfo=dt.timezone.utc)
+        check(
+            "Wave 4 P2 F6 mrms_slot_needs_refetch ages out missing auxiliary products after MRMS_AUX_RETRY_MINUTES while never aging out missing reflectivity",
+            col.mrms_slot_needs_refetch(aux_p) is True
+            and col.mrms_slot_needs_refetch(aux_p, slot=sl_f6, now=sl_f6 + dt.timedelta(minutes=45), aux_retry_minutes=90) is True
+            and col.mrms_slot_needs_refetch(aux_p, slot=sl_f6, now=sl_f6 + dt.timedelta(minutes=95), aux_retry_minutes=90) is False
+            and col.mrms_slot_needs_refetch(refl_miss_p, slot=sl_f6, now=sl_f6 + dt.timedelta(minutes=180), aux_retry_minutes=90) is True,
+            "mrms_slot_needs_refetch aux aging mismatch",
+        )
+
+        class _W4PubInfo:
+            rc = 0
+
+        class _W4PubClient:
+            def __init__(self, cid=""):
+                self.cid = cid
+                self.connected = True
+                self.on_connect = None
+                self.on_disconnect = None
+                self.connects = 0
+                self.pubs = 0
+
+            def username_pw_set(self, u, p=None):
+                pass
+
+            def reconnect_delay_set(self, min_delay=1, max_delay=120):
+                pass
+
+            def connect_async(self, h, p, keepalive=60):
+                self.connects += 1
+
+            def loop_start(self):
+                if self.connected and self.on_connect is not None:
+                    self.on_connect(self, None, None, 0)
+
+            def loop_stop(self):
+                pass
+
+            def disconnect(self):
+                pass
+
+            def is_connected(self):
+                return self.connected
+
+            def publish(self, topic, payload="", qos=0, retain=False):
+                if not self.connected:
+                    raise RuntimeError("unconnected publish")
+                self.pubs += 1
+                return _W4PubInfo()
+
+        class _W4MqttMod:
+            def __init__(self):
+                self.clients = []
+
+            def Client(self, client_id=""):
+                c = _W4PubClient(client_id)
+                self.clients.append(c)
+                return c
+
+        old_mq_host = col.MQTT_HOST
+        col._reset_mqtt_publisher()
+        try:
+            col.MQTT_HOST = "mqtt-broker.example.lan"
+            w4_mq = _W4MqttMod()
+            r_opt_out = col._publish_mqtt_message("none", {"x": 1}, mqtt_mod=w4_mq)
+            r_pub1 = col._publish_mqtt_message("weather-ml/heartbeat/collector", {"c": 1}, retain=True, mqtt_mod=w4_mq)
+            r_pub2 = col._publish_mqtt_message("weather-ml/heartbeat/collector", {"c": 2}, retain=True, mqtt_mod=w4_mq)
+            w4_mq.clients[0].connected = False
+            if w4_mq.clients[0].on_disconnect is not None:
+                w4_mq.clients[0].on_disconnect(w4_mq.clients[0], None, 1)
+            r_disconn = col._publish_mqtt_message("weather-ml/heartbeat/collector", {"c": 3}, retain=True, mqtt_mod=w4_mq)
+        finally:
+            col._reset_mqtt_publisher()
+            col.MQTT_HOST = old_mq_host
+        check(
+            "Wave 4 P2 F10 _publish_mqtt_message reuses one persistent client, skips unconnected publishes cleanly, and honors topic opt-out",
+            (not r_opt_out)
+            and r_pub1
+            and r_pub2
+            and (not r_disconn)
+            and len(w4_mq.clients) == 1
+            and w4_mq.clients[0].connects == 1
+            and w4_mq.clients[0].pubs == 2,
+            f"clients={len(w4_mq.clients)} res={(r_opt_out, r_pub1, r_pub2, r_disconn)}",
+        )
+
 
 def test_acars_wx_logger() -> None:
     """ACARS/VDL2 weather logger: format parsers, schema, daily UTC files, idempotency."""
@@ -5118,6 +5230,105 @@ def test_trainer() -> None:
             and abs(float((on_a_w4.get("advection_baseline_refl_p30") or {}).get("rmse") or -1.0) - 4.0) < 1e-4,
             f"off={off_p_w4} on_p={on_p_w4} on_a={on_a_w4}",
         )
+
+        # 27. Wave 4 P2/P3 (F3 archive-aware JSONL readers, F7 component-merged active_summary.json, F8 direct_prob_* fallback)
+        arch_rows = inf.read_jsonl_with_archives(rot_file, dedup_keys=("seq",))
+        check(
+            "Wave 4 P2 F3 read_jsonl_with_archives combines rotated logs/archive/<stem>_YYYYMM.jsonl shards with active JSONL",
+            len(arch_rows) == 220 and arch_rows[0].get("seq") == 0 and arch_rows[-1].get("seq") == 219,
+            f"len={len(arch_rows)}",
+        )
+
+        merged_f7 = tw.build_merged_active_summary(
+            {
+                "run_id": "cand_1",
+                "primary_scorecard": {
+                    "primary_bss_vs_advection": 0.22,
+                    "stage2_experimental": {"refl_p30_rmse": 8.4},
+                    "stage2_online": {"refl_p30_rmse": 7.1},
+                },
+                "stage1_lgbm": {"targets": {"y_refl_30": {"rmse": 4.9}}},
+                "stage2_unet": {
+                    "experimental": False,
+                    "val_metrics": {"refl_p30": {"rmse": 8.4}},
+                    "online_track": {"trained": True, "val_metrics": {"refl_p30": {"rmse": 7.1}}},
+                },
+                "promotion": {"promoted": True},
+                "best_checkpoints": {"stage1": ["c_s1"], "stage2": "c_s2", "stage2_online": "c_s2o"},
+            },
+            ckpt_root=tdir / "w4_merge_ckpt",
+            promote_stage1=True,
+            promote_stage2=False,
+            promote_stage2_online=False,
+            s1_rid="cand_1",
+            s2_rid="inc_1",
+            s2o_rid="inc_1",
+            s2o_active=True,
+            prev_active_summary={
+                "run_id": "inc_1",
+                "primary_scorecard": {
+                    "primary_bss_vs_advection": 0.08,
+                    "stage2_experimental": {"refl_p30_rmse": 4.2},
+                    "stage2_online": {"refl_p30_rmse": 3.3},
+                },
+                "stage1_lgbm": {"targets": {"y_refl_30": {"rmse": 6.0}}},
+                "stage2_unet": {
+                    "experimental": False,
+                    "val_metrics": {"refl_p30": {"rmse": 4.2}},
+                    "online_track": {"trained": True, "val_metrics": {"refl_p30": {"rmse": 3.3}}},
+                },
+                "best_checkpoints": {"stage1": ["i_s1"], "stage2": "i_s2", "stage2_online": "i_s2o"},
+            },
+        )
+        check(
+            "Wave 4 P3 F7 build_merged_active_summary preserves held incumbent Stage 2 metrics when only Stage 1 promotes",
+            merged_f7["stage1_lgbm"]["targets"]["y_refl_30"]["rmse"] == 4.9
+            and merged_f7["stage2_unet"]["val_metrics"]["refl_p30"]["rmse"] == 4.2
+            and merged_f7["stage2_unet"]["online_track"]["val_metrics"]["refl_p30"]["rmse"] == 3.3
+            and merged_f7["primary_scorecard"]["stage2_experimental"]["refl_p30_rmse"] == 4.2
+            and merged_f7["primary_scorecard"]["stage2_online"]["refl_p30_rmse"] == 3.3
+            and merged_f7["active_component_run_ids"] == {"stage1": "cand_1", "stage2": "inc_1", "stage2_online": "inc_1"},
+            str(merged_f7.get("active_component_run_ids")),
+        )
+
+        try:
+            import pandas as _pd_f8
+
+            class _StubProbB:
+                def __init__(self, p: float):
+                    self.p = p
+
+                def predict(self, x):
+                    return np.full(len(x), self.p, dtype=float)
+
+            f8_fcols = list(tw.STAGE1_FEATURE_COLUMNS)
+            f8_dfcols = list(tw.STAGE1_DIRECT_FEATURE_COLUMNS)
+            f8_bundle = {
+                "feat_cols": f8_fcols,
+                "direct_feat_cols": f8_dfcols,
+                "schema_hash": tw.stage1_schema_hash(f8_fcols),
+                "target_mode": "advection_residual",
+                "models": {"y_refl_30": _StubProbB(1.0)},
+                "direct_models": {"y_refl_30": _StubProbB(9.0)},
+                "prob_models": {"prob_refl35_25km_30": _StubProbB(0.15)},
+                "direct_prob_models": {"prob_refl35_25km_30": _StubProbB(0.78)},
+                "prob_calibrators": {"prob_refl35_25km_30": {"a": 1.0, "b": 0.0}},
+                "direct_prob_calibrators": {"prob_refl35_25km_30": {"a": 1.0, "b": 0.0}},
+            }
+            f8_df = _pd_f8.DataFrame(np.zeros((2, len(f8_fcols)), dtype=float), columns=f8_fcols)
+            for _rc in ("radar_site_max_t0", "radar_ring_0_25km_max_t0", "radar_advect_site_refl_30", "radar_advect_site_refl_25km_30"):
+                if _rc in f8_df.columns:
+                    f8_df.loc[0, _rc] = 15.0
+                    f8_df.loc[1, _rc] = np.nan
+            _, f8_probs = tw.predict_stage1_df(f8_bundle, f8_df)
+            check(
+                "Wave 4 P3 F8 predict_stage1_df dispatches no-radar rows to direct_prob_* fallback classifiers",
+                abs(float(f8_probs["prob_refl35_25km_30"][0]) - 0.15) < 1e-6
+                and abs(float(f8_probs["prob_refl35_25km_30"][1]) - 0.78) < 1e-6,
+                str(f8_probs["prob_refl35_25km_30"].tolist()),
+            )
+        except ImportError as exc:
+            skip("Wave 4 P3 F8 direct_prob_* fallback check", f"missing optional ML package: {exc.name}")
 
 
 
