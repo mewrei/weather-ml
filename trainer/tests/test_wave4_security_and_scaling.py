@@ -604,3 +604,354 @@ def test_f8_part2_live_stage2_prate_and_spatial_exceedance_scoring_and_rollup(mo
         assert h30_all["stage2_full_grid_prate_rmse"]["n"] == 1
         assert h30_all["stage2_prob"]["prob_refl20_p30"]["n"] == 1
         assert h60_all["stage2_prob"]["prob_refl35_p60"]["n"] == 1
+
+
+def test_pr19_shared_data_file_modes_and_override(monkeypatch):
+    import stat
+
+    import grid_nexrad as gn
+    import hrit_ingest as hi
+    import wm_data
+
+    def _assert_expected_mode(path: Path, posix_expected: int) -> None:
+        imode = stat.S_IMODE(path.stat().st_mode)
+        if os.name != "nt":
+            assert imode == posix_expected
+        else:
+            assert (imode & 0o444) == 0o444
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        monkeypatch.setattr(tw, "FRAME_CACHE", tmp / "frame_cache")
+        for mod in (hi, wm_data, ntf, gn):
+            monkeypatch.setattr(mod, "_INIT_UMASK", 0o022)
+        monkeypatch.delenv("WEATHER_ML_DATA_FILE_MODE", raising=False)
+
+        p_col_txt = tmp / "col_status.json"
+        col.atomic_write_text(p_col_txt, "{}")
+        _assert_expected_mode(p_col_txt, 0o644)
+
+        p_goes = tmp / "goes" / "20260620_1200.npz"
+        hi.atomic_save_goes_npz(
+            p_goes,
+            {
+                "schema_version": np.int32(2),
+                "bands_packed": np.zeros((7, 8, 8), dtype=np.uint16),
+                "band_scales": np.full(7, 0.005, dtype=np.float32),
+                "band_offsets": np.full(7, 100.0, dtype=np.float32),
+            },
+        )
+        _assert_expected_mode(p_goes, 0o644)
+
+        _ = tw.cached_goes(p_goes)
+        goes_cache_path, _ = tw.goes_cache_key_for(p_goes)
+        _assert_expected_mode(goes_cache_path, 0o644)
+
+        p_mrms = tmp / "mrms" / "20260620_1200.npz"
+        _write_synthetic_mrms_npz(p_mrms, refl_val=15.0, prate_val=1.0)
+
+        p_tw_txt = tmp / "tw_meta.json"
+        tw.atomic_write_text(p_tw_txt, "{}")
+        _assert_expected_mode(p_tw_txt, 0o644)
+
+        loaded_rad = tw.cached_radar(p_mrms, "mrms")
+        rad_cache_path = Path(str(loaded_rad["_cache_key"]))
+        _assert_expected_mode(rad_cache_path, 0o644)
+
+        p_hb = tmp / "heartbeat.json"
+        ntf.atomic_write_json(p_hb, {"ok": True})
+        _assert_expected_mode(p_hb, 0o644)
+
+        p_gn = tmp / "nexrad_grid.npz"
+        gn.atomic_save(
+            p_gn,
+            schema_version=np.int32(2),
+            reflectivity=np.zeros((4, 4), dtype=np.float16),
+        )
+        _assert_expected_mode(p_gn, 0o644)
+
+        # Explicit octal override is honored by both collector and trainer
+        monkeypatch.setenv("WEATHER_ML_DATA_FILE_MODE", "0640")
+        p_custom_col = tmp / "col_0640.json"
+        p_custom_tw = tmp / "tw_0640.json"
+        col.atomic_write_text(p_custom_col, "{}")
+        tw.atomic_write_text(p_custom_tw, "{}")
+        _assert_expected_mode(p_custom_col, 0o640)
+        _assert_expected_mode(p_custom_tw, 0o640)
+
+
+def test_pr19_warnings_on_current_json_rejection_and_unreadable_secret_file(monkeypatch, capsys):
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        ckpt_root = tmp / "checkpoints"
+        ckpt_root.mkdir()
+
+        # 1. Path traversal in current.json logs WARNING and falls back to legacy
+        (ckpt_root / "current.json").write_text(
+            json.dumps({"stage1_dir": "../outside_s1", "stage2_best": "runs/r1/stage2_unet/best.pt"}),
+            encoding="utf-8",
+        )
+        res_trav = tw.resolve_active_checkpoints(ckpt_root)
+        out_trav = capsys.readouterr()
+        assert res_trav["source"] == "legacy"
+        assert "WARNING:" in out_trav.out
+        assert "rejected" in out_trav.out
+
+        # 2. Malformed JSON in current.json logs WARNING and falls back to legacy
+        (ckpt_root / "current.json").write_text("{corrupt-json", encoding="utf-8")
+        res_bad = tw.resolve_active_checkpoints(ckpt_root)
+        out_bad = capsys.readouterr()
+        assert res_bad["source"] == "legacy"
+        assert "WARNING:" in out_bad.out
+        assert "failed to parse" in out_bad.out
+
+        # 3. Unreadable *_FILE in notify._secret_env logs WARNING to stderr and falls back to <NAME>
+        ntf._WARNED_SECRET_FILES.clear()
+        missing_secret_path = tmp / "missing_secret_file.txt"
+        monkeypatch.setenv("WEATHER_ML_DEMO_CRED_FILE", str(missing_secret_path))
+        monkeypatch.setenv("WEATHER_ML_DEMO_CRED", "fallback-cred-val")
+        val = ntf._secret_env("WEATHER_ML_DEMO_CRED")
+        out_sec = capsys.readouterr()
+        assert val == "fallback-cred-val"
+        assert "[notify] WARNING:" in out_sec.err
+        assert "WEATHER_ML_DEMO_CRED_FILE" in out_sec.err
+
+
+def test_pr19_lazy_frame_stores_track_true_peak_and_skip_network_stat_when_warmed(monkeypatch):
+    import wm_data
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        monkeypatch.setattr(tw, "FRAME_CACHE", tmp / "frame_cache")
+
+        goes_paths = []
+        radar_keys = []
+        for idx in range(4):
+            gp = tmp / "goes" / f"OR_ABI-L2-MCMIPC-M6_G19_s202617112{idx}1150.npz"
+            gp.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(gp, bands=np.full((7, 16, 24), 260.0 + idx, dtype=np.float16))
+            goes_paths.append(gp)
+
+            rp = tmp / "mrms" / f"20260620_12{idx}0.npz"
+            _write_synthetic_mrms_npz(rp, refl_val=10.0 + 10.0 * idx, prate_val=float(idx))
+            radar_keys.append((rp, "mrms"))
+
+        g_store = tw.LazyGoesFrameStore(goes_paths, max_ram_frames=2)
+        r_store = tw.LazyRadarFrameStore(radar_keys, max_ram_frames=2)
+        g_store.warm_ssd(workers=1)
+        r_store.warm_ssd(workers=1)
+
+        # Once warmed onto local SSD, LRU misses MUST NOT stat network source files
+        def _forbid_source_stat(p):
+            raise AssertionError(f"Unexpected network _source_stat({p}) on warmed frame store")
+
+        monkeypatch.setattr(wm_data, "_source_stat", _forbid_source_stat)
+        monkeypatch.setattr(tw, "_source_stat", _forbid_source_stat)
+
+        for gp in goes_paths:
+            arr = g_store[gp]
+            assert arr.shape == (7, tw.OUT_H, tw.OUT_W)
+        for rk in radar_keys:
+            fd = r_store[rk]
+            assert "refl" in fd
+
+        assert g_store.peak_resident_frames == 2
+        assert r_store.peak_resident_frames == 2
+        g_store.clear_ram()
+        r_store.clear_ram()
+        assert g_store.resident_frames == 0
+        assert r_store.resident_frames == 0
+        # peak_resident_frames preserves true peak across clear_ram()
+        assert g_store.peak_resident_frames == 2
+        assert r_store.peak_resident_frames == 2
+
+
+def test_pr18_interrupted_jsonl_rotation_deduplicates_in_rollup_and_score_pending(monkeypatch):
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        logs_dir = tmp / "logs"
+        arch_dir = logs_dir / "archive"
+        arch_dir.mkdir(parents=True)
+
+        forecasts_p = logs_dir / "inference_forecasts.jsonl"
+        scores_p = logs_dir / "inference_scores.jsonl"
+        anomalies_p = logs_dir / "inference_anomalies.jsonl"
+        monkeypatch.setattr(inf, "LOGS", logs_dir)
+        monkeypatch.setattr(inf, "FORECASTS", forecasts_p)
+        monkeypatch.setattr(inf, "SCORES", scores_p)
+        monkeypatch.setattr(inf, "ANOMALIES", anomalies_p)
+        monkeypatch.setattr(inf, "ROLLUP", logs_dir / "inference_latest_rollup.json")
+
+        t0 = dt.datetime(2026, 6, 20, 12, 0)
+        now = t0 + dt.timedelta(minutes=75)
+        fc_rec = {
+            "created_utc": inf.iso(t0 + dt.timedelta(minutes=7)),
+            "t0_utc": inf.iso(t0),
+            "reason": "realtime",
+            "model": {"model_version": "run_dedup"},
+            "persistence_as_issued": {"available": True, "lag_min": 0, "site_refl_max_t0": 10.0},
+            "advection_as_issued": {"available": True, "lag_min": 0, "site": {"site_refl_max_30": 10.0, "site_refl_max_60": 10.0}},
+            "stage1": {"y_refl_30": 12.0, "y_refl_60": 12.0},
+            "stage1_prob": {},
+        }
+        sc_rec = {
+            "t0_utc": inf.iso(t0),
+            "target_utc": inf.iso(t0 + dt.timedelta(minutes=30)),
+            "scored_utc": inf.iso(now),
+            "horizon_min": 30,
+            "forecast_reason": "realtime",
+            "model_version": "run_dedup",
+            "mrms_persistence_lag_min": 0,
+            "actual_site_refl_max": 11.0,
+            "persistence_site_refl_max_t0": 10.0,
+            "advection_site_refl_max": 10.0,
+            "stage1_refl": {"pred": 12.0, "err": 1.0, "abs_err": 1.0, "persist_abs_err": 1.0, "advect_abs_err": 1.0},
+        }
+        an_rec = {
+            "key": f"{inf.iso(t0)}|30|test_anomaly",
+            "timestamp_utc": inf.iso(now),
+            "t0_utc": inf.iso(t0),
+            "horizon_min": 30,
+            "severity": "warning",
+            "kind": "stale_goes",
+            "details": {},
+        }
+
+        # Simulate a crash after archive write but before active JSONL truncation:
+        # identical records exist in BOTH monthly archive shards AND active JSONL files!
+        inf.append_jsonl(arch_dir / "inference_forecasts_202606.jsonl", fc_rec)
+        inf.append_jsonl(forecasts_p, fc_rec)
+        inf.append_jsonl(arch_dir / "inference_scores_202606.jsonl", sc_rec)
+        inf.append_jsonl(scores_p, sc_rec)
+        inf.append_jsonl(arch_dir / "inference_anomalies_202606.jsonl", an_rec)
+        inf.append_jsonl(anomalies_p, an_rec)
+
+        roll = inf.rollup("ok", fc_rec, {}, now_override=now)
+        assert roll["forecasts_total"] == 1
+        assert roll["anomalies_all_time"] == 1
+        assert roll["scores_all_time"]["h30"]["stage1_site_refl"]["n"] == 1
+
+        # Re-running rotate_jsonl_if_needed also avoids duplicating lines inside the archive shard
+        for i in range(6):
+            extra_t0 = t0 + dt.timedelta(minutes=10 * (i + 1))
+            inf.append_jsonl(
+                scores_p,
+                {
+                    **sc_rec,
+                    "t0_utc": inf.iso(extra_t0),
+                    "target_utc": inf.iso(extra_t0 + dt.timedelta(minutes=30)),
+                },
+            )
+        rot = inf.rotate_jsonl_if_needed(
+            scores_p,
+            now=now + dt.timedelta(days=45),
+            max_bytes=100,
+            keep_days=1,
+            min_keep_records=2,
+        )
+        assert rot["rotated"] is True
+        arch_lines = (arch_dir / "inference_scores_202606.jsonl").read_text(encoding="utf-8").splitlines()
+        t0_counts = [json.loads(ln)["t0_utc"] for ln in arch_lines]
+        assert t0_counts.count(inf.iso(t0)) == 1
+
+
+def test_pr18_train_stage1_models_end_to_end_saves_and_applies_direct_prob_thresholds(monkeypatch):
+    import wm_stage1
+
+    fcols = list(tw.STAGE1_FEATURE_COLUMNS)
+    rng = np.random.default_rng(42)
+
+    def _build_synth_df(n_rows: int, *, with_missing_radar_rows: bool) -> pd.DataFrame:
+        data = rng.normal(0.0, 1.0, size=(n_rows, len(fcols)))
+        df = pd.DataFrame(data, columns=fcols)
+        df["group"] = [f"ev_{i % 4}" for i in range(n_rows)]
+        df["radar_src"] = ["mrms" if i % 2 == 0 else "nexrad_gridded" for i in range(n_rows)]
+        df["_radar_lag_min"] = 0.0
+        wet = np.array([i % 2 == 1 for i in range(n_rows)], dtype=bool)
+        # Clear satellite signal in GOES IR brightness temp so direct fallback classifiers separate wet vs dry
+        if "goes_c13_site_min_t0" in df.columns:
+            df["goes_c13_site_min_t0"] = np.where(wet, 215.0, 285.0)
+        for anchor_col in (
+            "radar_site_max_t0",
+            "radar_ring_0_25km_max_t0",
+            "radar_advect_site_refl_30",
+            "radar_advect_site_refl_60",
+            "radar_advect_site_refl_5km_30",
+            "radar_advect_site_refl_5km_60",
+            "radar_advect_site_refl_25km_30",
+            "radar_advect_site_refl_25km_60",
+            "radar_advect_site_prate_30",
+            "radar_advect_site_prate_60",
+            "radar_site_prate_t0",
+        ):
+            if anchor_col in df.columns:
+                df[anchor_col] = np.where(wet, 36.0, 4.0)
+        if with_missing_radar_rows:
+            # Make last 6 rows no-radar rows (all radar_* features NaN)
+            rad_cols = [c for c in df.columns if c.startswith("radar_")]
+            df.loc[n_rows - 6 :, rad_cols] = np.nan
+            df.loc[n_rows - 6 :, "radar_src"] = "none"
+        for tgt in (*tw.STAGE1_TARGETS, *tw.STAGE1_MULTISCALE_TARGETS, "y_refl_5km_max60"):
+            df[tgt] = np.where(wet, 42.0, 2.0).astype(float)
+        return df
+
+    tr_df = _build_synth_df(24, with_missing_radar_rows=False)
+    va_df = _build_synth_df(16, with_missing_radar_rows=True)
+    bm_df = _build_synth_df(16, with_missing_radar_rows=True)
+
+    def _fake_featurize(lst, *_a, **_kw):
+        tag = lst[0]["split_tag"] if lst else "empty"
+        if tag == "tr":
+            return tr_df.copy()
+        if tag == "va":
+            return va_df.copy()
+        return bm_df.copy()
+
+    monkeypatch.setattr(wm_stage1, "featurize_samples", _fake_featurize)
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        s1_dir = tmp / "stage1_lgbm"
+        s1_meta, s1_bundle, *_rest = tw.train_stage1_models(
+            train_s=[{"split_tag": "tr"}],
+            val_s=[{"split_tag": "va"}],
+            bench_s=[{"split_tag": "bm"}],
+            goes_arr={},
+            radar_arr={},
+            surf_cache={},
+            s1_dir=s1_dir,
+            root=tmp,
+            run_id="run_e2e_s1",
+            seed=7,
+            smoke=True,
+        )
+
+        # Verify direct_prob_*.txt boosters and direct_prob_thresholds were trained, saved, and reloaded
+        assert (s1_dir / "direct_prob_refl35_25km_30.txt").is_file()
+        assert "prob_refl35_25km_30" in s1_bundle["direct_prob_models"]
+        assert "prob_refl35_25km_30" in s1_bundle["direct_prob_thresholds"]
+        assert s1_meta["exceedance_classifiers"]["prob_refl35_25km_30"]["has_direct_fallback"] is True
+
+        # Verify evaluate_stage1_split uses direct_prob_thresholds specifically on no-radar rows!
+        eval_bundle = dict(s1_bundle)
+        eval_bundle["prob_models"] = dict(s1_bundle["prob_models"])
+        eval_bundle["direct_prob_models"] = dict(s1_bundle["direct_prob_models"])
+        eval_bundle["prob_calibrators"] = dict(s1_bundle["prob_calibrators"])
+        eval_bundle["direct_prob_calibrators"] = dict(s1_bundle["direct_prob_calibrators"])
+        eval_bundle["prob_thresholds"] = {**s1_bundle["prob_thresholds"], "prob_refl35_25km_30": 0.80}
+        eval_bundle["direct_prob_thresholds"] = {**s1_bundle["direct_prob_thresholds"], "prob_refl35_25km_30": 0.30}
+        # Primary model emits 0.85 (hit >= 0.80), direct fallback model emits 0.45 (< 0.80 primary thr, >= 0.30 direct thr!)
+        eval_bundle["prob_models"]["prob_refl35_25km_30"] = _FixedBooster(0.85)
+        eval_bundle["direct_prob_models"]["prob_refl35_25km_30"] = _FixedBooster(0.45)
+        eval_bundle["prob_calibrators"]["prob_refl35_25km_30"] = {"a": 1.0, "b": 0.0}
+        eval_bundle["direct_prob_calibrators"]["prob_refl35_25km_30"] = {"a": 1.0, "b": 0.0}
+
+        ev_res = tw.evaluate_stage1_split(eval_bundle, va_df)
+        exc = ev_res["exceedance"]["prob_refl35_25km_30"]
+        assert exc["prob_threshold"] == 0.8
+        assert exc["direct_prob_threshold"] == 0.3
+        assert exc["direct_fallback_rows"] == 6
+        # All 8 positive rows (5 with radar at p=0.85 >= 0.80, 3 without radar at p=0.45 >= 0.30) MUST register as hits!
+        assert exc["hits"] == 8
+        assert exc["misses"] == 0
+

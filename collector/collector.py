@@ -453,6 +453,7 @@ def atomic_write_text(path, text):
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        hrit_ingest._chmod_shared_data_file(tmp)
         _os_replace_retry(tmp, path)
     except Exception:
         try:
@@ -1141,6 +1142,7 @@ def mrms_slot_save(slot, out_file, refresh=False):
             )
             fh.flush()
             os.fsync(fh.fileno())
+        hrit_ingest._chmod_shared_data_file(tmp)
         _os_replace_retry(tmp, out_file)
     except Exception:
         try:
@@ -1372,6 +1374,7 @@ def nexrad_backfill_event(ev):
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
+            hrit_ingest._chmod_shared_data_file(tmp)
             _os_replace_retry(tmp, out)
             saved += 1
         except Exception as e:

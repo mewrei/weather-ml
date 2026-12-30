@@ -278,9 +278,12 @@ def rotate_jsonl_if_needed(
     for ym, lines in sorted(arch_by_month.items()):
         dest = arch_dir / f"{path.stem}_{ym}.jsonl"
         existing_txt = dest.read_text(encoding="utf-8", errors="replace") if dest.is_file() else ""
-        if existing_txt and not existing_txt.endswith("\n"):
-            existing_txt += "\n"
-        tw.atomic_write_text(dest, existing_txt + "\n".join(lines) + "\n")
+        existing_set = {ln.strip() for ln in existing_txt.splitlines() if ln.strip()}
+        new_lines = [ln for ln in lines if ln.strip() not in existing_set]
+        if new_lines:
+            if existing_txt and not existing_txt.endswith("\n"):
+                existing_txt += "\n"
+            tw.atomic_write_text(dest, existing_txt + "\n".join(new_lines) + "\n")
         archive_files.append(dest.name)
 
     tw.atomic_write_text(path, ("\n".join(keep_lines) + "\n") if keep_lines else "")
@@ -996,8 +999,7 @@ def forecast_slot(
                         **extra_prob_npz,
                         **extra_adv_npz,
                     )
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                tw._chmod_umask_readable(tmp)
                 tw._os_replace_with_retry(tmp, pred_path)
             except Exception:
                 try:
@@ -1362,7 +1364,7 @@ def _grid_prob_brier_entry(
 
 
 def score_pending(mrms) -> list[dict]:
-    forecasts = read_jsonl_with_archives(FORECASTS)
+    forecasts = read_jsonl_with_archives(FORECASTS, dedup_keys=("t0_utc",))
     scored = {(s.get("t0_utc"), s.get("horizon_min")) for s in iter_jsonl_with_archives(SCORES)}
     now = utcnow()
     new_scores = []
@@ -2277,9 +2279,12 @@ def rollup(
     min_n_paired_for_skill: int = MIN_N_PAIRED_FOR_SKILL,
     now_override: dt.datetime | None = None,
 ) -> dict:
-    scores = read_jsonl_with_archives(SCORES)
-    forecasts = read_jsonl_with_archives(FORECASTS)
-    anomalies = read_jsonl_with_archives(ANOMALIES)
+    scores = read_jsonl_with_archives(
+        SCORES,
+        dedup_keys=("t0_utc", "horizon_min", "model_version", "forecast_reason"),
+    )
+    forecasts = read_jsonl_with_archives(FORECASTS, dedup_keys=("t0_utc",))
+    anomalies = read_jsonl_with_archives(ANOMALIES, dedup_keys=("key",))
     now = now_override or utcnow()
     cut = now - dt.timedelta(hours=24)
     recent = lambda rows, key: [r for r in rows if (parse_iso(r.get(key)) or dt.datetime.min) >= cut]

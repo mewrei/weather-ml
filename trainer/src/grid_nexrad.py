@@ -232,6 +232,10 @@ def composite_on_grid(path: Path) -> tuple[np.ndarray, dict]:
     return grid, meta
 
 
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
 def atomic_save(dest: Path, **arrays) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
@@ -239,8 +243,8 @@ def atomic_save(dest: Path, **arrays) -> None:
     try:
         with os.fdopen(fd, "wb") as fh:
             np.savez_compressed(fh, **arrays)
-            fh.flush()
-            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o666 & ~_INIT_UMASK)
         os.replace(tmp, dest)
     except Exception:
         try:
@@ -368,6 +372,8 @@ def main() -> int:
             fh.write(json.dumps(summary, indent=2))
             fh.flush()
             os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_sum, 0o666 & ~_INIT_UMASK)
         os.replace(tmp_sum, sum_dest)
     except Exception:
         try:

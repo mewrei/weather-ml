@@ -324,9 +324,13 @@ def full_refl_eval(
 def prob_metrics(
     y_true_bin: np.ndarray,
     prob: np.ndarray,
-    thr: float = 0.5,
+    thr: float | np.ndarray = 0.5,
     persist_bin: np.ndarray | None = None,
     advect_bin: np.ndarray | None = None,
+    *,
+    primary_thr: float | None = None,
+    direct_thr: float | None = None,
+    direct_fallback_rows: int | None = None,
 ) -> dict:
     m = np.isfinite(y_true_bin) & np.isfinite(prob)
     if m.sum() == 0:
@@ -337,7 +341,12 @@ def prob_metrics(
     brier = float(np.mean((pb - yf) ** 2))
     obs_freq = float(np.mean(yf))
     clim_brier = float(obs_freq * (1.0 - obs_freq))
-    po = pb >= thr
+    if isinstance(thr, np.ndarray) and thr.shape == y_true_bin.shape:
+        po = pb >= thr[m]
+        rep_thr = float(primary_thr) if primary_thr is not None else float(np.mean(thr[m]))
+    else:
+        rep_thr = float(thr)
+        po = pb >= rep_thr
     hits = int(np.sum(yb & po)); miss = int(np.sum(yb & ~po)); fa = int(np.sum(~yb & po))
     denom = hits + miss + fa
     res = {
@@ -345,7 +354,7 @@ def prob_metrics(
         "positives": int(yb.sum()),
         "observed_freq": round(obs_freq, 4),
         "mean_pred_prob": round(float(np.mean(pb)), 4),
-        "prob_threshold": round(float(thr), 3),
+        "prob_threshold": round(rep_thr, 3),
         "brier": brier,
         "climatology_brier": clim_brier,
         "hits": hits,
@@ -355,6 +364,10 @@ def prob_metrics(
         "pod": float(hits / (hits + miss)) if (hits + miss) else None,
         "far": float(fa / (hits + fa)) if (hits + fa) else None,
     }
+    if direct_thr is not None:
+        res["direct_prob_threshold"] = round(float(direct_thr), 3)
+    if direct_fallback_rows is not None:
+        res["direct_fallback_rows"] = int(direct_fallback_rows)
     if clim_brier > 1e-12:
         res["brier_skill_vs_climatology"] = float(1.0 - brier / clim_brier)
     if persist_bin is not None:
@@ -473,6 +486,11 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
                 if np.isfinite(adv_p).any():
                     res["advection_baseline"] = reg_metrics(y, adv_p)
             out[bucket][tgt] = res
+    df_prep = prepare_df_for_stage1_bundle(bundle, df)
+    tmode = bundle.get("target_mode", "direct")
+    direct_prob_models = bundle.get("direct_prob_models") or {}
+    direct_prob_thresholds = bundle.get("direct_prob_thresholds") or {}
+    has_direct_cols = bool(bundle.get("direct_feat_cols"))
     for pname, tgt, thr_dbz in STAGE1_PROB_SPECS:
         if pname not in probs or tgt not in df.columns:
             continue
@@ -481,6 +499,22 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
         if not ok.any():
             continue
         pthr = float(bundle.get("prob_thresholds", {}).get(pname, 0.5))
+        thr_arg: float | np.ndarray = pthr
+        dpthr_report: float | None = None
+        n_direct_fb: int | None = None
+        if pname in direct_prob_models and has_direct_cols:
+            anchor = (
+                _stage1_anchor_series(df_prep, tgt, tmode)
+                if tmode in ("residual", "advection_residual")
+                else _persist_series_for_target(df_prep, tgt)
+            )
+            miss_ok = (~np.isfinite(anchor))[ok]
+            n_direct_fb = int(np.sum(miss_ok))
+            dpthr_val = float(direct_prob_thresholds.get(pname, pthr))
+            if pname in direct_prob_thresholds:
+                dpthr_report = dpthr_val
+            if n_direct_fb > 0:
+                thr_arg = np.where(miss_ok, dpthr_val, pthr)
         p0_tgt = _persist_series_for_target(df, tgt)[ok]
         p0_bin = np.where(np.isfinite(p0_tgt), (p0_tgt >= thr_dbz).astype(float), np.nan)
         adv_tgt = _advect_series_for_target(df, tgt)[ok]
@@ -488,9 +522,12 @@ def evaluate_stage1_split(bundle: dict, df) -> dict:
         out["exceedance"][pname] = prob_metrics(
             (yv[ok] >= thr_dbz).astype(float),
             probs[pname][ok],
-            thr=pthr,
+            thr=thr_arg,
             persist_bin=p0_bin,
             advect_bin=adv_bin,
+            primary_thr=pthr,
+            direct_thr=dpthr_report,
+            direct_fallback_rows=n_direct_fb,
         )
     return out
 

@@ -132,6 +132,28 @@ def set_seed(seed: int) -> None:
 
 
 # ---------------------------------------------------------------- atomic IO & checkpoint pointers
+# Sample process umask once at import time so thread-safe mkstemp writes restore standard 0644
+# (or custom WEATHER_ML_DATA_FILE_MODE) permissions instead of mkstemp's hardcoded 0600.
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
+def _chmod_umask_readable(path: Path) -> None:
+    raw = os.environ.get("WEATHER_ML_DATA_FILE_MODE", "").strip()
+    mode = (0o666 & ~_INIT_UMASK)
+    if raw:
+        try:
+            parsed = int(raw, 8)
+            if 0 < parsed <= 0o777:
+                mode = parsed
+        except ValueError:
+            pass
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def _os_replace_with_retry(src: Path, dst: Path, retries: int = 5, delay_s: float = 0.05) -> None:
     """Replace dst with src atomically, retrying brief transient Windows file-lock sharing violations."""
     last_err: Exception | None = None
@@ -160,6 +182,7 @@ def atomic_write_text(path: Path, text: str, retries: int = 5, delay_s: float = 
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        _chmod_umask_readable(tmp)
         _os_replace_with_retry(tmp, path, retries=retries, delay_s=delay_s)
     except Exception:
         try:
@@ -182,6 +205,7 @@ def atomic_copy(src: Path, dst: Path) -> None:
     tmp = Path(tmp_str)
     try:
         shutil.copy2(src, tmp)
+        _chmod_umask_readable(tmp)
         _os_replace_with_retry(tmp, dst)
     except Exception:
         try:
@@ -201,6 +225,7 @@ def _best_effort_atomic_copy(src: Path, dst: Path, retries: int = 5, delay_s: fl
         tmp = Path(tmp_str)
         try:
             shutil.copy2(src, tmp)
+            _chmod_umask_readable(tmp)
             os.replace(tmp, dst)
             return None
         except OSError as exc:
@@ -222,6 +247,7 @@ def atomic_torch_save(obj, path: Path) -> None:
     tmp = Path(tmp_str)
     try:
         torch.save(obj, tmp)
+        _chmod_umask_readable(tmp)
         _os_replace_with_retry(tmp, path)
     except Exception:
         try:
@@ -285,6 +311,7 @@ def atomic_lgb_save(booster, path: Path) -> None:
     tmp = Path(tmp_str)
     try:
         booster.save_model(str(tmp))
+        _chmod_umask_readable(tmp)
         _os_replace_with_retry(tmp, path)
     except Exception:
         try:
@@ -334,9 +361,16 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
     if ptr_file.is_file():
         try:
             ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
+            if not isinstance(ptr, dict):
+                raise ValueError("current.json root must be a JSON object")
             s1 = _resolve_ckpt_rel(base, ptr.get("stage1_dir"))
             s2 = _resolve_ckpt_rel(base, ptr.get("stage2_best"))
             s2_on_raw = _resolve_ckpt_rel(base, ptr.get("stage2_online_best"))
+            if ptr.get("stage2_online_best") and s2_on_raw is None:
+                log(
+                    f"WARNING: current.json stage2_online_best={ptr.get('stage2_online_best')!r} "
+                    f"rejected outside {base}; ignoring online Stage 2 pointer"
+                )
             s2_on = s2_on_raw if (s2_on_raw is not None and s2_on_raw.is_file()) else None
             summ = _resolve_ckpt_rel(base, ptr.get("summary"))
             if s1 is not None and s2 is not None and s1.is_dir() and s2.is_file():
@@ -406,8 +440,21 @@ def resolve_active_checkpoints(ckpt_root: Path | None = None) -> dict:
                     "stage2_online_has_split_provenance": bool(s2o_tr or s2o_va or s2o_bm),
                     "legacy_backup_dir": ptr.get("legacy_backup_dir"),
                 }
-        except Exception:
-            pass
+            reasons: list[str] = []
+            if s1 is None:
+                reasons.append(f"stage1_dir={ptr.get('stage1_dir')!r} rejected")
+            elif not s1.is_dir():
+                reasons.append(f"stage1_dir={s1} missing")
+            if s2 is None:
+                reasons.append(f"stage2_best={ptr.get('stage2_best')!r} rejected")
+            elif not s2.is_file():
+                reasons.append(f"stage2_best={s2} missing")
+            log(
+                f"WARNING: {ptr_file} invalid or incomplete ({', '.join(reasons) or 'unresolved pointers'}); "
+                "falling back to legacy checkpoint mirrors"
+            )
+        except Exception as exc:
+            log(f"WARNING: failed to parse {ptr_file} ({exc!r}); falling back to legacy checkpoint mirrors")
     s1_legacy = base / "stage1_lgbm"
     s2_legacy = base / "stage2_unet" / "best.pt"
     s2_on_legacy = base / "stage2_unet" / "best_online.pt"
@@ -808,7 +855,7 @@ def _build_goes_cache(path: Path, key: Path, base_stem: str) -> np.ndarray:
         with os.fdopen(fd, "wb") as fh:
             np.save(fh, out)
             fh.flush()
-            os.fsync(fh.fileno())
+        _chmod_umask_readable(tmp)
         _os_replace_with_retry(tmp, key)
     except Exception:
         try:
@@ -875,6 +922,7 @@ class LazyGoesFrameStore(collections.abc.Mapping):
         self._lock = threading.Lock()
         self.hits: int = 0
         self.misses: int = 0
+        self.peak_resident_frames: int = 0
 
     def warm_ssd(self, workers: int = 8) -> dict[Path, Path]:
         if not self._paths:
@@ -922,19 +970,18 @@ class LazyGoesFrameStore(collections.abc.Mapping):
 
         arr: np.ndarray | None = None
         ck = self._cache_map.get(path)
-        st = _source_stat(path)
-        if ck is not None and st is not None and ck.name.endswith(f"_s{st[1]}.npy") and ck.is_file():
+        if ck is not None and ck.is_file():
             try:
-                kst = ck.stat()
-                if kst.st_size > 0 and kst.st_mtime >= st[0]:
+                if ck.stat().st_size > 0:
                     arr = np.load(ck)
             except Exception:
                 arr = None
         if arr is None:
+            st = _source_stat(path)
             if path not in self._path_set and path not in self._cache_map and st is None:
                 raise KeyError(path)
             arr = cached_goes(path)
-            new_ck, _ = goes_cache_key_for(path)
+            new_ck, _ = goes_cache_key_for(path, st[1] if st is not None else None)
             with self._lock:
                 self._cache_map[path] = new_ck
                 self._path_set.add(path)
@@ -946,6 +993,8 @@ class LazyGoesFrameStore(collections.abc.Mapping):
                 self._lru.move_to_end(path)
                 while len(self._lru) > self.max_ram_frames:
                     self._lru.popitem(last=False)
+                if len(self._lru) > self.peak_resident_frames:
+                    self.peak_resident_frames = len(self._lru)
         return arr
 
     def __getstate__(self) -> dict:
@@ -966,6 +1015,7 @@ class LazyGoesFrameStore(collections.abc.Mapping):
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
+        self.peak_resident_frames = 0
 
 
 def compute_goes_norm_stats(
@@ -1284,7 +1334,7 @@ def cached_radar(path: Path, src: str) -> dict[str, np.ndarray]:
         with os.fdopen(fd, "wb") as fh:
             np.savez(fh, **out)
             fh.flush()
-            os.fsync(fh.fileno())
+        _chmod_umask_readable(tmp)
         _os_replace_with_retry(tmp, key)
     except Exception:
         try:
@@ -1338,6 +1388,7 @@ class LazyRadarFrameStore(collections.abc.Mapping):
         self._lock = threading.Lock()
         self.hits: int = 0
         self.misses: int = 0
+        self.peak_resident_frames: int = 0
 
     def warm_ssd(self, workers: int = 8) -> dict[tuple[Path, str], Path]:
         if not self._keys:
@@ -1390,21 +1441,20 @@ class LazyRadarFrameStore(collections.abc.Mapping):
 
         frame_dict: dict[str, np.ndarray] | None = None
         ck = self._cache_map.get(norm)
-        st = _source_stat(path)
-        if ck is not None and st is not None and ck.name.endswith(f"_s{st[1]}.npz") and ck.is_file():
+        if ck is not None and ck.is_file():
             try:
-                kst = ck.stat()
-                if kst.st_size > 0 and kst.st_mtime >= st[0]:
+                if ck.stat().st_size > 0:
                     with np.load(ck, allow_pickle=False) as z:
                         frame_dict = {k: z[k] for k in z.files}
                     frame_dict["_cache_key"] = np.str_(str(ck))
             except Exception:
                 frame_dict = None
         if frame_dict is None:
+            st = _source_stat(path)
             if norm not in self._key_set and norm not in self._cache_map and st is None:
                 raise KeyError(item)
             frame_dict = cached_radar(path, src)
-            new_ck, _ = radar_cache_key_for(path, src)
+            new_ck, _ = radar_cache_key_for(path, src, st[1] if st is not None else None)
             with self._lock:
                 self._cache_map[norm] = new_ck
                 self._key_set.add(norm)
@@ -1416,6 +1466,8 @@ class LazyRadarFrameStore(collections.abc.Mapping):
                 self._lru.move_to_end(norm)
                 while len(self._lru) > self.max_ram_frames:
                     self._lru.popitem(last=False)
+                if len(self._lru) > self.peak_resident_frames:
+                    self.peak_resident_frames = len(self._lru)
         return frame_dict
 
     def __getstate__(self) -> dict:
@@ -1435,6 +1487,7 @@ class LazyRadarFrameStore(collections.abc.Mapping):
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
+        self.peak_resident_frames = 0
 
 
 _SIZE_SUFFIX_RE = re.compile(r"_s\d+$")

@@ -162,8 +162,11 @@ command="/usr/bin/python3 /opt/weather-ml/collector/acars_remote_append.py /mnt/
 Then set `ACARS_WX_REMOTE_COMMAND=forced` (or `--remote-command forced`) on the
 SDR host so `acars_wx_logger.py` streams validated JSON records on stdin without
 needing `python3 -c` shell access. `StrictHostKeyChecking=yes` is enforced by
-default (`ACARS_WX_SSH_STRICT_HOST_KEY=accept-new` may be used for initial TOFU
-provisioning).
+default: **before starting or upgrading the service**, verify and pre-seed the
+collector/storage host's SSH host key in the service user's `~/.ssh/known_hosts`
+(for example, `sudo -u SDR_USER ssh -o StrictHostKeyChecking=accept-new collector-host true`
+after verifying the host fingerprint, or set `ACARS_WX_SSH_STRICT_HOST_KEY=accept-new`
+for one-time TOFU provisioning).
 
 ### systemd unit (SDR host)
 
@@ -192,8 +195,11 @@ RestrictSUIDSGID=true
 LockPersonality=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# Grant write access only to the state file directory (and local data root if not using SSH):
-# ReadWritePaths=/var/lib/acars-wx-logger
+StateDirectory=acars-wx-logger
+# Grant write access to the state directory and optional local data roots (- prefix ignores missing paths).
+# For custom ACARS_WX_STATE / ACARS_WX_DATA_ROOT paths outside these defaults, add a systemd drop-in:
+#   sudo systemctl edit acars-wx-logger   ->   [Service] / ReadWritePaths=/your/custom/path
+ReadWritePaths=/var/lib/acars-wx-logger -/mnt/weather-ml -/data
 
 [Install]
 WantedBy=multi-user.target
@@ -209,6 +215,12 @@ ACARS_WX_REMOTE_COMMAND=forced
 ACARS_WX_STATE=/var/lib/acars-wx-logger/state.json
 ACARS_WX_INTERVAL=30
 ```
+
+Before reloading an existing installation onto `ProtectSystem=strict`, confirm
+that `ACARS_WX_STATE` (and any local `ACARS_WX_DATA_ROOT`) lives under
+`/var/lib/acars-wx-logger`, `/mnt/weather-ml`, or `/data`—or add a
+`ReadWritePaths=` override via `sudo systemctl edit acars-wx-logger` so state
+saves are not blocked by the read-only filesystem sandbox:
 
 ```bash
 sudo systemctl daemon-reload

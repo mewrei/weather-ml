@@ -48,7 +48,7 @@ Design principles visible in the code:
                                  v
               +--------------------------------------+
               | collector/  (Docker Compose + SDR)   |
-              |  weather-live: 10-min cycle          |
+              |  weather-live: 10-min (:05:30)       |
               |  weather-storm-discover: MRMS scan   |
               |  weather-backfill / mrms-backfill    |
               |  gap_backfill.py / hrit_ingest.py    |
@@ -74,7 +74,7 @@ Design principles visible in the code:
                                  +--------------------------------------+
                                  | checkpoints/
                                  v
-   every 10m (:04) -----------> +--------------------------------------+
+   every 10m (:07) -----------> +--------------------------------------+
                                  | trainer/src/run_hourly_inference.ps1 |
                                  |  infer_live.py (CPU only)            |
                                  |  forecast + catch-up -> verify       |
@@ -139,7 +139,10 @@ rules are documented in [docs/data-contract.md](docs/data-contract.md)):
 ```
 
 There is no database: everything is flat files (compressed NumPy archives,
-CSV and JSON Lines).
+CSV and JSON Lines). Atomic `mkstemp` writes restore umask-derived read
+permissions (`0644` under default `umask 022`, overridable via octal
+`WEATHER_ML_DATA_FILE_MODE`) before `os.replace` so cross-host SMB/NFS readers
+running under different UIDs retain read access.
 
 ### 2. Trainer (`trainer/src/train_weather.py` + `wm_*.py`)
 
@@ -606,11 +609,23 @@ copy .env.example .env          # fill in site, domain and data root
 PyTorch in the lock file is the CUDA 12.6 build (`+cu126`); install it from the
 PyTorch CUDA wheel index if pip cannot find it.
 
-Register the schedules (optional):
+Register the schedules (optional; **re-run after upgrading** if an older task
+was registered at `:04` so `WeatherML-HourlyInfer` moves to `:07`, ~90 s after
+the `:05:30` collector cycle start—slower collector cycles finishing after `:07`
+are picked up automatically by the next cycle's `catchup` pass):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File trainer\tasks\register_tasks.ps1
 ```
+
+When deploying or upgrading `acars-wx-logger.service` on an SDR host, also:
+1. Pre-seed and verify the collector/storage host's SSH host key in the service
+   user's `~/.ssh/known_hosts` (`StrictHostKeyChecking=yes` is enforced by
+   default).
+2. Confirm `ACARS_WX_STATE` (and any local `ACARS_WX_DATA_ROOT`) resides under
+   `/var/lib/acars-wx-logger`, `/mnt/weather-ml`, or `/data`, or add a
+   `ReadWritePaths=` systemd drop-in (`sudo systemctl edit acars-wx-logger`)
+   before restarting under `ProtectSystem=strict`.
 
 ### Testing & verification
 

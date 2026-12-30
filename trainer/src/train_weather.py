@@ -92,6 +92,7 @@ from wm_data import (  # noqa: F401
     WET_DBZ_THRESHOLD,
     _CACHE_TAG_BAD,
     _GOES_CFG_HASH,
+    _INIT_UMASK,
     _RADAR_CFG_HASH,
     _SITE_IDX_CACHE,
     _SIZE_SUFFIX_RE,
@@ -100,6 +101,7 @@ from wm_data import (  # noqa: F401
     _best_effort_atomic_copy,
     _build_goes_cache,
     _check_safe_npz_file,
+    _chmod_umask_readable,
     _collect_train_val_groups,
     _group_storm_stats,
     _is_completely_quiet_sample,
@@ -596,14 +598,14 @@ def main() -> int:
     goes_store_telemetry = {
         "unique_frames": len(goes_arr),
         "max_ram_frames": goes_arr.max_ram_frames,
-        "resident_frames_peak": goes_arr.resident_frames,
+        "resident_frames_peak": goes_arr.peak_resident_frames,
         "lru_hits": goes_arr.hits,
         "lru_misses": goes_arr.misses,
     }
     radar_store_telemetry = {
         "unique_frames": len(radar_arr),
         "max_ram_frames": radar_arr.max_ram_frames,
-        "resident_frames_peak": radar_arr.resident_frames,
+        "resident_frames_peak": radar_arr.peak_resident_frames,
         "lru_hits": radar_arr.hits,
         "lru_misses": radar_arr.misses,
     }
@@ -615,7 +617,6 @@ def main() -> int:
         protected_cache_files = (
             goes_arr.active_cache_filenames()
             | radar_arr.active_cache_filenames()
-            | {radar_cache_key_for(p, src)[0].name for p, src in radar_paths}
         )
         cache_cleanup = prune_stale_frame_cache(
             FRAME_CACHE,

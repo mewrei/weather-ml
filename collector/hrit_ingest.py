@@ -435,6 +435,23 @@ def extract_crop_payload_from_dataset(
     }
 
 
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
+def _shared_data_file_mode() -> int:
+    raw = os.environ.get("WEATHER_ML_DATA_FILE_MODE", "").strip()
+    if raw:
+        return int(raw, 8) & 0o777
+    return 0o666 & ~_INIT_UMASK
+
+
+def _chmod_shared_data_file(path: Path) -> None:
+    """Restore umask-based read permissions (e.g. 0644 under umask 022) on mkstemp temp files before os.replace."""
+    if os.name != "nt":
+        os.chmod(path, _shared_data_file_mode())
+
+
 def atomic_save_goes_npz(out_file: Path, payload: Mapping[str, np.ndarray]) -> tuple[int, int, int]:
     out_file.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(prefix=f".{out_file.name}.tmp.", dir=str(out_file.parent))
@@ -444,6 +461,7 @@ def atomic_save_goes_npz(out_file: Path, payload: Mapping[str, np.ndarray]) -> t
             np.savez_compressed(fh, **payload)
             fh.flush()
             os.fsync(fh.fileno())
+        _chmod_shared_data_file(tmp)
         os.replace(tmp, out_file)
     except Exception:
         try:
@@ -602,6 +620,7 @@ def compare_hrit_vs_cmi_pair(
                 fh.write(json.dumps(report, indent=2))
                 fh.flush()
                 os.fsync(fh.fileno())
+            _chmod_shared_data_file(tmp)
             os.replace(tmp, out_p)
         except Exception:
             try:

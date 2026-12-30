@@ -755,6 +755,10 @@ def load_state(path):
         return {}
 
 
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+
+
 def save_state(path, state):
     parent = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(parent, exist_ok=True)
@@ -764,6 +768,8 @@ def save_state(path, state):
             json.dump(state, fh)
             fh.flush()
             os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o666 & ~_INIT_UMASK)
         os.replace(tmp, path)
     except Exception:
         try:
@@ -836,7 +842,10 @@ def parse_args(argv=None):
         choices=("yes", "accept-new"),
         help="SSH StrictHostKeyChecking mode (default: yes)",
     )
-    ap.add_argument("--state", default=os.environ.get("ACARS_WX_STATE", ""), help="state file holding the last processed hub row id")
+    state_default = os.environ.get("ACARS_WX_STATE", "").strip()
+    if not state_default and os.environ.get("STATE_DIRECTORY", "").strip():
+        state_default = os.path.join(os.environ["STATE_DIRECTORY"].strip().split(os.pathsep)[0], "state.json")
+    ap.add_argument("--state", default=state_default, help="state file holding the last processed hub row id")
     ap.add_argument("--interval", type=float, default=float(os.environ.get("ACARS_WX_INTERVAL", "30")), help="poll interval seconds")
     ap.add_argument("--once", action="store_true", help="process new rows once and exit")
     ap.add_argument("--dry-run", action="store_true", help="print weather records as JSONL without writing or saving state")

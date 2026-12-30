@@ -66,14 +66,27 @@ def _env(name: str, default: str = "") -> str:
     return default if v is None or v.strip() == "" else v.strip()
 
 
+_INIT_UMASK = os.umask(0o022)
+os.umask(_INIT_UMASK)
+_WARNED_SECRET_FILES: set[str] = set()
+
+
 def _secret_env(name: str, default: str = "") -> str:
     """Read secret from `<NAME>_FILE` when configured, falling back to `<NAME>`."""
-    fp = _env(f"{name}_FILE")
+    file_var = f"{name}_FILE"
+    fp = _env(file_var)
     if fp:
         try:
             return Path(fp).expanduser().read_text(encoding="utf-8").strip()
-        except OSError:
-            return default
+        except OSError as exc:
+            warn_key = f"{file_var}:{fp}"
+            if warn_key not in _WARNED_SECRET_FILES:
+                _WARNED_SECRET_FILES.add(warn_key)
+                print(
+                    f"[notify] WARNING: unable to read secret file {file_var} ({type(exc).__name__}); falling back to {name}",
+                    file=sys.stderr,
+                )
+            return _env(name, default)
     return _env(name, default)
 
 
@@ -117,6 +130,8 @@ def atomic_write_json(path: Path, payload: dict) -> None:
             fh.write(json.dumps(payload, indent=2, default=str))
             fh.flush()
             os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o666 & ~_INIT_UMASK)
         _os_replace_retry(tmp, path)
     except Exception:
         try:

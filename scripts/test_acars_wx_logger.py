@@ -241,6 +241,65 @@ def run_tests():
             )
         finally:
             L.subprocess.run = orig_run
+
+        # PR #19 review fixes: STATE_DIRECTORY fallback, umask-readable state.json, and systemd ProtectSystem=strict writable paths
+        import os
+        import re
+        import stat
+
+        orig_sd = os.environ.get("STATE_DIRECTORY")
+        orig_st_env = os.environ.pop("ACARS_WX_STATE", None)
+        try:
+            sd_dir = td / "systemd_state_dir"
+            os.environ["STATE_DIRECTORY"] = str(sd_dir)
+            parsed_sd = L.parse_args(["--db", str(db), "--data-root", str(data)])
+            check(
+                "STATE_DIRECTORY sets default --state path",
+                Path(parsed_sd.state) == sd_dir / "state.json",
+                repr(parsed_sd.state),
+            )
+        finally:
+            if orig_sd is None:
+                os.environ.pop("STATE_DIRECTORY", None)
+            else:
+                os.environ["STATE_DIRECTORY"] = orig_sd
+            if orig_st_env is not None:
+                os.environ["ACARS_WX_STATE"] = orig_st_env
+
+        orig_umask = L._INIT_UMASK
+        try:
+            L._INIT_UMASK = 0o022
+            perm_state = td / "perm_state.json"
+            L.save_state(perm_state, {"last_id": 7})
+            st_mode = stat.S_IMODE(perm_state.stat().st_mode)
+            if os.name != "nt":
+                check("save_state restores 0644 under umask 022 (not mkstemp 0600)", st_mode == 0o644, oct(st_mode))
+            else:
+                check("save_state readable on Windows", (st_mode & 0o444) == 0o444, oct(st_mode))
+        finally:
+            L._INIT_UMASK = orig_umask
+
+        unit_text = (REPO / "collector" / "systemd" / "acars-wx-logger.service").read_text(encoding="utf-8")
+        doc_text = (REPO / "docs" / "acars-wx-logger.md").read_text(encoding="utf-8")
+        doc_ini_blocks = re.findall(r"```ini\s*\n(.*?)```", doc_text, flags=re.S)
+        check("docs/acars-wx-logger.md embeds systemd ini snippet", len(doc_ini_blocks) == 1, str(len(doc_ini_blocks)))
+        for label_u, raw_u in (("unit template", unit_text), ("docs ini snippet", doc_ini_blocks[0])):
+            active_lines = [
+                ln.strip()
+                for ln in raw_u.splitlines()
+                if ln.strip() and not ln.lstrip().startswith(("#", ";"))
+            ]
+            has_strict = "ProtectSystem=strict" in active_lines
+            has_state_dir = "StateDirectory=acars-wx-logger" in active_lines
+            rw_lines = [ln for ln in active_lines if ln.startswith("ReadWritePaths=")]
+            rw_tokens = [tok for ln in rw_lines for tok in ln.split("=", 1)[1].split()]
+            check(f"{label_u} enables ProtectSystem=strict", has_strict)
+            check(f"{label_u} sets active StateDirectory=acars-wx-logger", has_state_dir, repr(active_lines))
+            check(
+                f"{label_u} grants active ReadWritePaths for /var/lib/acars-wx-logger and optional local data roots",
+                "/var/lib/acars-wx-logger" in rw_tokens and "-/mnt/weather-ml" in rw_tokens,
+                repr(rw_lines),
+            )
     return results
 
 
