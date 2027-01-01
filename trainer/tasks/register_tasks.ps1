@@ -72,3 +72,14 @@ $watchdogSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleIn
 Register-ScheduledTask -TaskName 'WeatherML-LockWatchdog' -Action $watchdogAction -Trigger $watchdogTrigger `
     -Settings $watchdogSettings -Force `
     -Description '15-minute watchdog that cleans orphaned WeatherML train.lock files and reloads LM Studio if daily training was terminated externally.'
+
+# Overnight LM Studio load at 22:00 local time (no-op unless WEATHER_ML_LMSTUDIO_SCHEDULE=1)
+$nightAction = New-ScheduledTaskAction -Execute $Pythonw `
+    -Argument "`"$Launcher`" `"$Src\run_lmstudio_night.ps1`"" `
+    -WorkingDirectory $RepoTrainer
+$nightTrigger = New-ScheduledTaskTrigger -Daily -At '22:00'
+$nightSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'WeatherML-LMStudioNight' -Action $nightAction -Trigger $nightTrigger `
+    -Settings $nightSettings -Force `
+    -Description 'Overnight LM Studio load: start the existing server if needed and load the configured model with no TTL.'

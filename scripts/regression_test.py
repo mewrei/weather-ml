@@ -2487,6 +2487,45 @@ def test_trainer() -> None:
             "run_daily_training.ps1 persists lmstudio_restore.json before lms unload --all",
             daily_ps1.index("lmstudio_restore.json") < daily_ps1.index("unload --all"),
         )
+        load_env_ps1_text = (TRAINER_SRC / "load_env.ps1").read_text(encoding="utf-8")
+        night_ps1 = (TRAINER_SRC / "run_lmstudio_night.ps1").read_text(encoding="utf-8")
+        env_example = (REPO / "trainer" / ".env.example").read_text(encoding="utf-8")
+        check(
+            "load_env.ps1 shares overnight-window helpers and schedule-aware orphan repair",
+            "function Test-WeatherMlLmStudioOvernightWindow" in load_env_ps1_text
+            and "WEATHER_ML_LMSTUDIO_NIGHT_START" in load_env_ps1_text
+            and "WEATHER_ML_LMSTUDIO_NIGHT_END" in load_env_ps1_text
+            and "Test-WeatherMlLmStudioShouldKeepLoaded" in load_env_ps1_text
+            and "clearing lock/manifest without reloading models" in load_env_ps1_text,
+        )
+        check(
+            "run_lmstudio_night.ps1 loads the configured model with no TTL and skips outside the overnight window",
+            (TRAINER_SRC / "run_lmstudio_night.ps1").is_file()
+            and "Test-WeatherMlLmStudioScheduleEnabled" in night_ps1
+            and "Test-WeatherMlLmStudioOvernightWindow" in night_ps1
+            and "server start" in night_ps1
+            and "--port" not in night_ps1
+            and "--bind" not in night_ps1
+            and "load $Model --yes" in night_ps1
+            and "--ttl" not in night_ps1
+            and "training lock held" in night_ps1,
+            night_ps1[:500],
+        )
+        check(
+            "trainer/.env.example documents WEATHER_ML_LMSTUDIO_SCHEDULE and overnight window bounds",
+            "WEATHER_ML_LMSTUDIO_SCHEDULE=1" in env_example
+            and "WEATHER_ML_LMSTUDIO_NIGHT_START=22:00" in env_example
+            and "WEATHER_ML_LMSTUDIO_NIGHT_END=05:00" in env_example,
+        )
+        check(
+            "run_daily_training.ps1 unloads immediately after the lock when the schedule flag is on and restores only overnight",
+            "Test-WeatherMlLmStudioScheduleEnabled" in daily_ps1
+            and daily_ps1.index("[System.IO.FileMode]::CreateNew")
+            < daily_ps1.index("unloading models immediately after taking the training lock")
+            < daily_ps1.index("--check-retrain-needed")
+            and "Test-WeatherMlLmStudioShouldKeepLoaded" in daily_ps1
+            and "leaving models unloaded until the night task" in daily_ps1,
+        )
         check(
             "run_daily_training.ps1 restores LM Studio via Repair-WeatherMlOrphanedLock before atomically creating lock",
             daily_ps1.index("Repair-WeatherMlOrphanedLock") < daily_ps1.index("[System.IO.FileMode]::CreateNew"),
@@ -2506,7 +2545,7 @@ def test_trainer() -> None:
         hidden_launcher = REPO / "trainer" / "tasks" / "run_hidden.py"
         hidden_src = hidden_launcher.read_text(encoding="utf-8") if hidden_launcher.is_file() else ""
         check(
-            "register_tasks.ps1 starts DailyTrain, HourlyInfer, and LockWatchdog through pythonw.exe and run_hidden.py",
+            "register_tasks.ps1 starts DailyTrain, HourlyInfer, LockWatchdog, and LMStudioNight through pythonw.exe and run_hidden.py",
             hidden_launcher.is_file()
             and "pythonw.exe" in reg_ps1
             and "run_hidden.py" in reg_ps1
@@ -2515,6 +2554,9 @@ def test_trainer() -> None:
             and "run_daily_training.ps1" in reg_ps1
             and "run_hourly_inference.ps1" in reg_ps1
             and "watchdog_training_lock.ps1" in reg_ps1
+            and "run_lmstudio_night.ps1" in reg_ps1
+            and "WeatherML-LMStudioNight" in reg_ps1
+            and "-At '22:00'" in reg_ps1
             and "-WorkingDirectory $RepoTrainer" in reg_ps1,
             reg_ps1,
         )
@@ -2571,13 +2613,35 @@ def test_trainer() -> None:
             empty_env.write_text("# isolated empty env for PowerShell tests\n", encoding="utf-8")
             fake_lms_log = ps_root / "fake_lms_calls.log"
             fake_lms_cmd = ps_root / "fake_lms.cmd"
+            fake_lms_state = ps_root / "fake_lms_state.json"
+            fake_lms_state.write_text("[]\n", encoding="utf-8")
             fake_lms_cmd.write_text(
                 "@echo off\r\n"
+                "echo %*>> \"%WEATHER_ML_FAKE_LMS_LOG%\"\r\n"
                 "if \"%~1\"==\"ps\" (\r\n"
-                "  echo []\r\n"
+                "  if exist \"%WEATHER_ML_FAKE_LMS_STATE%\" (\r\n"
+                "    type \"%WEATHER_ML_FAKE_LMS_STATE%\"\r\n"
+                "  ) else (\r\n"
+                "    echo []\r\n"
+                "  )\r\n"
                 "  exit /b 0\r\n"
                 ")\r\n"
-                "echo %*>> \"%WEATHER_ML_FAKE_LMS_LOG%\"\r\n"
+                "if \"%~1\"==\"unload\" (\r\n"
+                "  echo []> \"%WEATHER_ML_FAKE_LMS_STATE%\"\r\n"
+                "  exit /b 0\r\n"
+                ")\r\n"
+                "if \"%~1\"==\"load\" (\r\n"
+                "  > \"%WEATHER_ML_FAKE_LMS_STATE%\" echo [{\"modelKey\":\"%~2\",\"identifier\":\"%~2\"}]\r\n"
+                "  exit /b 0\r\n"
+                ")\r\n"
+                "if \"%~1\"==\"server\" if \"%~2\"==\"status\" (\r\n"
+                "  echo { \"running\": true, \"port\": 1234 }\r\n"
+                "  exit /b 0\r\n"
+                ")\r\n"
+                "if \"%~1\"==\"daemon\" if \"%~2\"==\"status\" (\r\n"
+                "  echo daemon is running\r\n"
+                "  exit /b 0\r\n"
+                ")\r\n"
                 "exit /b 0\r\n",
                 encoding="ascii",
             )
@@ -2587,11 +2651,16 @@ def test_trainer() -> None:
             ps_env["WEATHER_ML_PYTHON"] = sys.executable
             ps_env["WEATHER_ML_LMS_BIN"] = str(fake_lms_cmd)
             ps_env["WEATHER_ML_FAKE_LMS_LOG"] = str(fake_lms_log)
+            ps_env["WEATHER_ML_FAKE_LMS_STATE"] = str(fake_lms_state)
             ps_env.pop("WEATHER_ML_DATA_ROOT", None)
             ps_env.pop("WEATHER_ML_DATA_ROOT_FALLBACK", None)
             ps_env.pop("WEATHER_ML_NOTIFY_URL", None)
             ps_env.pop("WEATHER_ML_MQTT_HOST", None)
             ps_env.pop("MQTT_HOST", None)
+            ps_env.pop("WEATHER_ML_LMSTUDIO_SCHEDULE", None)
+            ps_env.pop("WEATHER_ML_LMSTUDIO_NIGHT_START", None)
+            ps_env.pop("WEATHER_ML_LMSTUDIO_NIGHT_END", None)
+            ps_env.pop("WEATHER_ML_LMSTUDIO_FALLBACK_MODEL", None)
 
             # 17a. Get-WeatherMlLockState keeps >4h live python PID active and flags dead PID orphaned
             ps_lock = ps_root / "cache" / "train.lock"
@@ -2695,6 +2764,201 @@ def test_trainer() -> None:
                 and wd_logs_res.returncode == 0
                 and (custom_ps_logs / "heartbeat_lock_watchdog.json").is_file(),
                 f"resolved={resolved_ps_logdir!r} rc={wd_logs_res.returncode} err={wd_logs_res.stderr!r}",
+            )
+
+            def _hhmm(moment: dt.datetime) -> str:
+                return moment.strftime("%H:%M")
+
+            now_local = dt.datetime.now()
+            day_start = _hhmm(now_local + dt.timedelta(hours=2))
+            day_end = _hhmm(now_local + dt.timedelta(hours=3))
+            night_start = _hhmm(now_local - dt.timedelta(hours=1))
+            night_end = _hhmm(now_local + dt.timedelta(hours=1))
+
+            overnight_probe = [
+                ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                (
+                    f". '{load_env_ps1}'; "
+                    "$r = @(); "
+                    "$r += [string](Test-WeatherMlLmStudioOvernightWindow -Now ([datetime]'2026-06-10 21:59:00')); "
+                    "$r += [string](Test-WeatherMlLmStudioOvernightWindow -Now ([datetime]'2026-06-10 22:00:00')); "
+                    "$r += [string](Test-WeatherMlLmStudioOvernightWindow -Now ([datetime]'2026-06-11 04:59:00')); "
+                    "$r += [string](Test-WeatherMlLmStudioOvernightWindow -Now ([datetime]'2026-06-11 05:00:00')); "
+                    "$r -join ','"
+                ),
+            ]
+            pr_window = subprocess.run(overnight_probe, env=ps_env, capture_output=True, text=True, timeout=30)
+            window_line = pr_window.stdout.strip().splitlines()[-1].strip() if pr_window.returncode == 0 and pr_window.stdout.strip() else ""
+            check(
+                "PowerShell overnight window defaults treat 22:00 inclusive and 05:00 exclusive",
+                pr_window.returncode == 0 and window_line == "False,True,True,False",
+                f"rc={pr_window.returncode} out={pr_window.stdout!r} err={pr_window.stderr!r}",
+            )
+
+            # 17e. schedule flag off: watchdog still reloads (already covered by 17b). Night script is a no-op.
+            fake_lms_log.unlink(missing_ok=True)
+            night_off = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_lmstudio_night.ps1")],
+                env=ps_env, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_night_off = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_lmstudio_night.ps1 is a no-op when WEATHER_ML_LMSTUDIO_SCHEDULE is unset",
+                night_off.returncode == 0 and "load " not in lms_calls_night_off,
+                f"rc={night_off.returncode} lms={lms_calls_night_off!r} err={night_off.stderr!r}",
+            )
+
+            # 17f. schedule flag on + daytime: watchdog clears orphaned lock without reloading
+            fake_lms_log.unlink(missing_ok=True)
+            ps_env_day = dict(ps_env)
+            ps_env_day["WEATHER_ML_LMSTUDIO_SCHEDULE"] = "1"
+            ps_env_day["WEATHER_ML_LMSTUDIO_NIGHT_START"] = day_start
+            ps_env_day["WEATHER_ML_LMSTUDIO_NIGHT_END"] = day_end
+            ps_lock.write_text("2147483640\n", encoding="ascii")
+            ps_restore.write_text(
+                json.dumps({"models": [{"key": "synth/daytime-orphan-llm", "identifier": None, "contextLength": 2048}]}),
+                encoding="utf-8",
+            )
+            wd_day = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "watchdog_training_lock.ps1")],
+                env=ps_env_day, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_wd_day = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell watchdog clears orphaned lock without reloading LM Studio during the daytime schedule",
+                wd_day.returncode == 0
+                and not ps_lock.exists()
+                and not ps_restore.exists()
+                and "load synth/daytime-orphan-llm" not in lms_calls_wd_day,
+                f"rc={wd_day.returncode} lms={lms_calls_wd_day!r} err={wd_day.stderr!r}",
+            )
+
+            # 17g. schedule flag on + overnight: watchdog still restores
+            fake_lms_log.unlink(missing_ok=True)
+            ps_env_night = dict(ps_env)
+            ps_env_night["WEATHER_ML_LMSTUDIO_SCHEDULE"] = "1"
+            ps_env_night["WEATHER_ML_LMSTUDIO_NIGHT_START"] = night_start
+            ps_env_night["WEATHER_ML_LMSTUDIO_NIGHT_END"] = night_end
+            ps_lock.write_text("2147483640\n", encoding="ascii")
+            ps_restore.write_text(
+                json.dumps({"models": [{"key": "synth/night-orphan-llm", "identifier": None, "contextLength": 2048}]}),
+                encoding="utf-8",
+            )
+            wd_night = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "watchdog_training_lock.ps1")],
+                env=ps_env_night, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_wd_night = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell watchdog restores LM Studio from orphaned lock inside the overnight schedule window",
+                wd_night.returncode == 0
+                and not ps_lock.exists()
+                and not ps_restore.exists()
+                and "load synth/night-orphan-llm --yes --context-length 2048" in lms_calls_wd_night,
+                f"rc={wd_night.returncode} lms={lms_calls_wd_night!r} err={wd_night.stderr!r}",
+            )
+
+            # 17h. daily training with schedule on unloads after the lock and does not reload during the day
+            fake_lms_log.unlink(missing_ok=True)
+            fake_lms_state.write_text(
+                json.dumps([{"modelKey": "synth/day-loaded-llm", "identifier": "synth/day-loaded-llm", "contextLength": 4096}]),
+                encoding="utf-8",
+            )
+            daily_sched = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_daily_training.ps1")],
+                env=ps_env_day, capture_output=True, text=True, timeout=60,
+            )
+            lms_calls_daily_sched = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_daily_training.ps1 unloads after the lock and skips daytime reload when the schedule flag is on",
+                daily_sched.returncode == 3
+                and not ps_lock.exists()
+                and not ps_restore.exists()
+                and "unload --all" in lms_calls_daily_sched
+                and "load synth/day-loaded-llm" not in lms_calls_daily_sched,
+                f"rc={daily_sched.returncode} lms={lms_calls_daily_sched!r} err={daily_sched.stderr!r}",
+            )
+
+            fake_lms_log.unlink(missing_ok=True)
+            fake_lms_state.write_text(
+                json.dumps([{"modelKey": "synth/night-loaded-llm", "identifier": "synth/night-loaded-llm", "contextLength": 4096}]),
+                encoding="utf-8",
+            )
+            daily_night = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_daily_training.ps1")],
+                env=ps_env_night, capture_output=True, text=True, timeout=60,
+            )
+            lms_calls_daily_night = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_daily_training.ps1 restores LM Studio in finally when a scheduled run ends overnight",
+                daily_night.returncode == 3
+                and "unload --all" in lms_calls_daily_night
+                and "load synth/night-loaded-llm --yes" in lms_calls_daily_night,
+                f"rc={daily_night.returncode} lms={lms_calls_daily_night!r} err={daily_night.stderr!r}",
+            )
+
+            # 17i. night loader: skip daytime, skip held lock, load overnight with no TTL, idempotent if already loaded
+            fake_lms_log.unlink(missing_ok=True)
+            night_day = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_lmstudio_night.ps1")],
+                env=ps_env_day, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_night_day = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_lmstudio_night.ps1 skips when started outside the overnight window",
+                night_day.returncode == 0 and "load " not in lms_calls_night_day,
+                f"rc={night_day.returncode} lms={lms_calls_night_day!r} err={night_day.stderr!r}",
+            )
+
+            fake_lms_log.unlink(missing_ok=True)
+            ps_lock.write_text(f"{os.getpid()}\n", encoding="ascii")
+            night_locked = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_lmstudio_night.ps1")],
+                env=ps_env_night, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_night_locked = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_lmstudio_night.ps1 skips when the training lock is held",
+                night_locked.returncode == 0
+                and ps_lock.exists()
+                and "load " not in lms_calls_night_locked,
+                f"rc={night_locked.returncode} lms={lms_calls_night_locked!r} err={night_locked.stderr!r}",
+            )
+            ps_lock.unlink(missing_ok=True)
+
+            fake_lms_log.unlink(missing_ok=True)
+            ps_env_night_model = dict(ps_env_night)
+            ps_env_night_model["WEATHER_ML_LMSTUDIO_FALLBACK_MODEL"] = "synth/night-llm"
+            night_load = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_lmstudio_night.ps1")],
+                env=ps_env_night_model, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_night_load = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_lmstudio_night.ps1 starts the existing server if needed and loads the model with no TTL",
+                night_load.returncode == 0
+                and "load synth/night-llm --yes" in lms_calls_night_load
+                and "--ttl" not in lms_calls_night_load
+                and "--port" not in lms_calls_night_load
+                and "--bind" not in lms_calls_night_load,
+                f"rc={night_load.returncode} lms={lms_calls_night_load!r} err={night_load.stderr!r} out={night_load.stdout!r}",
+            )
+
+            fake_lms_log.unlink(missing_ok=True)
+            fake_lms_state.write_text(
+                json.dumps([{"modelKey": "synth/night-llm", "identifier": "synth/night-llm"}]),
+                encoding="utf-8",
+            )
+            ps_env_night_loaded = dict(ps_env_night_model)
+            night_idem = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TRAINER_SRC / "run_lmstudio_night.ps1")],
+                env=ps_env_night_loaded, capture_output=True, text=True, timeout=45,
+            )
+            lms_calls_night_idem = fake_lms_log.read_text(encoding="utf-8") if fake_lms_log.is_file() else ""
+            check(
+                "PowerShell run_lmstudio_night.ps1 is idempotent when the configured model is already loaded",
+                night_idem.returncode == 0 and "load synth/night-llm" not in lms_calls_night_idem,
+                f"rc={night_idem.returncode} lms={lms_calls_night_idem!r} err={night_idem.stderr!r}",
             )
 
         # 18. Wave 2a.1 semi-Lagrangian radar advection baseline (motion recovery, lag-10 extrapolation, pixel parity, paired rollup)
@@ -4216,19 +4480,20 @@ def test_trainer() -> None:
 
             daily_ps1_23 = (TRAINER_SRC / "run_daily_training.ps1").read_text(encoding="utf-8")
             idx_chk = daily_ps1_23.find("--check-retrain-needed")
-            idx_rest = daily_ps1_23.find("-Destination $RestoreFile")
-            idx_unload = daily_ps1_23.find("& $Lms unload --all")
+            idx_unscheduled_unload = daily_ps1_23.find("if (-not (Test-WeatherMlLmStudioScheduleEnabled))")
+            idx_scheduled_unload = daily_ps1_23.find("unloading models immediately after taking the training lock")
+            idx_lock = daily_ps1_23.find("[System.IO.FileMode]::CreateNew")
             try_body = daily_ps1_23.split("\ntry {", 1)[1].split("\n} finally {", 1)[0] if "\ntry {" in daily_ps1_23 else ""
             has_return_in_try = any(ln.strip().startswith("return") for ln in try_body.splitlines())
             check(
                 "Wave 2b R6 run_daily_training.ps1 runs --check-retrain-needed before LM Studio unload with zero early returns inside try",
                 idx_chk > 0
-                and idx_rest > idx_chk
-                and idx_unload > idx_chk
+                and idx_unscheduled_unload > idx_chk
+                and idx_lock < idx_scheduled_unload < idx_chk
                 and "[switch]$ForceRetrain" in daily_ps1_23
                 and "[switch]$EvalConfirmation" in daily_ps1_23
                 and not has_return_in_try,
-                f"idx_chk={idx_chk} idx_rest={idx_rest} idx_unload={idx_unload} has_return_in_try={has_return_in_try}",
+                f"idx_chk={idx_chk} idx_unscheduled_unload={idx_unscheduled_unload} idx_scheduled_unload={idx_scheduled_unload} has_return_in_try={has_return_in_try}",
             )
         finally:
             tw.FRAME_CACHE = old_fc_23

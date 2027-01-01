@@ -67,10 +67,11 @@ Design principles visible in the code:
    daily 05:00  ---------------> | trainer/src/run_daily_training.ps1   |
    + 15m lock watchdog           |  LM Studio unload (free VRAM)        |
      (watchdog_training_lock)    |  grid_nexrad.py                      |
-                                 |  train_weather.py (wm_*.py)          |
-                                 |    Stage 1 LightGBM (tabular)        |
-                                 |    Stage 2 Two-Track U-Net (spatial) |
-                                 |  LM Studio reload                    |
+   + 22:00 night load            |  train_weather.py (wm_*.py)          |
+     (run_lmstudio_night,        |    Stage 1 LightGBM (tabular)        |
+      schedule flag)             |    Stage 2 Two-Track U-Net (spatial) |
+                                 |  LM Studio reload (unless daytime    |
+                                 |  schedule keeps the model unloaded)  |
                                  +--------------------------------------+
                                  | checkpoints/
                                  v
@@ -444,17 +445,31 @@ are imported from `train_weather.py`, so inference cannot drift from training.
   models when training proceeds, runs `grid_nexrad.py` and `train_weather.py`,
   reloads the recorded models in `finally` (falling back to
   `WEATHER_ML_LMSTUDIO_FALLBACK_MODEL`), and propagates non-zero exit codes
-  cleanly to Task Scheduler.
+  cleanly to Task Scheduler. Set `WEATHER_ML_LMSTUDIO_SCHEDULE=1` to unload
+  every morning immediately after the training lock is taken (including skip
+  days and early errors) and to restore the model in `finally` only when the
+  run ends inside the overnight window.
 - `run_hourly_inference.ps1` (every 10 min starting at `00:07`, aligned ~90 s
   after the `:05:30` collector cycle; filename and `WeatherML-HourlyInfer` task
   name retained for in-place re-registration):
   verifies the owner PID on `train.lock` (recovering LM Studio and clearing
   orphaned locks immediately if the training process died), checks the data
-  root, and streams unbuffered `infer_live.py` output on CPU.
+  root, and streams unbuffered `infer_live.py` output on CPU. Hourly inference
+  does not use the LLM.
 - `watchdog_training_lock.ps1` (every 15 min): inspects `cache/train.lock` and
   `cache/lmstudio_restore.json`; if daily training was terminated externally,
   reloads LM Studio and clears the orphaned lock within 15 minutes (re-verifying
-  lock ownership immediately before deletion).
+  lock ownership immediately before deletion). With the overnight schedule flag
+  on, recovery reloads the model only inside the overnight window and otherwise
+  just clears the lock and manifest.
+- `run_lmstudio_night.ps1` (daily 22:00, `WeatherML-LMStudioNight`): no-op
+  unless `WEATHER_ML_LMSTUDIO_SCHEDULE=1`. Inside the overnight window it
+  ensures the LM Studio server is running without changing bind/port, then
+  loads `WEATHER_ML_LMSTUDIO_FALLBACK_MODEL` (default `google/gemma-4-12b-qat`)
+  with no TTL. It skips when the training lock is held, when a delayed start
+  falls outside the window, and when the model is already loaded. Daytime
+  on-demand loading is left to LM Studio JIT with an idle TTL configured on
+  the host.
 - `notify.py`: stdlib-only helper writing atomic `logs/heartbeat_<component>.json`
   files and delivering optional failure/recovery alerts via HTTP (`ntfy` or JSON
   webhooks, redacting local/UNC paths and stripping bearer headers across
@@ -466,9 +481,10 @@ are imported from `train_weather.py`, so inference cannot drift from training.
   an Interactive logon so the wrappers can read the mapped data share and the
   user profile (Git, uv, LM Studio).
 - `tasks/register_tasks.ps1` registers `WeatherML-DailyTrain`,
-  `WeatherML-HourlyInfer` (10-minute repetition at `:07`), and `WeatherML-LockWatchdog`
-  as Windows scheduled tasks through that launcher. Re-run it after upgrades so
-  a later registration keeps the windowless action.
+  `WeatherML-HourlyInfer` (10-minute repetition at `:07`), `WeatherML-LockWatchdog`,
+  and `WeatherML-LMStudioNight` (22:00) as Windows scheduled tasks through that
+  launcher. Re-run it after upgrades so a later registration keeps the
+  windowless action.
 
 ## Repository structure
 
@@ -522,6 +538,7 @@ are imported from `train_weather.py`, so inference cannot drift from training.
     |   |-- load_env.ps1         # .env loader + shared lock/LM Studio recovery helpers
     |   |-- run_daily_training.ps1
     |   |-- run_hourly_inference.ps1
+    |   |-- run_lmstudio_night.ps1
     |   `-- watchdog_training_lock.ps1
     |-- tests/                   # pytest suite for split/benchmark/promotion invariants
     `-- tasks/
@@ -547,7 +564,9 @@ fill them in:
   root and fallback, site coordinates and box size, domain bounds, optional grid
   overrides, optional fixed benchmark and confirmation group lists
   (`WEATHER_ML_BENCHMARK_GROUPS`, `WEATHER_ML_CONFIRMATION_GROUPS`), NEXRAD site,
-  Python path, LM Studio fallback model, optional GOES RAM / SSD frame-cache
+  Python path, LM Studio fallback model, optional overnight LM Studio schedule
+  (`WEATHER_ML_LMSTUDIO_SCHEDULE`, `WEATHER_ML_LMSTUDIO_NIGHT_START`,
+  `WEATHER_ML_LMSTUDIO_NIGHT_END`), optional GOES RAM / SSD frame-cache
   bounds, optional retrain trigger thresholds (`WEATHER_ML_RETRAIN_*`), and
   optional HTTP/MQTT alert & heartbeat settings.
 

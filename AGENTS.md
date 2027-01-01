@@ -20,11 +20,14 @@ Instructions for AI coding agents (Claude Code, Cursor, Codex, etc.) working in 
   constants from `train_weather.py`. Keep that shared path intact so inference
   matches training.
 - `trainer/src/grid_nexrad.py` grids Level II scans for pre-MRMS events.
-- `trainer/src/run_daily_training.ps1`, `run_hourly_inference.ps1`, and
-  `watchdog_training_lock.ps1` are the scheduled wrappers; all dot-source
-  `load_env.ps1`. `trainer/tasks/register_tasks.ps1` starts them through
-  `trainer/tasks/run_hidden.py` and the venv `pythonw.exe` so Interactive
-  Task Scheduler runs do not flash a console.
+- `trainer/src/run_daily_training.ps1`, `run_hourly_inference.ps1`,
+  `watchdog_training_lock.ps1`, and `run_lmstudio_night.ps1` are the scheduled
+  wrappers; all dot-source `load_env.ps1`. `trainer/tasks/register_tasks.ps1`
+  starts them through `trainer/tasks/run_hidden.py` and the venv `pythonw.exe`
+  so Interactive Task Scheduler runs do not flash a console.
+  `WEATHER_ML_LMSTUDIO_SCHEDULE=1` keeps the LM Studio model loaded only during
+  the overnight window (defaults 22:00–05:00); when the flag is unset, training
+  still unloads LM Studio only for a retrain and reloads it afterwards.
 - The collector and trainer communicate through the data-root file layout
   (`docs/data-contract.md`; `trainer/src/goes_align.py` loads shared GOES-R
   projection math from `collector/goes_align.py`). If you change file names or

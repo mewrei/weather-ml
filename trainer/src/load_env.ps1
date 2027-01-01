@@ -91,6 +91,55 @@ function Get-WeatherMlLmsPath {
     return (Join-Path $env:USERPROFILE '.lmstudio\bin\lms.exe')
 }
 
+function Test-WeatherMlLmStudioScheduleEnabled {
+    return ("$($env:WEATHER_ML_LMSTUDIO_SCHEDULE)".Trim() -eq '1')
+}
+
+function ConvertTo-WeatherMlTimeOfDay([string]$Text, [TimeSpan]$Default) {
+    $raw = if ($Text) { $Text.Trim() } else { '' }
+    if (-not $raw) { return $Default }
+    if ($raw -match '^(\d{1,2}):(\d{2})$') {
+        $hours = [int]$Matches[1]
+        $minutes = [int]$Matches[2]
+        if ($hours -ge 0 -and $hours -le 23 -and $minutes -ge 0 -and $minutes -le 59) {
+            return (New-TimeSpan -Hours $hours -Minutes $minutes)
+        }
+    }
+    $parsed = [TimeSpan]::Zero
+    if ([TimeSpan]::TryParse($raw, [ref]$parsed) -and $parsed -ge [TimeSpan]::Zero -and $parsed -lt [TimeSpan]::FromDays(1)) {
+        return $parsed
+    }
+    return $Default
+}
+
+# Overnight window is half-open: start inclusive, end exclusive.
+# Defaults 22:00-05:00 so the 05:00 DailyTrain run is already daytime.
+function Test-WeatherMlLmStudioOvernightWindow {
+    param([datetime]$Now = [datetime]::MinValue)
+    if ($Now -eq [datetime]::MinValue) { $Now = Get-Date }
+    $start = ConvertTo-WeatherMlTimeOfDay $env:WEATHER_ML_LMSTUDIO_NIGHT_START ([TimeSpan]::FromHours(22))
+    $end = ConvertTo-WeatherMlTimeOfDay $env:WEATHER_ML_LMSTUDIO_NIGHT_END ([TimeSpan]::FromHours(5))
+    if ($start -eq $end) {
+        $start = [TimeSpan]::FromHours(22)
+        $end = [TimeSpan]::FromHours(5)
+    }
+    $tod = $Now.TimeOfDay
+    if ($start -lt $end) {
+        return ($tod -ge $start -and $tod -lt $end)
+    }
+    return ($tod -ge $start -or $tod -lt $end)
+}
+
+function Test-WeatherMlLmStudioShouldKeepLoaded {
+    if (-not (Test-WeatherMlLmStudioScheduleEnabled)) { return $true }
+    return (Test-WeatherMlLmStudioOvernightWindow)
+}
+
+function Get-WeatherMlLmStudioModel {
+    if ($env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL) { return $env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL }
+    return 'google/gemma-4-12b-qat'
+}
+
 function Get-WeatherMlLoadedLmsModels([string]$LmsPath = '') {
     if (-not $LmsPath) { $LmsPath = Get-WeatherMlLmsPath }
     if (-not (Test-Path -LiteralPath $LmsPath)) { return @() }
@@ -230,7 +279,10 @@ function Repair-WeatherMlOrphanedLock {
     }
 
     $reloadedCount = 0
-    if (Test-Path -LiteralPath $lms) {
+    $keepLoaded = Test-WeatherMlLmStudioShouldKeepLoaded
+    if (-not $keepLoaded) {
+        & $writeMsg "LM Studio schedule: outside overnight window; clearing lock/manifest without reloading models."
+    } elseif (Test-Path -LiteralPath $lms) {
         $now = @(Get-WeatherMlLoadedLmsModels -LmsPath $lms)
         $nowKeys = @($now | ForEach-Object { if ($_.modelKey) { $_.modelKey } else { $_.path } })
         foreach ($m in $modelsToRestore) {

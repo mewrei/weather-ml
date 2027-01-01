@@ -3,7 +3,8 @@
   If run_daily_training.ps1 is killed externally (e.g. ExecutionTimeLimit, OOM, reboot) while holding
   cache\train.lock after unloading LM Studio, this watchdog detects that the lock's owner PID is gone
   (or heartbeat >= 4 h stale), reloads LM Studio from cache\lmstudio_restore.json, deletes the orphaned
-  lock, and emits a recovery notification.
+  lock, and emits a recovery notification. When WEATHER_ML_LMSTUDIO_SCHEDULE=1, the model is restored
+  only inside the overnight window; daytime recovery just clears the lock and manifest.
 #>
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'load_env.ps1')
