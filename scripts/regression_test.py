@@ -2564,8 +2564,6 @@ def test_trainer() -> None:
         if ps_exe is None:
             skip("live Windows PowerShell lock/watchdog execution", "Windows PowerShell host only")
         else:
-            import subprocess
-
             ps_root = tdir / "ps_exec_root"
             (ps_root / "cache").mkdir(parents=True, exist_ok=True)
             (ps_root / "logs").mkdir(parents=True, exist_ok=True)
