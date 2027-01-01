@@ -46,7 +46,7 @@ jobs:
           import py_compile
           from pathlib import Path
 
-          roots = ["collector", "trainer/src", "scripts"]
+          roots = ["collector", "trainer/src", "trainer/tasks", "scripts"]
           files = []
           for r in roots:
               p = Path(r)

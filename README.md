@@ -459,9 +459,16 @@ are imported from `train_weather.py`, so inference cannot drift from training.
   files and delivering optional failure/recovery alerts via HTTP (`ntfy` or JSON
   webhooks, redacting local/UNC paths and stripping bearer headers across
   cross-origin redirects) and/or MQTT (with optional TLS and `*_FILE` secrets).
+- `tasks/run_hidden.py` is the windowless launcher for those wrappers. Task
+  Scheduler starts it with the venv `pythonw.exe`; it runs PowerShell with
+  `CREATE_NO_WINDOW`, returns the script exit code, and puts the process tree
+  in a job object so stopping the task kills the children. The tasks stay on
+  an Interactive logon so the wrappers can read the mapped data share and the
+  user profile (Git, uv, LM Studio).
 - `tasks/register_tasks.ps1` registers `WeatherML-DailyTrain`,
   `WeatherML-HourlyInfer` (10-minute repetition at `:07`), and `WeatherML-LockWatchdog`
-  as Windows scheduled tasks.
+  as Windows scheduled tasks through that launcher. Re-run it after upgrades so
+  a later registration keeps the windowless action.
 
 ## Repository structure
 
@@ -518,7 +525,8 @@ are imported from `train_weather.py`, so inference cannot drift from training.
     |   `-- watchdog_training_lock.ps1
     |-- tests/                   # pytest suite for split/benchmark/promotion invariants
     `-- tasks/
-        `-- register_tasks.ps1   # Windows scheduled task registration
+        |-- register_tasks.ps1   # Windows scheduled task registration
+        `-- run_hidden.py        # windowless pythonw launcher for those tasks
 ```
 
 ## Configuration and secrets
@@ -612,7 +620,10 @@ PyTorch CUDA wheel index if pip cannot find it.
 Register the schedules (optional; **re-run after upgrading** if an older task
 was registered at `:04` so `WeatherML-HourlyInfer` moves to `:07`, ~90 s after
 the `:05:30` collector cycle start—slower collector cycles finishing after `:07`
-are picked up automatically by the next cycle's `catchup` pass):
+are picked up automatically by the next cycle's `catchup` pass). Registration
+uses `trainer/.venv` or a repo-root `.venv` `pythonw.exe` and
+`trainer/tasks/run_hidden.py`, so the Interactive tasks do not flash a console
+and a later re-run keeps that windowless action:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File trainer\tasks\register_tasks.ps1

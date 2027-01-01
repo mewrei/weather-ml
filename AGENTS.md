@@ -22,7 +22,9 @@ Instructions for AI coding agents (Claude Code, Cursor, Codex, etc.) working in 
 - `trainer/src/grid_nexrad.py` grids Level II scans for pre-MRMS events.
 - `trainer/src/run_daily_training.ps1`, `run_hourly_inference.ps1`, and
   `watchdog_training_lock.ps1` are the scheduled wrappers; all dot-source
-  `load_env.ps1`.
+  `load_env.ps1`. `trainer/tasks/register_tasks.ps1` starts them through
+  `trainer/tasks/run_hidden.py` and the venv `pythonw.exe` so Interactive
+  Task Scheduler runs do not flash a console.
 - The collector and trainer communicate through the data-root file layout
   (`docs/data-contract.md`; `trainer/src/goes_align.py` loads shared GOES-R
   projection math from `collector/goes_align.py`). If you change file names or
@@ -66,7 +68,7 @@ Enable the pre-commit hook with `git config core.hooksPath .githooks`.
 
 ```bash
 # syntax
-python -m py_compile scripts/*.py collector/*.py trainer/src/*.py
+python -m py_compile scripts/*.py collector/*.py trainer/src/*.py trainer/tasks/*.py
 
 # automated unit, synthetic end-to-end, ACARS, and privacy test suites
 python scripts/test_privacy_check.py
