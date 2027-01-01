@@ -2,6 +2,8 @@
   Daily weather-ML training wrapper for the GPU host.
   Unloads LM Studio models (via lms CLI, GUI stays open), grids NEXRAD Level II, trains Stage 1 + Stage 2,
   then reloads whatever LM Studio had loaded (fallback: $env:WEATHER_ML_LMSTUDIO_FALLBACK_MODEL) in a finally block.
+  When WEATHER_ML_LMSTUDIO_SCHEDULE=1, models are unloaded immediately after the training lock is taken
+  (including skip days and early errors) and are restored in finally only inside the overnight window.
   Persists cache\lmstudio_restore.json before unload so watchdog_training_lock.ps1 / run_hourly_inference.ps1 can
   restore LM Studio even if this process is terminated externally.
   Paths and the data share come from .env (see .env.example).
@@ -51,6 +53,45 @@ function LogGpu([string]$label) {
 
 function Get-LoadedModels {
     return @(Get-WeatherMlLoadedLmsModels -LmsPath $Lms)
+}
+
+function Save-AndUnloadLmStudio {
+    LogGpu "before LM Studio unload"
+    if (Test-Path -LiteralPath $Lms) {
+        $loaded = @(Get-LoadedModels)
+        Log ("lms ps --json: {0} model(s) loaded" -f $loaded.Count)
+        foreach ($m in $loaded) {
+            $key = $m.modelKey; if (-not $key) { $key = $m.path }; if (-not $key) { $key = $m.indexedModelIdentifier }
+            $script:modelsToRestore = @($script:modelsToRestore) + @([pscustomobject]@{ key = $key; identifier = $m.identifier; contextLength = $m.contextLength; type = $m.type })
+            Log ("  loaded: key={0} identifier={1} contextLength={2}" -f $key, $m.identifier, $m.contextLength)
+        }
+        if ($script:modelsToRestore.Count -eq 0) {
+            $script:modelsToRestore = @([pscustomobject]@{ key = $FallbackModel; identifier = $null; contextLength = $null; type = 'llm' })
+            Log "Restore list empty; fallback model $FallbackModel will be used if a reload is needed."
+        }
+        $manifestObj = [pscustomobject]@{
+            saved_utc      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            owner_pid      = $PID
+            fallback_model = $FallbackModel
+            models         = $script:modelsToRestore
+        }
+        $tmpRestore = "$RestoreFile.tmp.$PID"
+        Set-Content -LiteralPath $tmpRestore -Value ($manifestObj | ConvertTo-Json -Depth 5) -Encoding utf8
+        Move-Item -LiteralPath $tmpRestore -Destination $RestoreFile -Force
+        $script:lmsTouched = $true
+
+        if ($loaded.Count -gt 0) {
+            & $Lms unload --all 2>&1 | ForEach-Object { Log "  lms unload: $_" }
+            Start-Sleep -Seconds 5
+        } else {
+            Log "No LM Studio model loaded right now; nothing to unload."
+        }
+        $still = @(Get-LoadedModels)
+        Log ("After unload: {0} model(s) loaded" -f $still.Count)
+    } else {
+        Log "lms CLI not found at $Lms; skipping LM Studio unload/reload (LM Studio GUI left alone)."
+    }
+    LogGpu "after LM Studio unload (before training)"
 }
 
 $exitCode = 0
@@ -110,6 +151,12 @@ try {
         }
     }
     if ($canProceed) {
+        # When the overnight schedule is on, unload immediately after the lock so skip days
+        # and later errors still free LM Studio RAM for the rest of the day.
+        if (Test-WeatherMlLmStudioScheduleEnabled) {
+            Log "LM Studio schedule enabled: unloading models immediately after taking the training lock."
+            Save-AndUnloadLmStudio
+        }
 
         # ---- dataset share (WEATHER_ML_DATA_ROOT, then WEATHER_ML_DATA_ROOT_FALLBACK)
         $dataRoots = @(Get-WeatherMlDataRoots)
@@ -139,13 +186,22 @@ try {
         }
     }
 
-    # ---- Wave 2b (R6) retrain trigger check BEFORE unloading LM Studio (avoids 26-min daily LLM downtime on quiet days)
+    # ---- Wave 2b (R6) retrain trigger check. Unscheduled runs still check BEFORE unloading LM Studio
+    # (avoids daily LLM downtime on quiet days). Scheduled runs already unloaded after the lock.
     if ($canProceed -and -not ($SmokeTest -or $ForcePromote -or $ReseedBenchmark -or $ForceRetrain -or $EvalConfirmation)) {
-        Log "Checking retrain triggers (train_weather.py --check-retrain-needed) before touching LM Studio..."
+        if (Test-WeatherMlLmStudioScheduleEnabled) {
+            Log "Checking retrain triggers (train_weather.py --check-retrain-needed) after the scheduled LM Studio unload..."
+        } else {
+            Log "Checking retrain triggers (train_weather.py --check-retrain-needed) before touching LM Studio..."
+        }
         & $Python -u -W ignore (Join-Path $Src 'train_weather.py') --check-retrain-needed 2>&1 | ForEach-Object { "$_" }
         $chkRc = $LASTEXITCODE
         if ($chkRc -eq 10) {
-            Log "Retrain trigger gate returned 10 (no new storm event, < min new wet samples, and age < max days); leaving LM Studio loaded."
+            if (Test-WeatherMlLmStudioScheduleEnabled) {
+                Log "Retrain trigger gate returned 10 (no new storm event, < min new wet samples, and age < max days); LM Studio stays unloaded for daytime."
+            } else {
+                Log "Retrain trigger gate returned 10 (no new storm event, < min new wet samples, and age < max days); leaving LM Studio loaded."
+            }
             $skipNotNeeded = $true
         } elseif ($chkRc -ne 0) {
             Log "WARNING: --check-retrain-needed exited with $chkRc; proceeding with training run."
@@ -154,42 +210,11 @@ try {
 
     if ($canProceed -and -not $skipNotNeeded) {
         # ---- LM Studio: record manifest to disk BEFORE unloading so external kills can recover
-        LogGpu "before LM Studio unload"
-        if (Test-Path -LiteralPath $Lms) {
-            $loaded = @(Get-LoadedModels)
-            Log ("lms ps --json: {0} model(s) loaded" -f $loaded.Count)
-            foreach ($m in $loaded) {
-                $key = $m.modelKey; if (-not $key) { $key = $m.path }; if (-not $key) { $key = $m.indexedModelIdentifier }
-                $modelsToRestore += [pscustomobject]@{ key = $key; identifier = $m.identifier; contextLength = $m.contextLength; type = $m.type }
-                Log ("  loaded: key={0} identifier={1} contextLength={2}" -f $key, $m.identifier, $m.contextLength)
-            }
-            if ($modelsToRestore.Count -eq 0) {
-                $modelsToRestore = @([pscustomobject]@{ key = $FallbackModel; identifier = $null; contextLength = $null; type = 'llm' })
-                Log "Restore list empty; will reload fallback model $FallbackModel at the end."
-            }
-            $manifestObj = [pscustomobject]@{
-                saved_utc      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-                owner_pid      = $PID
-                fallback_model = $FallbackModel
-                models         = $modelsToRestore
-            }
-            $tmpRestore = "$RestoreFile.tmp.$PID"
-            Set-Content -LiteralPath $tmpRestore -Value ($manifestObj | ConvertTo-Json -Depth 5) -Encoding utf8
-            Move-Item -LiteralPath $tmpRestore -Destination $RestoreFile -Force
-            $lmsTouched = $true
-
-            if ($loaded.Count -gt 0) {
-                & $Lms unload --all 2>&1 | ForEach-Object { Log "  lms unload: $_" }
-                Start-Sleep -Seconds 5
-            } else {
-                Log "No LM Studio model loaded right now; nothing to unload."
-            }
-            $still = @(Get-LoadedModels)
-            Log ("After unload: {0} model(s) loaded" -f $still.Count)
+        if (-not (Test-WeatherMlLmStudioScheduleEnabled)) {
+            Save-AndUnloadLmStudio
         } else {
-            Log "lms CLI not found at $Lms; skipping LM Studio unload/reload (LM Studio GUI left alone)."
+            Log "LM Studio already unloaded for the daytime schedule."
         }
-        LogGpu "after LM Studio unload (before training)"
 
         # ---- training
         Log "Running grid_nexrad.py"
@@ -230,7 +255,12 @@ finally {
     # ---- reload LM Studio models no matter what happened above
     $lmsReloadWarning = ''
     try {
-        if ((Test-Path -LiteralPath $Lms) -and $haveLock -and $lmsTouched) {
+        $restoreLmStudio = (Test-Path -LiteralPath $Lms) -and $haveLock -and $lmsTouched
+        if ($restoreLmStudio -and -not (Test-WeatherMlLmStudioShouldKeepLoaded)) {
+            Log "LM Studio schedule: outside overnight window; leaving models unloaded until the night task."
+            $restoreLmStudio = $false
+        }
+        if ($restoreLmStudio) {
             $now = @(Get-LoadedModels)
             $nowKeys = @($now | ForEach-Object { if ($_.modelKey) { $_.modelKey } else { $_.path } })
             foreach ($m in $modelsToRestore) {
