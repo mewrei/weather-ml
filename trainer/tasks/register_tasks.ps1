@@ -1,12 +1,43 @@
 # Register the Windows scheduled tasks for the trainer (run in PowerShell on the GPU host).
 # Adjust the paths if the repository is not at the location below.
+# Tasks stay Interactive so they can read the mapped data share and the user profile
+# (Git, uv, LM Studio). They start through the venv pythonw.exe and run_hidden.py so
+# Task Scheduler does not flash a console window on the desktop.
 
 $RepoTrainer = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Src = Join-Path $RepoTrainer 'src'
+$Launcher = Join-Path $PSScriptRoot 'run_hidden.py'
+if (-not (Test-Path -LiteralPath $Launcher)) {
+    throw "Windowless launcher not found: $Launcher"
+}
+$Launcher = (Resolve-Path -LiteralPath $Launcher).Path
+
+. (Join-Path $Src 'load_env.ps1')
+Import-WeatherMlEnv | Out-Null
+
+function Resolve-WeatherMlPythonw {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $python = Get-WeatherMlPython
+    if ($python) {
+        $pythonDir = Split-Path -Parent $python
+        if ($pythonDir) { [void]$candidates.Add((Join-Path $pythonDir 'pythonw.exe')) }
+    }
+    [void]$candidates.Add((Join-Path $RepoTrainer '.venv\Scripts\pythonw.exe'))
+    $repoRoot = Split-Path -Parent $RepoTrainer
+    if ($repoRoot) { [void]$candidates.Add((Join-Path $repoRoot '.venv\Scripts\pythonw.exe')) }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    throw 'pythonw.exe not found. Create the trainer virtualenv (.venv) before registering scheduled tasks.'
+}
+
+$Pythonw = Resolve-WeatherMlPythonw
 
 # Daily training at 05:00 local time
-$dailyAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$Src\run_daily_training.ps1`"" `
+$dailyAction = New-ScheduledTaskAction -Execute $Pythonw `
+    -Argument "`"$Launcher`" `"$Src\run_daily_training.ps1`"" `
     -WorkingDirectory $RepoTrainer
 $dailyTrigger = New-ScheduledTaskTrigger -Daily -At '05:00'
 $dailySettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
@@ -17,8 +48,8 @@ Register-ScheduledTask -TaskName 'WeatherML-DailyTrain' -Action $dailyAction -Tr
 
 # 10-minute live inference + scoring at :07, :17, :27, :37, :47, :57 past each hour
 # (TaskName 'WeatherML-HourlyInfer' and run_hourly_inference.ps1 are kept for in-place re-registration)
-$inferAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Src\run_hourly_inference.ps1`"" `
+$inferAction = New-ScheduledTaskAction -Execute $Pythonw `
+    -Argument "`"$Launcher`" `"$Src\run_hourly_inference.ps1`"" `
     -WorkingDirectory $RepoTrainer
 $inferTrigger = New-ScheduledTaskTrigger -Daily -At '00:07'
 $inferTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:07' `
@@ -30,8 +61,8 @@ Register-ScheduledTask -TaskName 'WeatherML-HourlyInfer' -Action $inferAction -T
     -Description '10-minute CPU live inference + bounded catch-up + retrospective verification for weather-ML (does not touch LM Studio).'
 
 # Orphaned train.lock + LM Studio reload watchdog every 15 minutes
-$watchdogAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Src\watchdog_training_lock.ps1`"" `
+$watchdogAction = New-ScheduledTaskAction -Execute $Pythonw `
+    -Argument "`"$Launcher`" `"$Src\watchdog_training_lock.ps1`"" `
     -WorkingDirectory $RepoTrainer
 $watchdogTrigger = New-ScheduledTaskTrigger -Daily -At '00:05'
 $watchdogTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:05' `

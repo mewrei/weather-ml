@@ -2503,6 +2503,57 @@ def test_trainer() -> None:
             "watchdog_training_lock.ps1 exists and is registered in register_tasks.ps1",
             (TRAINER_SRC / "watchdog_training_lock.ps1").is_file() and "WeatherML-LockWatchdog" in reg_ps1,
         )
+        hidden_launcher = REPO / "trainer" / "tasks" / "run_hidden.py"
+        hidden_src = hidden_launcher.read_text(encoding="utf-8") if hidden_launcher.is_file() else ""
+        check(
+            "register_tasks.ps1 starts DailyTrain, HourlyInfer, and LockWatchdog through pythonw.exe and run_hidden.py",
+            hidden_launcher.is_file()
+            and "pythonw.exe" in reg_ps1
+            and "run_hidden.py" in reg_ps1
+            and "-Execute 'powershell.exe'" not in reg_ps1
+            and '-Execute "powershell.exe"' not in reg_ps1
+            and "run_daily_training.ps1" in reg_ps1
+            and "run_hourly_inference.ps1" in reg_ps1
+            and "watchdog_training_lock.ps1" in reg_ps1
+            and "-WorkingDirectory $RepoTrainer" in reg_ps1,
+            reg_ps1,
+        )
+        check(
+            "run_hidden.py hides the PowerShell console, returns the script exit code, and kills the process tree on stop",
+            "CREATE_NO_WINDOW" in hidden_src
+            and "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE" in hidden_src
+            and "CREATE_SUSPENDED" in hidden_src
+            and "ExitProcess" in hidden_src
+            and "pythonw.exe" in hidden_src,
+            hidden_src[:400],
+        )
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as hidden_td:
+                hidden_dir = Path(hidden_td)
+                exit7 = hidden_dir / "exit7.ps1"
+                exit7.write_text("exit 7\r\n", encoding="utf-8")
+                ran = subprocess.run(
+                    [sys.executable, str(hidden_launcher), str(exit7)],
+                    capture_output=True,
+                    text=True,
+                )
+                check(
+                    "run_hidden.py propagates the PowerShell script exit code",
+                    ran.returncode == 7,
+                    f"rc={ran.returncode} stderr={ran.stderr!r}",
+                )
+                missing = subprocess.run(
+                    [sys.executable, str(hidden_launcher), str(hidden_dir / "missing.ps1")],
+                    capture_output=True,
+                    text=True,
+                )
+                check(
+                    "run_hidden.py returns 2 when the PowerShell script is missing",
+                    missing.returncode == 2,
+                    f"rc={missing.returncode}",
+                )
+        else:
+            skip("run_hidden.py live Windows launcher", "Windows only")
 
         # 17. Live Windows PowerShell execution tests for lock liveness, watchdog recovery & daily startup repair
         ps_exe = (
